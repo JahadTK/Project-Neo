@@ -1,0 +1,18 @@
+[
+ {
+  "target": 2048,
+  "prompt_n": 2243,
+  "prompt_tok_s": 287.6,
+  "decode_n": 128,
+  "decode_tok_s": 49.94,
+  "wall_s": 10.4
+ },
+ {
+  "target": 8192,
+  "prompt_n": 7328,
+  "prompt_tok_s": 277.7,
+  "decode_n": 128,
+  "decode_tok_s": 50.73,
+  "wall_s": 28.9
+ }
+]

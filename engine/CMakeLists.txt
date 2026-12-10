@@ -1,0 +1,78 @@
+cmake_minimum_required(VERSION 3.24)
+project(solo_p100 LANGUAGES CXX CUDA)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CUDA_STANDARD 17)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+  set(CMAKE_CUDA_ARCHITECTURES 60)
+endif()
+# -ftz=false: the lane-sliced kernels (ls.cuh) read quant fields as denormal floats; never --use_fast_math
+set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -lineinfo --expt-relaxed-constexpr -ftz=false")
+set(CMAKE_CXX_FLAGS_RELEASE "-O2")
+set(CMAKE_CUDA_FLAGS_RELEASE "-O3")
+
+find_package(CUDAToolkit REQUIRED)
+
+# llama.cpp tree, for the reference tests and tools only (the engine does not link it)
+set(LLAMA_DIR "" CACHE PATH "llama.cpp source+build tree (optional; built with -DBUILD_SHARED_LIBS=ON)")
+
+set(SOLO_SRC
+  src/gguf.cpp
+  src/matvec.cu
+  src/ops.cu
+  src/gemm.cu
+  src/gemmn_a.cu
+  src/gemmn_b.cu
+  src/gemmn_c.cu
+  src/idx.cu
+  src/sample.cu
+  src/gen.cpp
+  src/model.cu
+)
+add_library(solo STATIC ${SOLO_SRC})
+target_include_directories(solo PUBLIC src)
+target_link_libraries(solo PUBLIC CUDA::cudart CUDA::cublas)
+set_target_properties(solo PROPERTIES POSITION_INDEPENDENT_CODE ON CUDA_SEPARABLE_COMPILATION OFF)
+
+add_executable(solo_cli tools/solo_cli.cpp)
+target_link_libraries(solo_cli PRIVATE solo)
+
+# reference tests against ggml
+if(LLAMA_DIR AND EXISTS "${LLAMA_DIR}/build/bin/libggml-base.so")
+  add_executable(test_quant tests/test_quant.cu)
+  target_include_directories(test_quant PRIVATE ${LLAMA_DIR}/ggml/include)
+  target_link_directories(test_quant PRIVATE ${LLAMA_DIR}/build/bin)
+  target_link_libraries(test_quant PRIVATE solo ggml-base ggml-cpu)
+  set_target_properties(test_quant PROPERTIES BUILD_RPATH "${LLAMA_DIR}/build/bin")
+
+  add_executable(ref_llama tools/ref_llama.cpp)
+  target_include_directories(ref_llama PRIVATE ${LLAMA_DIR}/include ${LLAMA_DIR}/ggml/include)
+  target_link_directories(ref_llama PRIVATE ${LLAMA_DIR}/build/bin)
+  target_link_libraries(ref_llama PRIVATE llama ggml ggml-base)
+  set_target_properties(ref_llama PROPERTIES BUILD_RPATH "${LLAMA_DIR}/build/bin;${CUDAToolkit_LIBRARY_DIR}")
+endif()
+
+add_executable(bench_mv tests/bench_mv.cu)
+target_link_libraries(bench_mv PRIVATE solo)
+add_executable(bench_xe tests/bench_xe.cu)
+target_link_libraries(bench_xe PRIVATE solo)
+add_executable(bench_moe tests/bench_moe.cu)
+target_link_libraries(bench_moe PRIVATE solo)
+
+add_library(solo_api SHARED src/api.cpp)
+target_link_libraries(solo_api PRIVATE solo)
+add_executable(bench_ls tests/bench_ls.cu)
+target_link_libraries(bench_ls PRIVATE solo)
+add_executable(test_ls tests/test_ls.cu)
+target_link_libraries(test_ls PRIVATE solo)
+add_executable(bench_hc tests/bench_hc.cu)
+target_link_libraries(bench_hc PRIVATE solo)
+
+# sampler check against the exact softmax (bench/samp_check.py)
+add_executable(test_sample tests/test_sample.cu)
+target_link_libraries(test_sample PRIVATE solo)
+add_executable(bench_gh tests/bench_gh.cu)
+target_link_libraries(bench_gh PRIVATE solo)

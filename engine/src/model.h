@@ -1,0 +1,105 @@
+// Project Neo: Qwen4-35B-A3B (qwen4exp) on one P100. Weights, state and the forward pass.
+#pragma once
+#include "gguf.h"
+#include "matvec.h"
+#include "sample.h"
+
+#include <cuda_runtime.h>
+#include <cublas_v2.h>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace solo {
+
+struct HParams {
+    int n_embd = 2048, hc = 4, hc_lr = 256, n_layer = 40, n_vocab = 248320;
+    int n_head = 16, n_kv = 2, head_dim = 256, n_rot = 64;
+    float rope_base = 1e7f, eps = 1e-6f;
+    int n_expert = 256, n_used = 8, n_ff = 512, n_ff_sh = 512;
+    int ssm_conv = 4, ssm_state = 128, ssm_kh = 16, ssm_vh = 32;  // GDN: 16 key heads, 32 value heads of 128
+    int idx_heads = 4, idx_dim = 128, idx_topk = 2048, kpool = 4;
+    // PLE n-gram embedding
+    int ple_layer = 1, ple_ngram = 3, ple_heads_per = 8, ple_heads = 16, ple_kernel = 4, ple_dim = 128;
+    int ple_eos = 248044, ple_image = 248056;
+    uint64_t ple_mult[8] = {};
+    uint32_t ple_off[64] = {}, ple_vocab[64] = {};
+    std::vector<bool> recurrent;  // per layer
+};
+
+struct Layer {
+    bool recr = false, ple = false;
+    // hyper-connections
+    const float *hc_attn_norm = nullptr, *hc_ffn_norm = nullptr;  // [4*2048]
+    DW hc_attn_di, hc_attn_up, hc_ffn_di, hc_ffn_up;             // down|inject [8192 -> 260], up [256 -> 8192]
+    // gated delta net
+    DW qkvz, ba, ssm_out;
+    const float *conv_w = nullptr, *dt = nullptr, *ssm_a = nullptr, *ssm_norm = nullptr;
+    // QSA
+    DW wq, wk, wv, wo, idx_q, idx_k;
+    const float *q_norm = nullptr, *k_norm = nullptr, *idx_q_norm = nullptr, *idx_k_norm = nullptr;
+    int attn_index = -1;  // 0..9 among the attention layers
+    // PLE
+    DW ple_key, ple_value;
+    const float *ple_norm_key = nullptr, *ple_norm_query = nullptr, *ple_norm_conv = nullptr, *ple_conv = nullptr;
+    // MoE
+    DW router, gate_e, up_e, down_e, gate_sh, up_sh, down_sh;
+    const float* sh_gate = nullptr;  // [2048]
+    // MTP block only
+    DW eh_proj, mtp_head_down, mtp_head_up;
+    const float *enorm = nullptr, *hnorm = nullptr, *mtp_head_norm = nullptr;
+};
+
+struct ModelOptions {
+    int max_ctx = 65536;
+    int max_batch = 512;      // tokens per forward call
+    bool kv_int8 = true;      // q8_0 K/V with Hadamard rotation (as llama.cpp's q8_0 cache); else f16
+    bool load_mtp = false;
+    int device = 0;
+};
+
+class Model {
+public:
+    Model(const std::string& path, const ModelOptions& opt);
+    ~Model();
+
+    // Run T tokens at positions pos0..pos0+T-1 of the single sequence. Writes logits for the last token, or for all
+    // T tokens if all_logits (host buffer, T*n_vocab floats).
+    // deferred: draft verification, the recurrent state is not advanced until commit(n) (n <= T <= 8)
+    void forward(const int* tokens, int T, int pos0, float* logits_host, bool all_logits, bool deferred = false);
+    void commit(int n);
+    // trunk residual rows of the last forward call (T rows of hc*n_embd, device), the MTP input
+    const float* h_rows_dev() const;
+    // MTP block over T tokens (see model.cu); logits_host (n_vocab floats, last token) may be null
+    void mtp_forward(const int* tokens, int T, int pos0, const float* h_dev, float* logits_host);
+    const float* mtp_out_dev() const;
+    void mtp_catchup(const int* toks, int n, int pos0);
+    void mtp_draft(int tok, int pos, int step);
+    void mtp_reset();
+    // sample rows of the last call's logits on the GPU (tok: ids; top_p: top probability at temperature 1)
+    // pen (optional): loop guard penalties per row, applied to the logits before sampling (trunk logits only)
+    void sample(int rows, const SampleParams& sp, uint64_t seed, int* tok, float* top_p, const RowPen* pen = nullptr);
+    void reset();  // clear the sequence state
+
+    HParams hp;
+    ModelOptions opt;
+    std::unique_ptr<GGUF> gguf;
+    std::vector<Layer> layers;  // n_layer (+1 for MTP)
+    DW output, head_down, head_up;
+    const float* head_norm = nullptr;
+    const GTensor* tok_embd = nullptr;  // BF16, host (mmap)
+    const GTensor* ple_table = nullptr; // BF16, host (mmap)
+    size_t vram_weights = 0;
+
+    struct Impl;
+    std::unique_ptr<Impl> im;
+
+private:
+    void body(int T, int pos0, bool sparse, bool all_logits, bool graph, bool deferred);
+    void mtp_body(int T, int pos0, bool sparse, bool logits, bool graph);
+    void head(const float* res, const float* norm, const DW& down, const DW& up, int n, int nv = 0);
+    void attn_layer(const Layer& L, int T, int pos0, bool sparse, bool graph, const int* dpos = nullptr);
+    void ffn_layer(const Layer& L, int T);
+};
+
+}  // namespace solo

@@ -1,0 +1,15 @@
+{
+ "url": "http://localhost:8094",
+ "started": "2026-12-09 00:59:13",
+ "tests": [
+  "long"
+ ],
+ "ours": "iq3_s",
+ "long": {
+  "prompt_n": 38844,
+  "read_tok_s": 309.0134926178639,
+  "write_tok_s": 44.11874831350148,
+  "wall_s": 130.3
+ },
+ "finished": "2026-12-09 01:01:23"
+}

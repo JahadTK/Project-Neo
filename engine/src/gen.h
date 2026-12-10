@@ -1,0 +1,93 @@
+// Project Neo: generation with speculative drafting (MTP chain and n-gram lookup), verified exactly.
+#pragma once
+#include "model.h"
+#include "sample.h"
+
+#include <cstdint>
+#include <unordered_map>
+#include <vector>
+
+namespace solo {
+
+struct GenOptions {
+    bool mtp = true;          // draft with the MTP block
+    int mtp_max = 3;          // MTP chain length
+    float mtp_gate = 0.7f;    // continue the chain while the draft's top probability is at least this
+    bool lookup = true;       // draft by matching the recent tokens against the sequence so far
+    int lookup_max = 15;      // longest lookup draft
+    int lookup_min = 2;       // shortest context match that counts
+};
+
+// Loop guard (Project Neo). mode 0: nothing runs (the plain engine, byte-identical); 1: detect only; 2: detect and
+// nudge. Detector (rule P): at a generated position p, the last `span` tokens also end at an earlier position e
+// (most recent of at most `cands` 3-gram candidates, p - e <= window / 2) and the text is exactly (p - e)-periodic
+// for max(2 (p - e), min_rep) tokens back from p, i.e. three or more verbatim copies of one period. Nudge (DRY-style,
+// only after a detection): while the text keeps following the period (m >= allowed periodic matches in a row), the
+// token one period back, the one that would extend the loop, loses mult * base^(min(m, cap) - allowed) of logit.
+// The nudge ends when no periodic run of `allowed` tokens has been seen for `decay` tokens. The state is a function
+// of the token history at each position (verify rows included), so drafting stays exact.
+struct LoopCfg {
+    int mode = 0;
+    int span = 32, min_rep = 256, window = 8192, cands = 32;
+    float mult = 1.0f, base = 1.75f;
+    int allowed = 4, cap = 24, decay = 512;
+};
+
+struct LoopState {
+    bool active = false;
+    int period = 0, m = 0, last_hit = -1, last_detect = -1, first_pos = -1, n_detect = 0, first_period = 0;
+};
+
+struct GenStats {
+    long steps = 0, drafted = 0, accepted = 0, emitted = 0;
+    long mtp_steps = 0, lookup_steps = 0, mtp_acc = 0, lookup_acc = 0;
+};
+
+class Generator {
+public:
+    Generator(Model& m, const GenOptions& o) : m_(m), opt_(o) {}
+
+    // Prompt: continues the current sequence if prompt extends it, else starts over. Samples the first token.
+    // Returns the number of prompt tokens actually computed.
+    int prefill(const std::vector<int>& prompt, const SampleParams& sp, uint64_t seed);
+    // One verify step: appends the newly decided tokens (1 or more) to out.
+    int step(std::vector<int>& out);
+    int last() const { return last_; }     // the most recent decided token (not yet fed to the model)
+    // loop guard: feed the decided token and make tok the next decided token (end_reasoning action)
+    void force(int tok);
+    LoopCfg loop_cfg;
+    LoopState loop_;
+    long loop_nudged = 0, loop_obs = 0;  // committed tokens sampled with a penalty; positions observed
+    double loop_secs = 0;                // host time spent in the guard
+    int gen0() const { return gen0_; }
+    int pos() const { return (int)seq_.size(); }
+    void reset();
+
+    GenStats stats;
+    GenOptions opt_;
+
+private:
+    Model& m_;
+    SampleParams sp_;
+    uint64_t seed_ = 0, ncall_ = 0;
+    std::vector<int> seq_;  // tokens fed and committed, position = index
+    int gen0_ = 0;          // first generated position of the current request
+    void loop_observe(LoopState& s, const int* ext, int p);
+    bool loop_pen(const LoopState& s, const int* ext, int p, int* tok, float* val) const;
+    int last_ = -1;
+    // lookup index: hash of 3 tokens ending at i -> most recent end positions
+    std::unordered_map<uint64_t, std::vector<int>> idx3_;
+    void index_upto(int n);
+    int indexed_ = 0;
+    int lookup_draft(int ctx_last, int maxlen, std::vector<int>& d);
+    int best_len(int avail, double a) const;
+public:
+    void calibrate();
+private:
+    void learn(bool lookup, int K, int i);
+    // measured verify cost per window size (ms; prior: a single row 25, each extra row +40%)
+    double cost_[17] = {0, 25, 35, 45, 55, 65, 75, 85, 95, 105, 115, 125, 135, 145, 155, 165, 175};
+    double acc_s_[2] = {6, 5}, acc_t_[2] = {10, 10};  // per-token acceptance counts: [mtp, lookup]
+};
+
+}  // namespace solo
