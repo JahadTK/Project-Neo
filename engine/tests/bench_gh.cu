@@ -93,13 +93,13 @@ int main(int argc, char** argv) {
     }
     GGUF g(argv[1]);
     const int il = atoi(argv[2]);
-    const int T = argc > 3 ? atoi(argv[3]) : 1024;
+    int T = argc > 3 ? atoi(argv[3]) : 1024;
     const int iters = argc > 4 ? atoi(argv[4]) : 10;
     const char* filt = argc > 5 ? argv[5] : "";
     gemm_set_dbg(env_int("GH_DBG", 0));
     cudaStream_t st;
     CK(cudaStreamCreate(&st));
-    gemm_init(T);
+    gemm_init(std::max(T, 4096));
     matvec_init();
     const std::string pre = "blk." + std::to_string(il) + ".";
     const char* names[] = {"attn_qkv_gate.weight", "attn_q.weight", "attn_k.weight", "attn_v.weight",
@@ -109,10 +109,32 @@ int main(int argc, char** argv) {
                            "ffn_up_exps.weight", "ffn_down_exps.weight"};
     std::mt19937 rng(1234);
     std::normal_distribution<float> nd(0.f, 1.f);
-    const int NU = 8, NE = 256, BT = 32;
-    // routing: T tokens x 8 distinct experts, uniform
-    std::vector<int> ids(T * NU);
-    for (int t = 0; t < T; ++t) {
+    const int NU = 8, NE = 256;
+    const int BT = env_int("GH_BT", 32);  // expert tile width
+    // routing: T tokens x 8 distinct experts, uniform; or GH_IDS=FILE (SOLO_DUMP_EIDS records) GH_REC=n: a real one
+    std::vector<int> ids;
+    const char* idf = getenv("GH_IDS");
+    if (idf) {
+        FILE* f = fopen(idf, "rb");
+        const int want = env_int("GH_REC", 0);
+        for (int r = 0;; ++r) {
+            int hdr[2];
+            if (!f || fread(hdr, 4, 2, f) != 2) { fprintf(stderr, "GH_IDS: record %d not found\n", want); return 1; }
+            ids.resize((size_t)hdr[0] * hdr[1]);
+            if (fread(ids.data(), 4, ids.size(), f) != ids.size()) return 1;
+            if (r == want) { T = hdr[0]; break; }
+        }
+        fclose(f);
+        std::vector<int> c(NE, 0);
+        for (int e : ids) c[e]++;
+        std::sort(c.begin(), c.end());
+        long t32 = 0, t64 = 0;
+        for (int x : c) t32 += (x + 31) / 32, t64 += (x + 63) / 64;
+        printf("real routing: T %d, tokens per expert min %d median %d max %d; tiles bt32 %ld bt64 %ld (ideal %d)\n", T,
+               c[0], c[NE / 2], c[NE - 1], t32, t64, T * NU / 32);
+    }
+    ids.resize((size_t)T * NU);
+    for (int t = 0; t < T && !idf; ++t) {
         for (int k = 0; k < NU; ++k) {
             int e;
             bool dup;
@@ -126,14 +148,15 @@ int main(int argc, char** argv) {
     }
     int *d_ids, *d_pairs, *d_toks, *d_nt;
     GTile* d_tiles;
-    const int mt = moe_max_tiles(T, NU, NE, BT);
+    const int TBT = env_int("GH_TBT", BT), mt = moe_max_tiles(T, NU, NE, TBT);  // GH_TBT: tile builder width (test)
     CK(cudaMalloc(&d_ids, T * NU * 4));
     CK(cudaMalloc(&d_pairs, T * NU * 4));
     CK(cudaMalloc(&d_toks, T * NU * 4));
-    CK(cudaMalloc(&d_nt, 4));
-    CK(cudaMalloc(&d_tiles, mt * sizeof(GTile)));
+    CK(cudaMalloc(&d_nt, 8));
+    const int mix = env_int("GH_MIX", 0), moff = moe_mix_off(T, NU, NE, BT);  // GH_MIX=n: last tiles of <= n tokens to k_gemmS
+    CK(cudaMalloc(&d_tiles, std::max(mt, moff + NE) * sizeof(GTile)));
     CK(cudaMemcpy(d_ids, ids.data(), T * NU * 4, cudaMemcpyHostToDevice));
-    moe_build_tiles(d_ids, T, NU, NE, BT, d_pairs, d_toks, d_tiles, d_nt, st);
+    moe_build_tiles(d_ids, T, NU, NE, TBT, d_pairs, d_toks, d_tiles, d_nt, st);
     {  // tile builder against a CPU reference (pairs grouped by expert in pair order, tiles of BT)
         std::vector<int> rp, rt;
         std::vector<GTile> rtl;
@@ -167,6 +190,27 @@ int main(int argc, char** argv) {
         CK(cudaEventElapsedTime(&ms, a, b));
         printf("tile builder: %.1f us per call\n", ms * 1000 / 20);
     }
+    if (getenv("GH_CHI")) {  // keep only the tiles of GH_CLO..GH_CHI tokens (cost per tile by fill)
+        const int lo = env_int("GH_CLO", 1), hi = env_int("GH_CHI", 32);
+        int n = 0, m = 0;
+        long toks = 0;
+        CK(cudaStreamSynchronize(st));
+        CK(cudaMemcpy(&n, d_nt, 4, cudaMemcpyDeviceToHost));
+        std::vector<GTile> t(n);
+        CK(cudaMemcpy(t.data(), d_tiles, n * sizeof(GTile), cudaMemcpyDeviceToHost));
+        for (int i = 0; i < n; ++i)
+            if (t[i].cnt >= lo && t[i].cnt <= hi) toks += t[i].cnt, t[m++] = t[i];
+        CK(cudaMemcpy(d_tiles, t.data(), m * sizeof(GTile), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_nt, &m, 4, cudaMemcpyHostToDevice));
+        printf("fill %d-%d: %d tiles, %ld pairs\n", lo, hi, m, toks);
+    }
+    if (mix) {
+        moe_build_tiles_mixed(d_ids, T, NU, NE, BT, mix, d_pairs, d_toks, d_tiles, d_nt, st);
+        int nn[2];
+        CK(cudaStreamSynchronize(st));
+        CK(cudaMemcpy(nn, d_nt, 8, cudaMemcpyDeviceToHost));
+        printf("split tiles: %d large, %d small\n", nn[0], nn[1]);
+    }
     cudaEvent_t e0, e1;
     CK(cudaEventCreate(&e0));
     CK(cudaEventCreate(&e1));
@@ -189,10 +233,16 @@ int main(int argc, char** argv) {
             w.type = ls_repack(w.type, (uint8_t*)w.d, w.K, w.M, st);
         else if (exps && w.type == T_IQ3_S && (w.K == 2048 || w.K == 512))
             w.type = i3l_repack((uint8_t*)w.d, w.K, w.M * w.E, st);
+        else if (exps && d2l_of(w.type) && env_int("SOLO_D2L", 1))
+            w.type = d2l_repack(w.type, (uint8_t*)w.d, w.K, w.M * w.E, st);
         gemm_h2_check(w, n.c_str());
         switch (w.type) {
             case T_I3L8: dqs_check<T_I3L8>(w); break;
             case T_I3L: dqs_check<T_I3L>(w); break;
+            case T_2XXL: dqs_check<T_2XXL>(w); break;
+            case T_2XSL: dqs_check<T_2XSL>(w); break;
+            case T_2SL: dqs_check<T_2SL>(w); break;
+            case T_3XXL: dqs_check<T_3XXL>(w); break;
             case T_Q5L: dqs_check<T_Q5L>(w); break;
             case T_Q8L: dqs_check<T_Q8L>(w); break;
             case T_Q4L: dqs_check<T_Q4L>(w); break;
@@ -217,7 +267,12 @@ int main(int argc, char** argv) {
         auto run = [&]() {
             if (!exps)
                 gemm(w, X, Y, T, ldy, 0, st);
-            else if (!down)
+            else if (mix) {
+                const int* xr = down ? d_pairs : d_toks;
+                const int xn = down ? T * NU : T;
+                gemm_tiles(w, X, (int)w.K, xr, Y, ldy, d_pairs, d_tiles, d_nt, moff, 0, st, BT, 1, nullptr, 0, xn);
+                gemm_tiles(w, X, (int)w.K, xr, Y, ldy, d_pairs, d_tiles + moff, d_nt + 1, NE, 0, st, 8, 1, nullptr, 0, xn, false);
+            } else if (!down)
                 gemm_tiles(w, X, (int)w.K, d_toks, Y, ldy, d_pairs, d_tiles, d_nt, mt, 0, st, BT, 1, nullptr, 0, T);
             else
                 gemm_tiles(w, X, (int)w.K, d_pairs, Y, ldy, d_pairs, d_tiles, d_nt, mt, 0, st, BT, 1, nullptr, 0, T * NU);
@@ -244,6 +299,11 @@ int main(int argc, char** argv) {
         const float th = timed(yh);
         gemm_set_n(1);
         const float tn = timed(yn);
+        if (const char* sv = getenv("GH_SAVE")) {  // k_gemmN outputs, for bit-identity checks across variants
+            FILE* f = fopen((std::string(sv) + "." + nm).c_str(), "wb");
+            fwrite(yn.data(), 4, yn.size(), f);
+            fclose(f);
+        }
         double s2 = 0, dh = 0, dn = 0, mh = 0, mn = 0;
         for (size_t i = 0; i < ny; ++i) {
             s2 += (double)yr[i] * yr[i];

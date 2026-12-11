@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """draft_corpus.py URL SRC OUT SHARD NSHARD [N]: generations of the served model (reasoning included) for building
 the MTP draft vocabulary. Prompts are tasks on files of a source tree SRC (llama.cpp's docs, src, common, tools,
-gguf-py; ggml-cuda is left out because it is the perplexity text). None of them are bench.py or GPQA prompts.
+gguf-py; ggml-cuda is left out because it is the perplexity text). None of them are bench.py prompts.
 Writes OUT as JSON lines: the prompt's file and task, reasoning, content and the generated token ids, so the
 counts can be rebuilt. Prompt k goes to shard k % NSHARD."""
 import json

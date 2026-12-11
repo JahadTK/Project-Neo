@@ -1,4 +1,5 @@
-// Project Neo: generation with speculative drafting (MTP chain and n-gram lookup), verified exactly.
+// Project Neo: generation with speculative drafting (MTP chain and n-gram lookup); a draft is
+// accepted only when it matches the model's own choice.
 #pragma once
 #include "model.h"
 #include "sample.h"
@@ -25,7 +26,7 @@ struct GenOptions {
 // only after a detection): while the text keeps following the period (m >= allowed periodic matches in a row), the
 // token one period back, the one that would extend the loop, loses mult * base^(min(m, cap) - allowed) of logit.
 // The nudge ends when no periodic run of `allowed` tokens has been seen for `decay` tokens. The state is a function
-// of the token history at each position (verify rows included), so drafting stays exact.
+// of the token history at each position (verify rows included), so drafting does not change the guard.
 struct LoopCfg {
     int mode = 0;
     int span = 32, min_rep = 256, window = 8192, cands = 32;

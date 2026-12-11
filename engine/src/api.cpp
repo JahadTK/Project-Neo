@@ -1,5 +1,6 @@
 // Project Neo: C API for the server (one model, one sequence at a time).
 #include "gen.h"
+#include "mem.h"
 #include "model.h"
 #include "util.h"
 
@@ -14,11 +15,17 @@ struct SoloCtx {
     std::string err;
 };
 
+static std::string g_open_err;
+
 extern "C" {
 
+// why the last solo_open returned null
+const char* solo_open_error() { return g_open_err.c_str(); }
+
+// batch: prompt tokens per forward call, 0 = the largest of 2048, 1024, 512 that fits
 void* solo_open(const char* path, int ctx, int batch, int mtp, int lookup) {
     try {
-        auto* c = new SoloCtx;
+        auto c = std::make_unique<SoloCtx>();
         ModelOptions mo;
         mo.max_ctx = ctx;
         mo.max_batch = batch;
@@ -31,15 +38,24 @@ void* solo_open(const char* path, int ctx, int batch, int mtp, int lookup) {
         if (const char* v = getenv("SOLO_MTP_GATE")) go.mtp_gate = (float)atof(v);
         c->g.reset(new Generator(*c->m, go));
         if (env_int("SOLO_CALIBRATE", 1)) c->g->calibrate();  // =0: prior costs (repeatable drafting, for A/B of outputs)
-        return c;
+        c->m->warm_up();  // no GPU allocation after this point
+        return c.release();
     } catch (const std::exception& e) {
-        fprintf(stderr, "solo_open: %s\n", e.what());
+        g_open_err = e.what();
         return nullptr;
     }
 }
 
 int solo_n_vocab(void* h) { return ((SoloCtx*)h)->m->hp.n_vocab; }
 int solo_n_ctx(void* h) { return ((SoloCtx*)h)->m->opt.max_ctx; }
+int solo_n_batch(void* h) { return ((SoloCtx*)h)->m->opt.max_batch; }
+// VRAM in bytes: free now, free when the engine became ready (equal unless something allocated since)
+void solo_vram(void* h, long* s) {
+    size_t f, t;
+    gpu_mem_info(&f, &t);
+    s[0] = (long)f;
+    s[1] = (long)((SoloCtx*)h)->m->vram_free_ready;
+}
 
 // returns the first sampled token, or -1 on error; *computed: prompt tokens actually run (prefix reuse)
 int solo_prefill(void* h, const int* toks, int n, float temp, int top_k, float top_p, float min_p,
@@ -57,11 +73,12 @@ int solo_prefill(void* h, const int* toks, int n, float temp, int top_k, float t
         return c->g->last();
     } catch (const std::exception& e) {
         fprintf(stderr, "solo_prefill: %s\n", e.what());
+        c->g->reset();  // the recurrent state may be past the recorded sequence
         return -1;
     }
 }
 
-// one step; writes up to cap new tokens to out, returns their count (-1 on error, e.g. context full)
+// one step; writes up to cap new tokens to out, returns their count; -1: the context is full, -2: error
 int solo_step(void* h, int* out, int cap) {
     auto* c = (SoloCtx*)h;
     try {
@@ -73,7 +90,8 @@ int solo_step(void* h, int* out, int cap) {
         return n;
     } catch (const std::exception& e) {
         fprintf(stderr, "solo_step: %s\n", e.what());
-        return -1;
+        c->g->reset();
+        return -2;
     }
 }
 

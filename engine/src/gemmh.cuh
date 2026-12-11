@@ -24,7 +24,7 @@ namespace solo {
 template <int T> __host__ __device__ constexpr bool gh_type() {
     return T == T_Q8_0 || T == T_Q8L || T == T_Q4_K || T == T_Q5_K || T == T_Q6_K || T == T_IQ4_XS || T == T_Q4L ||
            T == T_Q5L || T == T_Q6L || T == T_I4L || T == T_IQ2_XXS || T == T_IQ2_XS || T == T_IQ2_S ||
-           T == T_IQ3_XXS || T == T_IQ3_S || T == T_IQ1_M || T == T_I3L || T == T_I3L8;
+           T == T_IQ3_XXS || T == T_IQ3_S || T == T_IQ1_M || T == T_I3L || T == T_I3L8 || d2_type<T>();
 }
 // SOLO_GH_FLUSH=32 build: fp16 partials of up to 32 terms (one per k of a per-32 scale block), activations in
 // [4, 8): |sum| < 32 * 128 * 8 = 32768. Types with per-16 scales still flush every 16 terms.
@@ -37,7 +37,7 @@ template <int T> __host__ __device__ constexpr bool gh_type() {
 #define GH_XEXP 4
 #endif
 template <int T> __host__ __device__ constexpr int gh_flush() {
-    return (SOLO_GH_FLUSH == 32 && !(T == T_Q6_K || T == T_Q6L || T == T_IQ2_XS || T == T_IQ2_S || T == T_IQ1_M)) ? 32 : 16;
+    return (SOLO_GH_FLUSH == 32 && !(T == T_Q6_K || T == T_Q6L || T == T_IQ2_XS || T == T_IQ2_S || T == T_IQ1_M || T == T_2XSL || T == T_2SL)) ? 32 : 16;
 }
 template <int T> __host__ __device__ constexpr bool gh_min() {
     return T == T_Q4_K || T == T_Q5_K || T == T_Q4L || T == T_Q5L;
@@ -224,6 +224,17 @@ __device__ __forceinline__ void dqi(const uint8_t* __restrict__ row, int sb, int
                 const int gq = (int)((gv >> (8 * k)) & 0xff), sn = -(int)((m >> (8 * k + 7)) & 1);
                 q[4 * h + k] = (gq ^ sn) - sn;
             }
+        }
+    } else if constexpr (d2_type<T>()) {
+        D2Raw r;
+        d2_load<T, false>(row, 4 * sb + j / 8, r);
+        d = d2_scale<T>(r, (j % 8) / 2);
+        uint32_t g[2], s;
+        d2_group<T>(r, j % 8, tb.g, tb.ks, g[0], g[1], s);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const int a = (int)((g[e / 4] >> (8 * (e % 4))) & 255);
+            q[e] = (s >> e) & 1 ? -a : a;
         }
     } else if constexpr (T == T_IQ1_M) {
         const block_iq1_m* x = (const block_iq1_m*)row + sb;

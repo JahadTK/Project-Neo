@@ -52,7 +52,7 @@ struct Layer {
 
 struct ModelOptions {
     int max_ctx = 65536;
-    int max_batch = 512;      // tokens per forward call
+    int max_batch = 512;      // tokens per forward call; 0: the largest of 2048, 1024, 512 that fits
     bool kv_int8 = true;      // q8_0 K/V with Hadamard rotation (as llama.cpp's q8_0 cache); else f16
     bool load_mtp = false;
     int device = 0;
@@ -71,7 +71,7 @@ public:
     // trunk residual rows of the last forward call (T rows of hc*n_embd, device), the MTP input
     const float* h_rows_dev() const;
     // MTP block over T tokens (see model.cu); logits_host (n_vocab floats, last token) may be null
-    void mtp_forward(const int* tokens, int T, int pos0, const float* h_dev, float* logits_host);
+    void mtp_forward(const int* tokens, int T, int pos0, const float* h_dev, float* logits_host, bool kv_only = false);
     const float* mtp_out_dev() const;
     void mtp_catchup(const int* toks, int n, int pos0);
     void mtp_draft(int tok, int pos, int step);
@@ -80,6 +80,9 @@ public:
     // pen (optional): loop guard penalties per row, applied to the logits before sampling (trunk logits only)
     void sample(int rows, const SampleParams& sp, uint64_t seed, int* tok, float* top_p, const RowPen* pen = nullptr);
     void reset();  // clear the sequence state
+    // run every kernel path once at full size (the driver sizes its own buffers then), seal the GPU memory (mem.h)
+    void warm_up();
+    size_t vram_free_ready = 0;  // free VRAM after warm_up()
 
     HParams hp;
     ModelOptions opt;
@@ -95,10 +98,12 @@ public:
     std::unique_ptr<Impl> im;
 
 private:
+    size_t alloc_buffers(int n_attn, int n_recr, int ctx, int batch, bool dry);
+    void reserve(size_t weights, int n_attn, int n_recr);
     void body(int T, int pos0, bool sparse, bool all_logits, bool graph, bool deferred);
-    void mtp_body(int T, int pos0, bool sparse, bool logits, bool graph);
+    void mtp_body(int T, int pos0, bool sparse, bool logits, bool graph, bool kv_only = false);
     void head(const float* res, const float* norm, const DW& down, const DW& up, int n, int nv = 0);
-    void attn_layer(const Layer& L, int T, int pos0, bool sparse, bool graph, const int* dpos = nullptr);
+    void attn_layer(const Layer& L, int T, int pos0, bool sparse, bool graph, const int* dpos = nullptr, bool kv_only = false);
     void ffn_layer(const Layer& L, int T);
 };
 

@@ -2,6 +2,7 @@
 // dequantizes the 64x64 weight tile into shared memory (dq8, exact values) next to the 64x64 activation tile, then
 // every thread accumulates a 4x4 sub-tile in fp32.
 #include "gemm.h"
+#include "mem.h"
 #include "dequant.cuh"
 #include "dot.cuh"
 #include "util.h"
@@ -384,7 +385,8 @@ __global__ void __launch_bounds__(256) k_xprep(const float* __restrict__ X, int 
     for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
     int ex = 0;
     if (mx > 0.f && mx <= 3.0e38f) frexpf(mx, &ex);  // mx = f 2^ex, f in [0.5, 1)
-    const int s = min(GH_XEXP - ex, 120);             // mx 2^s in [2^(GH_XEXP-1), 2^GH_XEXP); tiny blocks stay tiny
+    // mx 2^s in [2^(GH_XEXP-1), 2^GH_XEXP); tiny blocks stay tiny. |s| <= 60: k_gemmL forms ratios of two scales
+    const int s = max(min(GH_XEXP - ex, 60), -60);
     const float sc = ldexpf(1.f, s);
     float sum = 0.f;
     __align__(16) __half h[8];
@@ -724,18 +726,20 @@ __global__ void __launch_bounds__(256) k_build_tiles(const int* __restrict__ ids
 // Same output as k_build_tiles (pairs grouped by expert, in pair order within an expert), 1024 threads: warp w counts
 // the experts of its pair range into its own row of a [32][256] table, the rows are turned into per-expert offsets,
 // and each warp places its pairs in order (rank among the earlier lanes of the same expert by shuffles).
+// mixA > 0 (split tile list): an expert's last tile goes to tiles [mixA, mixA + ntiles[1]) if it has at most cut tokens
+// (for k_gemmS); all others are in tiles [0, ntiles[0])
 __global__ void __launch_bounds__(1024) k_build_tiles2(const int* __restrict__ ids, int npairs, int n_used, int n_expert,
                                                        int bt, int* __restrict__ pairs, int* __restrict__ toks,
-                                                       GTile* __restrict__ tiles, int* __restrict__ ntiles) {
+                                                       GTile* __restrict__ tiles, int* __restrict__ ntiles, int mixA = 0, int cut = 0) {
     __shared__ int cnt[32][256];
-    __shared__ int scan_c[256], scan_t[256];
+    __shared__ int scan_c[256], scan_t[256], scan_b[256];
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
     for (int i = tid; i < 32 * 256; i += 1024) (&cnt[0][0])[i] = 0;
     __syncthreads();
     const int S = (npairs + 31) / 32, p0 = w * S, p1 = min(npairs, p0 + S);
     for (int p = p0 + lane; p < p1; p += 32) atomicAdd(&cnt[w][ids[p]], 1);
     __syncthreads();
-    int c = 0, nt = 0;
+    int c = 0, nt = 0, nb = 0;
     if (tid < 256) {
         for (int v = 0; v < 32; ++v) {
             const int x = cnt[v][tid];
@@ -744,22 +748,32 @@ __global__ void __launch_bounds__(1024) k_build_tiles2(const int* __restrict__ i
         }
         if (tid >= n_expert) c = 0;
         nt = (c + bt - 1) / bt;
+        if (mixA > 0) {
+            const int r = c % bt;
+            nb = r > 0 && r <= cut;
+            nt -= nb;
+        }
         scan_c[tid] = c;
         scan_t[tid] = nt;
+        scan_b[tid] = nb;
     }
     __syncthreads();
     for (int o = 1; o < 256; o <<= 1) {
-        int a = 0, b = 0;
-        if (tid < 256 && tid >= o) a = scan_c[tid - o], b = scan_t[tid - o];
+        int a = 0, b = 0, d = 0;
+        if (tid < 256 && tid >= o) a = scan_c[tid - o], b = scan_t[tid - o], d = scan_b[tid - o];
         __syncthreads();
-        if (tid < 256) scan_c[tid] += a, scan_t[tid] += b;
+        if (tid < 256) scan_c[tid] += a, scan_t[tid] += b, scan_b[tid] += d;
         __syncthreads();
     }
     if (tid < 256) {
         const int off = scan_c[tid] - c, toff = scan_t[tid] - nt;
         for (int v = 0; v < 32; ++v) cnt[v][tid] += off;
-        for (int s = 0, k = 0; s < c; s += bt, ++k) tiles[toff + k] = GTile{tid, off + s, min(bt, c - s)};
-        if (tid == 255) *ntiles = scan_t[255];
+        for (int s = 0, k = 0; k < nt; s += bt, ++k) tiles[toff + k] = GTile{tid, off + s, min(bt, c - s)};
+        if (nb) tiles[mixA + scan_b[tid] - 1] = GTile{tid, off + nt * bt, c - nt * bt};
+        if (tid == 255) {
+            ntiles[0] = scan_t[255];
+            if (mixA > 0) ntiles[1] = scan_b[255];
+        }
     }
     __syncthreads();
     for (int base = p0; base < p1; base += 32) {
@@ -832,12 +846,16 @@ DenseTiles g_dense;
         case T_Q8L: F<T_Q8L>(__VA_ARGS__); break;                                                \
         case T_I3L: F<T_I3L>(__VA_ARGS__); break;                                                \
         case T_I3L8: F<T_I3L8>(__VA_ARGS__); break;                                              \
+        case T_2XXL: F<T_2XXL>(__VA_ARGS__); break;                                              \
+        case T_2XSL: F<T_2XSL>(__VA_ARGS__); break;                                              \
+        case T_2SL: F<T_2SL>(__VA_ARGS__); break;                                                \
+        case T_3XXL: F<T_3XXL>(__VA_ARGS__); break;                                              \
         default: throw std::runtime_error(fmt("unsupported weight type %u", (unsigned)t));       \
     }
 
 void gemm_tiles(const DW& W, const float* X, int ldx, const int* xrow, float* Y, int ldy, const int* yrow,
                 const GTile* tiles, const int* ntiles_dev, int max_tiles, int mode, cudaStream_t st, int bt, int ks,
-                float* part, size_t pstride, int xrows) {
+                float* part, size_t pstride, int xrows, bool prep) {
     if (W.K % 64) throw std::runtime_error("gemm: K must be a multiple of 64");
     if (max_tiles <= 0) return;
     static const int v = env_int("SOLO_GEMM_V", 2);
@@ -848,7 +866,12 @@ void gemm_tiles(const DW& W, const float* X, int ldx, const int* xrow, float* Y,
     }
     if (hok) {
         const long warps = (long)xrows * (W.K / 256);
-        k_xprep<<<(unsigned)((warps + 7) / 8), 256, 0, st>>>(X, ldx, xrows, (int)W.K, g_xh, g_xsinv, g_xs16);
+        if (prep) k_xprep<<<(unsigned)((warps + 7) / 8), 256, 0, st>>>(X, ldx, xrows, (int)W.K, g_xh, g_xsinv, g_xs16);
+        if (bt == 8 && gemm_small_ok(W) && xrow && yrow && !mode && ks == 1) {
+            gemm_small_launch(W, g_xh, g_xsinv, xrow, Y, ldy, yrow, tiles, ntiles_dev, max_tiles, st);
+            CK(cudaGetLastError());
+            return;
+        }
         SOLO_TYPE_SWITCH(W.type, launchH, W, xrow, Y, ldy, yrow, tiles, ntiles_dev, max_tiles, mode, bt, st, ks, part, pstride);
     } else if (v == 1) {
         SOLO_TYPE_SWITCH(W.type, launch, W, X, ldx, xrow, Y, ldy, yrow, tiles, ntiles_dev, max_tiles, mode, st);
@@ -873,24 +896,49 @@ float* g_kpart = nullptr;
 constexpr size_t KPART_N = (size_t)8 << 20;
 }  // namespace
 
+// most rows of X one half2 GEMM call can prepare (a multiple of 64)
+int gemm_row_cap(const DW& W) {
+    return g_xh_cap ? std::max<int>(64, (int)(g_xh_cap / W.K) / 64 * 64) : 1 << 30;
+}
+
 void gemm(const DW& W, const float* X, float* Y, int T, int ldy, int mode, cudaStream_t st) {
     // matrices of few rows get 16-token tiles, and K split in parts of 1024 (deterministic partial sums)
-    int bt = (W.M < 1024 && W.K < 4096) ? 16 : 64;
+    static const int gn_sm = env_int("SOLO_GN_SM", 32);  // tile width of the matrices with few rows (shared expert)
+    int bt = (W.M < 1024 && W.K < 4096) ? (g_gn && g_h2 ? gn_sm : 16) : 64;
     static const int gn_dbt = env_int("SOLO_GN_DBT", 32);  // k_gemmN dense tile width (test switch)
-    if (bt == 64 && g_gn && g_h2) bt = gn_dbt;
+    static const int gn_d64 = env_int("SOLO_GN_D64", 1);  // 64-token tiles (512-thread k_gemmN) for K >= 2048
+    if (bt == 64 && g_gn && g_h2) bt = (gn_d64 && W.K >= 2048 && W.M >= 1024) ? 64 : gn_dbt;
+    // SOLO_GN_D128: 128-token tiles (k_gemmL with 8x8 register tiles) for the lane-sliced types once T fills two of them
+    static const int gn_d128 = env_int("SOLO_GN_D128", 1) && env_int("SOLO_GN_L", 1);
+    const bool ls = W.type == T_Q4L || W.type == T_Q5L || W.type == T_Q6L || W.type == T_I4L;
+    if (bt == 64 && gn_d64 && gn_d128 && ls && g_gn && g_h2 && T >= 256) bt = 128;
+    static const int gn_q128 = env_int("SOLO_GN_Q128", 1);  // the Q8L matrices (hc mixers, shared expert) too
+    if (W.type == T_Q8L && gn_q128 && gn_d128 && g_gn && g_h2 && T >= 256) bt = 128;
     int ks = W.M < 1024 && W.K >= 2048 ? std::min<int>((int)(W.K / 1024), 8) : 1;
+    if (bt == 128) {
+        // one block per SM: a few long blocks leave SMs idle in the last round (M = 2048, T = 1024: 128 blocks on 56 SMs).
+        // Split K in 2 or 3 parts when that shortens the rounds by more than a tenth.
+        static const int ksd = env_int("SOLO_GN_KSD", 1);
+        const int nb = ((T + 127) / 128) * (int)((W.M + 127) / 128);
+        double best = (nb + 55) / 56;
+        ks = 1;
+        for (int k = 2; ksd && k <= std::min<int>(W.M < 1024 ? 8 : 3, (int)(W.K / 512)) && (size_t)k * T * ldy <= KPART_N; ++k) {
+            const double c = (double)((nb * k + 55) / 56) / k;
+            if (c < 0.9 * best) best = c, ks = k;
+        }
+    }
     const size_t pstride = (size_t)T * ldy;
     if (ks > 1) {
-        if (!g_kpart) CK(cudaMalloc(&g_kpart, KPART_N * 4));
+        if (!g_kpart) g_kpart = (float*)gpu_alloc(KPART_N * 4, "split-K sums");
         if ((size_t)ks * pstride > KPART_N) ks = std::max<int>(1, (int)(KPART_N / pstride));
     }
     const int n = (T + bt - 1) / bt;
     if (n > g_dense.cap) {
-        if (g_dense.tiles) cudaFree(g_dense.tiles);
-        if (g_dense.n) cudaFree(g_dense.n);
+        if (g_dense.tiles) gpu_free(g_dense.tiles);
+        if (g_dense.n) gpu_free(g_dense.n);
         g_dense.cap = std::max(n, 64);
-        CK(cudaMalloc(&g_dense.tiles, g_dense.cap * sizeof(GTile)));
-        CK(cudaMalloc(&g_dense.n, sizeof(int)));
+        g_dense.tiles = (GTile*)gpu_alloc(g_dense.cap * sizeof(GTile), "dense tiles");
+        g_dense.n = (int*)gpu_alloc(sizeof(int), "dense tiles");
     }
     k_dense_tiles<<<(n + 63) / 64, 64, 0, st>>>(g_dense.tiles, g_dense.n, T, bt);
     gemm_tiles(W, X, (int)W.K, nullptr, Y, ldy, nullptr, g_dense.tiles, g_dense.n, n, mode, st, bt, ks, g_kpart, pstride, T);
@@ -909,6 +957,14 @@ void moe_build_tiles(const int* ids, int T, int n_used, int n_expert, int bt, in
         k_build_tiles2<<<1, 1024, 0, st>>>(ids, T * n_used, n_used, n_expert, bt, pairs, toks, tiles, ntiles);
 }
 
+int moe_mix_off(int T, int n_used, int n_expert, int bt) { return T * n_used / bt + n_expert; }
+void moe_build_tiles_mixed(const int* ids, int T, int n_used, int n_expert, int bt, int cut, int* pairs, int* toks, GTile* tiles,
+                           int* ntiles, cudaStream_t st) {
+    if (n_expert != 256 || T * n_used > 32 * 1024) throw std::runtime_error("moe mixed tiles: 256 experts, <= 32K pairs");
+    k_build_tiles2<<<1, 1024, 0, st>>>(ids, T * n_used, n_used, n_expert, bt, pairs, toks, tiles, ntiles,
+                                        moe_mix_off(T, n_used, n_expert, bt), cut);
+}
+
 void moe_combine(const float* yp, const float* w, float* moe, int T, int n_used, int n_embd, cudaStream_t st) {
     k_moe_combine<<<dim3((n_embd + 255) / 256, T), 256, 0, st>>>(yp, w, moe, n_used, n_embd);
 }
@@ -917,22 +973,29 @@ void moe_combine(const float* yp, const float* w, float* moe, int T, int n_used,
 }  // namespace solo
 
 namespace solo {
-// allocate the GEMM's tile list and split-K scratch up front (before any CUDA graph capture)
+// VRAM gemm_init(max_T) takes
+size_t gemm_vram(int max_T) {
+    const size_t cap = (size_t)max_T * 8192;
+    size_t n = gpu_round(1024 * sizeof(GTile)) + gpu_round(4) + gpu_round(KPART_N * 4);
+    if (env_int("SOLO_GEMM_H2", 1)) n += gpu_round(cap * 2) + gpu_round(cap / 256 * 4) + gpu_round(cap / 16 * 4);
+    return n;
+}
+// allocate the GEMM's tile list and split-K scratch up front (nothing is allocated later, see mem.h)
 void gemm_init(int max_T) {
     if (env_int("SOLO_GEMM_H2", 1) && !g_xh) {
         // largest X: max_T rows of K = 8192 (hc down_inject), or max_T * 8 rows of 512 (expert down)
         g_xh_cap = (size_t)max_T * 8192;
-        CK(cudaMalloc(&g_xh, g_xh_cap * sizeof(__half)));
-        CK(cudaMalloc(&g_xsinv, g_xh_cap / 256 * sizeof(float)));
-        CK(cudaMalloc(&g_xs16, g_xh_cap / 16 * sizeof(float)));
+        g_xh = (__half*)gpu_alloc(g_xh_cap * sizeof(__half), "fp16 activations");
+        g_xsinv = (float*)gpu_alloc(g_xh_cap / 256 * sizeof(float), "fp16 activations");
+        g_xs16 = (float*)gpu_alloc(g_xh_cap / 16 * sizeof(float), "fp16 activations");
         fprintf(stderr, "solo: half2 prompt GEMM on (SOLO_GEMM_H2=0 for fp32): fp16 weights q and activations, 16-term partials\n");
     }
     if (!g_dense.tiles) {
         g_dense.cap = 1024;
-        CK(cudaMalloc(&g_dense.tiles, g_dense.cap * sizeof(GTile)));
-        CK(cudaMalloc(&g_dense.n, sizeof(int)));
+        g_dense.tiles = (GTile*)gpu_alloc(g_dense.cap * sizeof(GTile), "dense tiles");
+        g_dense.n = (int*)gpu_alloc(sizeof(int), "dense tiles");
     }
-    if (!g_kpart) CK(cudaMalloc(&g_kpart, KPART_N * 4));
+    if (!g_kpart) g_kpart = (float*)gpu_alloc(KPART_N * 4, "split-K sums");
 }
 
 // tests: 0 = fp32 GEMM, 1 = half2 GEMM (whichever SOLO_GEMM_N selects)
@@ -947,12 +1010,12 @@ void gemm_h2_check(const DW& W, const char* name) {
     SOLO_TYPE_SWITCH(W.type, gh_ok, ok);
     if (!ok) return;
     unsigned* bad;
-    CK(cudaMalloc(&bad, 4));
+    bad = (unsigned*)gpu_tmp(4);
     CK(cudaMemset(bad, 0, 4));
     SOLO_TYPE_SWITCH(W.type, gh_check, W, bad);
     unsigned h = 0;
     CK(cudaMemcpy(&h, bad, 4, cudaMemcpyDeviceToHost));
-    CK(cudaFree(bad));
+    gpu_tmp_free(bad);
     if (h) throw std::runtime_error(fmt("gemm half2: %u values of %s do not decompose exactly", h, name));
 }
 }  // namespace solo

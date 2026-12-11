@@ -30,7 +30,7 @@ void gdn_conv(const float* qkvz, int ld, float* conv_state, const float* w, floa
 void gdn_gates(const float* ba, const float* dt, const float* a, float* beta, float* g, int T, int nvh,
                cudaStream_t st);
 void gdn_delta(const float* qkv, float* state, const float* beta, const float* g, float* out, int T, int nkh, int nvh, bool commit,
-               float eps, cudaStream_t st);
+               float eps, cudaStream_t st, float* kq = nullptr);  // kq: 2 T nkh 128 floats of scratch, for T >= 17
 void gdn_out_norm(const float* o, const float* z, int ldz, const float* w, float* out, int T, int nvh, float eps,
                   cudaStream_t st);
 
@@ -102,6 +102,13 @@ void shared_ffn(const DW& g, const DW& u, const DW& d, const float* wsg, const f
 namespace solo {
 // hc mixer tail (hc_lo + up-projection + hc_mix) in one launch, for small windows
 uint32_t i3l_repack(uint8_t* d, int64_t K, int64_t nrows, cudaStream_t st);
+uint32_t d2l_repack(uint32_t type, uint8_t* d, int64_t K, int64_t nrows, cudaStream_t st);
+// round 7: hc_post_norm (mode 2) / hc_norm (mode 1) / nothing (mode 0) + down_inject matvec + hc_up_mix in one
+// persistent launch (hctail.cuh); Q8L di (K = 4 n_embd, M = 256 or 260) and up (K = 256), T <= 8. False if not usable.
+bool hc_tail(const DW& di, const DW& up, float* res, const float* out, const float* inject_in, const float* nw,
+             float* xn, float* mixed, float* inject_out, int mode, int T, int n_embd, float eps, cudaStream_t st);
+void hc_tail_init();      // its scratch (allocated once)
+size_t hc_tail_vram();    // bytes hc_tail_init takes
 void hc_up_mix(const DW& up, const float* part, int P, int nr, bool has_inject, const float* xn, float* mixed, float* inject,
                int T, int n_embd, cudaStream_t st);
 }

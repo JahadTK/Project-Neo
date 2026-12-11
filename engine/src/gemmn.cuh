@@ -18,11 +18,12 @@
 
 namespace solo {
 
-// test switch (bench_gh): bit 0 = skip the weight dequant (constant weights), bit 1 = skip the multiply-adds
+// test switch (bench_gh GH_DBG): bit 0 = skip the weight dequant (constant weights), bit 1 = skip the multiply-adds,
+// bit 2 = all lanes of a warp load the same row, bit 3 = no weight loads, bit 4 = no activation loads
 static __device__ int g_gn_dbg = 0;
 
 template <int T> __host__ __device__ constexpr int gn_flush() {
-    return (T == T_Q6_K || T == T_Q6L || T == T_IQ2_XS || T == T_IQ2_S || T == T_IQ1_M) ? 16 : 32;
+    return (T == T_Q6_K || T == T_Q6L || T == T_IQ2_XS || T == T_IQ2_S || T == T_IQ1_M || T == T_2XSL || T == T_2SL) ? 16 : 32;
 }
 
 __device__ __forceinline__ uint32_t gn_pair(int a, int b) {  // fp16 (a, b), exact for |a|, |b| <= 512
@@ -219,6 +220,13 @@ __device__ __forceinline__ void dql(const uint8_t* __restrict__ row, int k, GnRa
         r.c = __ldg(x->scales + ib);
         r.d = __ldg(x->qs + QK_K / 8 + 4 * ib + il) | ((uint32_t)__ldg(x->qs + QK_K / 8 + 4 * ib + il + 1) << 8);
         r.e = __ldg((const uint16_t*)&x->d);
+    } else if constexpr (d2_type<T>()) {
+        D2Raw s;
+        d2_load<T, false>(row, k >> 6, s);
+        r.a = s.w[0], r.b = s.w[1], r.c = s.w[2], r.d = s.w[3], r.h = s.d;
+        if constexpr (d2_words<T>() >= 5) r.e = s.w[4];
+        if constexpr (d2_words<T>() >= 6) r.f = s.w[5];
+        if constexpr (T == T_2XSL) r.g = s.sc;
     } else if constexpr (T == T_IQ3_XXS) {
         const block_iq3_xxs* x = (const block_iq3_xxs*)row + (k >> 8);
         const int j = (k & 255) >> 3, ib = j / 4, il = j % 4;
@@ -313,6 +321,16 @@ __device__ __forceinline__ void dqd(const uint8_t* __restrict__ row, int k, cons
         const uint2 g1 = g[((r.a >> 8) & 255) | ((r.b << (6 - 2 * il)) & 0x300)];
         v0 = gn_grid8(g0.x, g0.y, r.d & 255);
         v1 = gn_grid8(g1.x, g1.y, (r.d >> 8) & 255);
+    } else if constexpr (d2_type<T>()) {
+        D2Raw s;
+        s.w[0] = r.a, s.w[1] = r.b, s.w[2] = r.c, s.w[3] = r.d, s.w[4] = r.e, s.w[5] = r.f, s.sc = r.g, s.d = r.h;
+        const int t = (k >> 3) & 7;  // even
+        d = d2_scale<T>(s, t / 2);
+        uint32_t g0, g1, sg;
+        d2_group<T>(s, t, tb.g, tb.ks, g0, g1, sg);
+        v0 = gn_grid8(g0, g1, sg);
+        d2_group<T>(s, t + 1, tb.g, tb.ks, g0, g1, sg);
+        v1 = gn_grid8(g0, g1, sg);
     } else if constexpr (T == T_IQ3_XXS) {
         const int il = ((k & 255) >> 3) % 4;
         d = gn_h(r.c) * (0.5f + (r.b >> 28)) * 0.5f;
@@ -337,40 +355,50 @@ __device__ __forceinline__ half2 gn_h2(const uint4& v, int p) {
     return *(const half2*)&u;
 }
 
-// one 8-k step (4 k pairs) of the register tile; FIRST: the step opens a flush period (multiply instead of add)
+// one 8-k step (4 k pairs) of the register tile; FIRST: the step opens a flush period (multiply instead of add).
+// The activations of the step are loaded once, the weights one row at a time (fewer live registers).
 template <bool FIRST, int RTE, int RME, int RM, int RT, int NTX, int NTY, int SP>
 __device__ __forceinline__ void gn_step(const __half (*__restrict__ Wb)[SP], const __half (*__restrict__ Xb)[SP], int kk,
                                         int ty, int tx, half2 (&ah)[RM][RT]) {
-    uint4 wq[RME], xq[RTE];
-#pragma unroll
-    for (int i = 0; i < RME; ++i) wq[i] = *(const uint4*)&Wb[ty + NTY * i][kk];
+    uint4 xq[RTE];
 #pragma unroll
     for (int j = 0; j < RTE; ++j) xq[j] = *(const uint4*)&Xb[tx + NTX * j][kk];
 #pragma unroll
-    for (int p = 0; p < 4; ++p)
+    for (int i = 0; i < RME; ++i) {
+        const uint4 wq = *(const uint4*)&Wb[ty + NTY * i][kk];
 #pragma unroll
-        for (int i = 0; i < RME; ++i)
+        for (int p = 0; p < 4; ++p)
 #pragma unroll
             for (int j = 0; j < RTE; ++j) {
-                const half2 w = gn_h2(wq[i], p), x = gn_h2(xq[j], p);
+                const half2 w = gn_h2(wq, p), x = gn_h2(xq[j], p);
                 ah[i][j] = (FIRST && p == 0) ? __hmul2(w, x) : __hfma2(w, x, ah[i][j]);
             }
+    }
 }
 
-// Tile BM = 128 rows x BT tokens, stage of 32 k. Thread (ty, tx) owns rows ty + NTY i and tokens tx + NTX j.
-template <int T, int BT, int RM, int RT>
-__global__ void __launch_bounds__(256) k_gemmN(const uint8_t* __restrict__ W, size_t rb, size_t eb, int K, int M,
+// Tile BM rows x BT tokens, stage of BK k (BM * BK = 4096: one 16-value weight unit per thread). Thread (ty, tx)
+// owns rows ty + NTY i and tokens tx + NTX j. BK = 16 (experts, BM = 256): a 32-k flush period spans two stages
+// (the fp16 partials carry across the stage boundary; same grouping as BK = 32).
+// NTH = 512 (BT = 64 with 4x4 register tiles): threads 0-255 stage the weights, 256-511 the activations (warp-uniform
+// roles), all 512 multiply; one block per SM (16 warps, as two 256-thread blocks).
+template <int T, int BM, int BT, int BK, int RM, int RT, int NTH = 256>
+__global__ void __launch_bounds__(NTH, NTH == 512 ? 1 : (RM * RT >= 16 && BM == 128) ? 2 : 1) k_gemmN(const uint8_t* __restrict__ W, size_t rb, size_t eb, int K, int M,
                                                 const __half* __restrict__ Xh, const float* __restrict__ sinv,
                                                 const float* __restrict__ xs16, const int* __restrict__ xrow,
                                                 float* __restrict__ Y, int ldy, const int* __restrict__ yrow,
                                                 const GTile* __restrict__ tiles, const int* __restrict__ ntiles,
                                                 int mode, float* __restrict__ part, size_t pstride, int swapxy) {
-    constexpr int BM = 128, BK = 32, SP = BK + 8;  // row stride 80 bytes: 16-byte accesses of 8 lanes hit 32 banks
-    constexpr int NTX = BT / RT, NTY = BM / RM;
-    static_assert(NTX * NTY == 256, "256 threads");
-    static_assert(BT * 4 <= 256, "one uint4 of activations per thread per stage");
+    constexpr int SP = BK + 8;  // row stride 80 / 48 bytes: the 16-byte accesses of 8 lanes hit distinct banks
+    constexpr int NTX = BT / RT, NTY = BM / RM, XU = BK / 8;  // XU: 8-value activation units per token
+    constexpr int WU = BM * BK / 16;  // 16-value weight units per stage
+    static_assert(NTX * NTY == NTH, "thread count");
+    static_assert(WU == 256, "one weight unit per staging thread");
+    static_assert(BT * XU <= 256, "one uint4 of activations per thread per stage");
+    constexpr bool SPLIT = NTH >= WU + BT * XU;  // separate weight and activation staging threads
     constexpr bool MIN = gh_min<T>();
+    static_assert(!MIN || BK == 32, "K-quant mins per 32 values need 32-k stages");
     constexpr int FL = gn_flush<T>();
+    constexpr int NH = BK / 16;  // scale groups (16 values) per stage
     // swapxy (dense): consecutive blocks take the token tiles of one row tile, so its weights are reused from L2
     const int tix = swapxy ? blockIdx.x : blockIdx.y;
     if (tix >= *ntiles) return;
@@ -380,7 +408,7 @@ __global__ void __launch_bounds__(256) k_gemmN(const uint8_t* __restrict__ W, si
     constexpr int NB = qtab_words<T>() > 1024 ? 1 : 2;
     __shared__ __align__(16) __half Ws[NB][BM][SP];
     __shared__ __align__(16) __half Xs[NB][BT][SP];
-    __shared__ float Ds[NB][2][BM];
+    __shared__ float Ds[NB][NH][BM];
     __shared__ float Ms[MIN ? NB : 1][MIN ? BM : 1];
     __shared__ float Ss[NB][BT], Xm[MIN ? NB : 1][MIN ? BT : 1];
     __shared__ int xr[BT];
@@ -388,7 +416,8 @@ __global__ void __launch_bounds__(256) k_gemmN(const uint8_t* __restrict__ W, si
     const QTab tb = qtab_load<T>(tabs);
     const int tid = threadIdx.x;
     __shared__ uint32_t i4t[T == T_I4L ? 256 : 1];  // I4L: byte (two table indices) -> fp16 pair of table values
-    if constexpr (T == T_I4L) i4t[tid] = gn_pair(kvalues_iq4nl[tid & 15], kvalues_iq4nl[tid >> 4]);
+    if constexpr (T == T_I4L)
+        if (tid < 256) i4t[tid] = gn_pair(kvalues_iq4nl[tid & 15], kvalues_iq4nl[tid >> 4]);
     if (tid < BT) {
         const int i = tl.start + tid;
         xr[tid] = tid < tl.cnt ? (xrow ? xrow[i] : i) : -1;
@@ -408,31 +437,33 @@ __global__ void __launch_bounds__(256) k_gemmN(const uint8_t* __restrict__ W, si
         }
     __syncthreads();
     // staging roles: weights = one row, 16 k (two groups of 8); activations = one token, 8 k
-    const int wrow = tid % BM, wh = tid / BM;
+    const bool isw = !SPLIT || tid < WU;
+    const int wrow = tid % BM, wh = isw ? tid / BM : 0;
     const bool wok = m0 + wrow < M;
-    const uint8_t* wr = W + (size_t)tl.e * eb + (size_t)(wok ? m0 + wrow : 0) * rb;
-    const int xtok = tid >> 2, xp = tid & 3;
-    const bool xact = tid < BT * 4;
-    const int xrr = xact ? xr[xtok] : -1;
-    const __half* xsrc = Xh + (size_t)(xrr >= 0 ? xrr : 0) * K + xp * 8;
+    const uint8_t* wr = W + (size_t)tl.e * eb + (size_t)(wok ? m0 + ((dbg & 4) ? (wrow & ~31) : wrow) : 0) * rb;
+    const int xt = SPLIT ? (tid >= NTH - BT * XU ? tid - (NTH - BT * XU) : 0) : tid;
+    const int xtok = xt / XU, xp = xt % XU;
+    const bool xact = SPLIT ? tid >= NTH - BT * XU : tid < BT * XU;
+    const int xrr = xact ? xr[xtok] : -1;  // tid >= BT * XU: no activation slot (xr not read)
     uint4 wv0, wv1, xv;
     GnRaw raw;
-    float wd = 0.f, wm = 0.f, xsi = 0.f, xsm = 0.f;
+    // xsm + xsm1 at the commit (not at the load: the add would wait for the loads before the stage's multiply-adds)
+    float wd = 0.f, wm = 0.f, xsi = 0.f, xsm = 0.f, xsm1 = 0.f;
+    // Global loads without branches: a load issued inside a divergent region makes the compiler wait for it at the
+    // reconvergence point, i.e. before this stage's multiply-adds. Rows past M and empty token slots load row 0
+    // (valid memory); their values are dropped at the decode / commit.
+    const __half* xsl = Xh + (size_t)(xrr >= 0 ? xrr : 0) * K + xp * 8;
+    const float* sil = sinv + (size_t)(xrr >= 0 ? xrr : 0) * (K / 256);
+    const float* sml = xs16 + (size_t)(xrr >= 0 ? xrr : 0) * (K / 16);
     auto load = [&](int k0) {  // global loads of stage k0 (weights raw, activations)
-        if (wok && !(dbg & 1)) dql<T>(wr, k0 + 16 * wh, raw);
-        if (xact) {
-            xv = xrr >= 0 ? *(const uint4*)(xsrc + k0) : make_uint4(0, 0, 0, 0);
-            if (xp == 0) {
-                xsi = xrr >= 0 ? sinv[(size_t)xrr * (K / 256) + k0 / 256] : 0.f;
-                if constexpr (MIN) {
-                    const float* s = xs16 + (size_t)(xrr >= 0 ? xrr : 0) * (K / 16) + k0 / 16;
-                    xsm = xrr >= 0 ? s[0] + s[1] : 0.f;
-                }
-            }
-        }
+        if (isw && !(dbg & 8)) dql<T>(wr, k0 + 16 * wh, raw);
+        if ((!SPLIT || xact) && !(dbg & 16)) xv = *(const uint4*)(xsl + k0);
+        xsi = sil[k0 / 256];
+        if constexpr (MIN) xsm = sml[k0 / 16], xsm1 = sml[k0 / 16 + 1];
     };
     auto decode = [&](int k0) {
-        if (wok && !(dbg & 1)) {
+        if (!isw) {
+        } else if (wok && !(dbg & 1)) {
             dqd<T>(wr, k0 + 16 * wh, raw, wv0, wv1, wd, wm, tb, i4t);
         } else if (wok) {
             wv0 = wv1 = make_uint4(0x3c003c00u, 0x3c003c00u, 0x3c003c00u, 0x3c003c00u);
@@ -444,16 +475,18 @@ __global__ void __launch_bounds__(256) k_gemmN(const uint8_t* __restrict__ W, si
         }
     };
     auto commit = [&](int b) {
-        *(uint4*)&Ws[b][wrow][16 * wh] = wv0;
-        *(uint4*)&Ws[b][wrow][16 * wh + 8] = wv1;
-        Ds[b][wh][wrow] = wd;
-        if constexpr (MIN)
-            if (wh == 0) Ms[b][wrow] = wm;
+        if (isw) {
+            *(uint4*)&Ws[b][wrow][16 * wh] = wv0;
+            *(uint4*)&Ws[b][wrow][16 * wh + 8] = wv1;
+            Ds[b][wh][wrow] = wd;
+            if constexpr (MIN)
+                if (wh == 0) Ms[b][wrow] = wm;
+        }
         if (xact) {
-            *(uint4*)&Xs[b][xtok][8 * xp] = xv;
+            *(uint4*)&Xs[b][xtok][8 * xp] = xrr >= 0 ? xv : make_uint4(0, 0, 0, 0);
             if (xp == 0) {
-                Ss[b][xtok] = xsi;
-                if constexpr (MIN) Xm[b][xtok] = xsm;
+                Ss[b][xtok] = xrr >= 0 ? xsi : 0.f;
+                if constexpr (MIN) Xm[b][xtok] = xrr >= 0 ? xsm + xsm1 : 0.f;
             }
         }
     };
@@ -463,66 +496,78 @@ __global__ void __launch_bounds__(256) k_gemmN(const uint8_t* __restrict__ W, si
     commit(0);
     __syncthreads();
     int b = 0;
-    for (int k0 = kb; k0 < ke; k0 += BK) {
-        const bool more = k0 + BK < ke;
-        if (more) load(k0 + BK);
-        float si[RT];
+    // a 32-k flush period = 32 / BK stages (PH = the stage's phase in it, compile time)
+    for (int k0 = kb; k0 < ke; k0 += 32) {
 #pragma unroll
-        for (int j = 0; j < RT; ++j) si[j] = Ss[b][tx + NTX * j];
-        // one stage: 4 steps of 8 k, flushes; RTE = token columns computed (RT, or RT / 2 when the tile holds at
-        // most BT / 2 tokens: the other columns are empty for every thread of the block)
-        auto stage = [&](auto rte, auto rme) {
-            constexpr int RTE = decltype(rte)::value, RME = decltype(rme)::value;
-            auto flush = [&](int h) {  // each half holds FL / 2 <= 16 products
+        for (int PH = 0; PH < 32 / BK; ++PH) {
+            const int ks = k0 + PH * BK;
+            const bool more = ks + BK < ke;
+            if (more) load(ks + BK);
+            float si[RT];
 #pragma unroll
-                for (int i = 0; i < RME; ++i) {
-                    const float dr = Ds[b][h][ty + NTY * i];
+            for (int j = 0; j < RT; ++j) si[j] = Ss[b][tx + NTX * j];
+            // the stage's steps of 8 k (g = index of the step in the 32-k period), flushes; RTE = token columns
+            // computed: the columns that hold tokens (token tx + NTX j; the tile holds tl.cnt), 1 to RT; the other columns are
+            // empty for every thread of the block
+            auto stage = [&](auto rte, auto rme) {
+                constexpr int RTE = decltype(rte)::value, RME = decltype(rme)::value;
+                auto flush = [&](int h) {  // each half holds FL / 2 <= 16 products
 #pragma unroll
-                    for (int j = 0; j < RTE; ++j) {
-                        const float f = __low2float(ah[i][j]) + __high2float(ah[i][j]);
-                        acc[i][j] = fmaf(dr * si[j], f, acc[i][j]);
+                    for (int i = 0; i < RME; ++i) {
+                        const float dr = Ds[b][h][ty + NTY * i];
+#pragma unroll
+                        for (int j = 0; j < RTE; ++j) {
+                            const float f = __low2float(ah[i][j]) + __high2float(ah[i][j]);
+                            acc[i][j] = fmaf(dr * si[j], f, acc[i][j]);
+                        }
                     }
+                };
+#pragma unroll
+                for (int st = 0; st < BK / 8; ++st) {
+                    const int g = PH * (BK / 8) + st;  // compile time after unrolling
+                    if (g == 0 || (FL == 16 && g == 2))
+                        gn_step<true, RTE, RME, RM, RT, NTX, NTY, SP>(Ws[b], Xs[b], 8 * st, ty, tx, ah);
+                    else
+                        gn_step<false, RTE, RME, RM, RT, NTX, NTY, SP>(Ws[b], Xs[b], 8 * st, ty, tx, ah);
+                    if ((FL == 16 && g == 1) || g == 3) flush(st / 2);
                 }
             };
-            gn_step<true, RTE, RME, RM, RT, NTX, NTY, SP>(Ws[b], Xs[b], 0, ty, tx, ah);
-            gn_step<false, RTE, RME, RM, RT, NTX, NTY, SP>(Ws[b], Xs[b], 8, ty, tx, ah);
-            if constexpr (FL == 16) flush(0);
-            gn_step<FL == 16, RTE, RME, RM, RT, NTX, NTY, SP>(Ws[b], Xs[b], 16, ty, tx, ah);
-            gn_step<false, RTE, RME, RM, RT, NTX, NTY, SP>(Ws[b], Xs[b], 24, ty, tx, ah);
-            flush(1);
-        };
-        if (!(dbg & 2)) {
-            // and RME = 1 row group when the rows past M leave only rows ty < NTY (last tile of a short matrix)
-            using RTh = std::integral_constant<int, (RT >= 2 ? RT / 2 : RT)>;
-            using RTf = std::integral_constant<int, RT>;
-            if (RM > 1 && M - m0 <= NTY) stage(RTf{}, std::integral_constant<int, 1>{});
-            else if (RT >= 2 && tl.cnt <= BT / 2) stage(RTh{}, std::integral_constant<int, RM>{});
-            else stage(RTf{}, std::integral_constant<int, RM>{});
-        }
-        if constexpr (MIN) {  // min term per 32-value block
-#pragma unroll
-            for (int i = 0; i < RM; ++i) {
-                const float mr = Ms[b][ty + NTY * i];
-#pragma unroll
-                for (int j = 0; j < RT; ++j) acc[i][j] = fmaf(-(mr * si[j]), Xm[b][tx + NTX * j], acc[i][j]);
+            if (!(dbg & 2)) {
+                // and RME = 1 row group when the rows past M leave only rows ty < NTY (last tile of a short matrix)
+                using RTh = std::integral_constant<int, (RT >= 2 ? RT / 2 : RT)>;
+                using RTf = std::integral_constant<int, RT>;
+                if (RM > 1 && M - m0 <= NTY) stage(RTf{}, std::integral_constant<int, 1>{});
+                else if (RT == 4 && tl.cnt <= NTX) stage(std::integral_constant<int, 1>{}, std::integral_constant<int, RM>{});
+                else if (RT >= 2 && tl.cnt <= BT / 2) stage(RTh{}, std::integral_constant<int, RM>{});
+                else if (RT == 4 && tl.cnt <= 3 * NTX) stage(std::integral_constant<int, 3>{}, std::integral_constant<int, RM>{});
+                else stage(RTf{}, std::integral_constant<int, RM>{});
             }
-        }
-        if constexpr (NB == 2) {
-            if (more) {
-                decode(k0 + BK);
-                commit(b ^ 1);
+            if constexpr (MIN) {  // min term per 32-value block
+#pragma unroll
+                for (int i = 0; i < RM; ++i) {
+                    const float mr = Ms[b][ty + NTY * i];
+#pragma unroll
+                    for (int j = 0; j < RT; ++j) acc[i][j] = fmaf(-(mr * si[j]), Xm[b][tx + NTX * j], acc[i][j]);
+                }
             }
-            __syncthreads();
-            b ^= 1;
-        } else {
-            if (more) decode(k0 + BK);
-            __syncthreads();
-            if (more) commit(0);
-            __syncthreads();
+            if constexpr (NB == 2) {
+                if (more) {
+                    decode(ks + BK);
+                    commit(b ^ 1);
+                }
+                __syncthreads();
+                b ^= 1;
+            } else {
+                if (more) decode(ks + BK);
+                __syncthreads();
+                if (more) commit(0);
+                __syncthreads();
+            }
         }
     }
     // outputs through shared memory (the stage buffers, free now) so each warp stores consecutive rows of a token
-    constexpr int SROW = BM + 1, CT = (NB * BM * SP / 2) / SROW >= 32 ? 32 : 16;
+    constexpr int SROW = BM + 1, CF = (NB * BM * SP / 2) / SROW, CT = CF >= 32 ? 32 : CF >= 16 ? 16 : 8;
+    static_assert(CF >= 8, "output staging");
     float* S = (float*)&Ws[0][0][0];
     float* dst = gridDim.z > 1 ? part + (size_t)blockIdx.z * pstride : Y;
     const bool add = mode && gridDim.z == 1;
@@ -536,7 +581,7 @@ __global__ void __launch_bounds__(256) k_gemmN(const uint8_t* __restrict__ W, si
                 for (int i = 0; i < RM; ++i) S[tok * SROW + ty + NTY * i] = acc[i][j];
         }
         __syncthreads();
-        for (int idx = tid; idx < CT * BM; idx += 256) {
+        for (int idx = tid; idx < CT * BM; idx += NTH) {
             const int tk = c * CT + idx / BM, r = idx % BM;
             if (tk < tl.cnt && m0 + r < M) {
                 const int yr = yrow ? yrow[tl.start + tk] : tl.start + tk;
@@ -547,6 +592,48 @@ __global__ void __launch_bounds__(256) k_gemmN(const uint8_t* __restrict__ W, si
         }
         __syncthreads();
     }
+}
+
+
+}  // namespace solo
+#include "gemml.cuh"
+namespace solo {
+
+// Launch: dense (xrow == yrow == nullptr) and expert tiles of bt tokens.
+template <int T>
+void gn_launch(const DW& W, const __half* xh, const float* xsinv, const float* xs16, const int* xrow, float* Y, int ldy,
+               const int* yrow, const GTile* tiles, const int* ntiles, int max_tiles, int mode, int bt, cudaStream_t st,
+               int ks, float* part, size_t pstride) {
+    const int sw = xrow == nullptr && yrow == nullptr;  // dense: the token tiles of a row tile run together
+    auto grid = [&](int bm) {
+        const unsigned rt = (unsigned)((W.M + bm - 1) / bm);
+        return dim3(sw ? (unsigned)max_tiles : rt, sw ? rt : (unsigned)max_tiles, (unsigned)ks);
+    };
+#define GN_ARGS W.d, W.row_bytes, W.expert_bytes(), (int)W.K, (int)W.M, xh, xsinv, xs16, xrow, Y, ldy, yrow, tiles, \
+                ntiles, mode, part, pstride, sw
+    static const int gl = env_int("SOLO_GN_L", 1);  // slice-owned weight staging (gemml.cuh)
+    if constexpr (gl_type<T>())
+        if (gl && bt >= 32 && W.K % 256 == 0 && (bt == 128 || (W.K / ks) % 128 == 0)) {  // k_gemmL cuts K at multiples of 128
+            if constexpr (ls_type<T>() || T == T_Q8L)
+                if (bt == 128) {
+                    k_gemmL<T, 128><<<grid(128), 256, 0, st>>>(GN_ARGS);
+                    return;
+                }
+            if constexpr (T != T_Q8L) {
+                if (bt == 64) k_gemmL<T, 64><<<grid(128), 512, 0, st>>>(GN_ARGS);
+                else k_gemmL<T, 32><<<grid(128), 256, 0, st>>>(GN_ARGS);
+                return;
+            }
+        }
+    if (bt == 64)
+        k_gemmN<T, 128, 64, 32, 4, 4, 512><<<grid(128), 512, 0, st>>>(GN_ARGS);
+    else if (bt == 32)
+        k_gemmN<T, 128, 32, 32, 4, 4><<<grid(128), 256, 0, st>>>(GN_ARGS);
+    else if (bt == 16)
+        k_gemmN<T, 128, 16, 32, 4, 2><<<grid(128), 256, 0, st>>>(GN_ARGS);
+    else
+        throw std::runtime_error("prompt GEMM: tiles of 16, 32, 64 or (k_gemmL, lane-sliced dense types) 128 tokens");
+#undef GN_ARGS
 }
 
 }  // namespace solo

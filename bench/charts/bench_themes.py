@@ -37,7 +37,7 @@ def F(name, size, variation=None):
 def fmt(v):
     if v is None:
         return "-"
-    return f"{v:.0f}" if v >= 100 else f"{v:.1f}"
+    return f"{v:.0f}" if v >= 200 else f"{v:.1f}"
 
 
 def text_w(d, s, f):

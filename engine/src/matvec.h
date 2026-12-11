@@ -33,6 +33,7 @@ namespace solo {
 void matvec_experts(const DW& W, const int* ids, int nslots, const float* x, int xdiv, float* y, cudaStream_t st);
 // allocate the split-K scratch up front (before any CUDA graph capture)
 void matvec_init();
+size_t matvec_vram();  // bytes matvec_init takes
 // W x as split-K partial sums (P returned): part p of column c, row r at (*part)[(p*ncols + c)*M + r]
 int matvec_partials(const DW& W, const float* x, int ncols, const float** part, cudaStream_t st);
 }

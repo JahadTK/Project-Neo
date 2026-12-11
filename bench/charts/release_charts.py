@@ -1,6 +1,6 @@
 r"""Project Neo release images: 1) the cover (docs/images/neo-cover.png, neo_cover.cover_a), 2) the speed breakdown
 against llama.cpp on the same card (neo-speed.png), 3) one card against two (neo-vs-2card.png: TK-P100 and
-Scream-P100 q4e on two cards, UD-Q4_K_XL). Numbers: round-5 build, clean A/B on one card, warm, 10 Dec 2026.
+Scream-P100 q4e on two cards, UD-Q4_K_XL). Numbers: clean A/B through the server on one card, warm, 10 Dec 2026.
 
     python bench/charts/release_charts.py          (writes into docs/images, or NEO_CHART_OUT if set)
 
@@ -18,8 +18,8 @@ OUT = os.environ.get("NEO_CHART_OUT", os.path.join(HERE, "..", "..", "docs", "im
 os.makedirs(OUT, exist_ok=True)
 LINK = "github.com/JahadTK/Project-Neo"
 
-# Project Neo round 5: bench.py A B A B mean; prompt_ab warm/cold means
-neo = dict(fresh=90.9, py=142.6, md=151.8, read=673, write=63.8, p2k=689, p8k=693, p39k=682)
+# Project Neo, 10 Dec 2026: bench.py, mean of two runs; cold reads for the 2K (five starts) and 8K (two) prompts
+neo = dict(fresh=102.2, py=156.0, md=165.1, read=937, write=88.1, p2k=847, p8k=946)
 # llama.cpp d264076, same card and model file (8 Dec; bench.py; ctx_speed 2K/8K prompt)
 llama = dict(fresh=44.4, py=57.7, md=62.0, read=395, write=33.1, p2k=522, p8k=506)
 mean = lambda a, b: (a + b) / 2
@@ -42,10 +42,10 @@ os.replace(os.path.join(OUT, "cover-a-stats.png"), os.path.join(OUT, "neo-cover.
 
 details = [["Model", "ISTA GSQ-RCO IQ3_XXS, 3.25 bpw"], ["Benchmark", "upstream's bench.py, 1 slot"],
            ["Clocks / power", "stock 1328 MHz, 175 W limit"],
-           ["Drafting", "MTP + lookup, verified exactly"], ["VRAM", "every weight on the card"],
+           ["Drafting", "MTP + lookup, checked by the model"], ["VRAM", "every weight on the card"],
            ["N-gram table", "41 GB BF16 in RAM (mmap)"],
            ["Context / KV cache", "64K / int8"], ["Perplexity", "= llama.cpp's, within noise"],
-           ["GPQA-Diamond", "86.36%, same as llama.cpp"]]
+           ["Long context", "needle test 4/4 at 94K tokens"]]
 
 # ---- 2) full speed breakdown vs llama.cpp
 W = [("fresh", "Fresh text", "12 answers of 300 tokens"), ("py", "Code edits", "a .py file repeated"),

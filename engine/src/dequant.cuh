@@ -264,4 +264,5 @@ template <> __device__ __forceinline__ void dq8<T_IQ4_XS>(const uint8_t* __restr
 #include "ls.cuh"
 #ifndef SOLO_NO_I3L  // tests/bench_ls.cu carries its own I3L prototype
 #include "i3l.cuh"
+#include "d2l.cuh"
 #endif

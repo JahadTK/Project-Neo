@@ -21,12 +21,15 @@ set(LLAMA_DIR "" CACHE PATH "llama.cpp source+build tree (optional; built with -
 
 set(SOLO_SRC
   src/gguf.cpp
+  src/mem.cpp
   src/matvec.cu
   src/ops.cu
   src/gemm.cu
   src/gemmn_a.cu
   src/gemmn_b.cu
   src/gemmn_c.cu
+  src/gemmn_d.cu
+  src/gemms.cu
   src/idx.cu
   src/sample.cu
   src/gen.cpp
@@ -76,3 +79,5 @@ add_executable(test_sample tests/test_sample.cu)
 target_link_libraries(test_sample PRIVATE solo)
 add_executable(bench_gh tests/bench_gh.cu)
 target_link_libraries(bench_gh PRIVATE solo)
+add_executable(bench_tail tests/bench_tail.cu)
+target_link_libraries(bench_tail PRIVATE solo)

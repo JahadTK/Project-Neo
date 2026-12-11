@@ -30,6 +30,11 @@ enum QType : uint32_t {
     T_I3L8 = 122,
     // Q8_0 re-arranged per 256 values: 256 int8 quants, then the 8 fp16 scales (same bytes; 8-byte aligned lanes)
     T_Q8L = 108,
+    // lane-sliced IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS experts (d2l.cuh)
+    T_2XXL = 125,
+    T_2XSL = 126,
+    T_2SL = 127,
+    T_3XXL = 128,
 };
 
 struct QInfo {
@@ -71,6 +76,10 @@ inline QInfo qinfo(uint32_t t) {
         case T_I3L: return {256, 110, "I3L"};
         case T_I3L8: return {256, 110, "I3L8"};
         case T_Q8L: return {256, 272, "Q8L"};
+        case T_2XXL: return {256, 66, "2XXL"};
+        case T_2XSL: return {256, 74, "2XSL"};
+        case T_2SL: return {256, 82, "2SL"};
+        case T_3XXL: return {256, 98, "3XXL"};
         default: return {0, 0, "?"};
     }
 }
@@ -81,6 +90,12 @@ __host__ __device__
 #endif
 constexpr uint32_t ls_of(uint32_t t) {
     return t == T_Q4_K ? T_Q4L : t == T_Q5_K ? T_Q5L : t == T_Q6_K ? T_Q6L : t == T_IQ4_XS ? T_I4L : 0;
+}
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+constexpr uint32_t d2l_of(uint32_t t) {
+    return t == T_IQ2_XXS ? T_2XXL : t == T_IQ2_XS ? T_2XSL : t == T_IQ2_S ? T_2SL : t == T_IQ3_XXS ? T_3XXL : 0;
 }
 #ifdef __CUDACC__
 __host__ __device__

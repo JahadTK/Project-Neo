@@ -12,7 +12,7 @@
 
 Markers (case-insensitive, word boundaries): Hmm, Wait, Actually, "that's not right/correct" (and "that's wrong",
 "isn't right"), restart phrases (let me redo / start over / recompute / recheck / reconsider / try again / scratch
-that / on second thought / I made a mistake ...). Prompts are original (not from bench.py or GPQA)."""
+that / on second thought / I made a mistake ...). Prompts are original (not from bench.py)."""
 import json
 import os
 import random

@@ -129,10 +129,31 @@ int main(int argc, char** argv) {
         }
         xe_variants_gu(gl, ul, x, d_ids, h, h2, T, NS, mask, timeit, cmp, gu_bytes);
     }
+    auto to_d2l = [&](const DW& a) {
+        DW w = a;
+        uint8_t* d;
+        CK(cudaMalloc(&d, a.expert_bytes() * a.E + 256));
+        CK(cudaMemcpy(d, a.d, a.expert_bytes() * a.E, cudaMemcpyDeviceToDevice));
+        w.d = d;
+        w.type = d2l_repack(a.type, d, a.K, a.M * a.E, 0);
+        return w;
+    };
+    if (d2l_of(gw.type)) {
+        const DW g2 = to_d2l(gw), u2 = to_d2l(uw);
+        const float t1 = timeit([&](int s) { moe_gate_up(g2, u2, x, d_ids + s * T * 8, h2, T, 8, 0); });
+        printf("  gu D2L  (k_xf_gu):       %6.1f us %4.0f GB/s\n", t1, gu_bytes / t1 / 1e3);
+        cmp(h, h2, hh.size());
+    }
     // ---- down
     CK(cudaMemcpy(h, hin, hh.size() * 4, cudaMemcpyDeviceToDevice));
     const float t2 = timeit([&](int s) { moe_down(dw, h, d_ids + s * T * 8, d_w + s * T * 8, y, T, 8, 0); });
     printf("  dn ref  (k_moe_down):    %6.1f us %4.0f GB/s\n", t2, d_bytes / t2 / 1e3);
+    if (d2l_of(dw.type)) {
+        const DW d2 = to_d2l(dw);
+        const float t3 = timeit([&](int s) { moe_down(d2, h, d_ids + s * T * 8, d_w + s * T * 8, y2, T, 8, 0); });
+        printf("  dn D2L  (k_xf_dn):       %6.1f us %4.0f GB/s\n", t3, d_bytes / t3 / 1e3);
+        cmp(y, y2, (size_t)T * 2048);
+    }
     if (dw.type == T_IQ3_S) {
         if (mask & 1) {
             const float t3 = timeit([&](int s) { moe_down(dl, h, d_ids + s * T * 8, d_w + s * T * 8, y2, T, 8, 0); });

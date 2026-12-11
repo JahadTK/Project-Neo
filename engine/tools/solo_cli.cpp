@@ -1,12 +1,13 @@
 // Project Neo command-line runner: prompt logits, greedy generation and timing.
 //   solo_cli MODEL.gguf --tokens IDS.txt [--gen N] [--out PREFIX] [--ctx N] [--batch T] [--f16kv]
-//            [--no-prompt-logits] [--ppl CHUNK]
+//            [--no-prompt-logits] [--ppl CHUNK] [--windows]
 // Writes PREFIX.logits (fp32 [n_prompt][n_vocab]) and PREFIX.gen (greedy ids). --ppl CHUNK instead scores the
 // token file in independent chunks of CHUNK tokens (llama-perplexity's method: the second half of each chunk).
 #include "../src/gen.h"
 #include "../src/model.h"
 #include "../src/util.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -22,7 +23,7 @@ int main(int argc, char** argv) {
     }
     std::string model = argv[1], tokens_path, out = "solo";
     int gen = 0, ppl = 0, skip = 0;
-    bool spec = false;
+    bool spec = false, windows = false;
     GenOptions go;
     go.mtp = false;
     SampleParams sp;
@@ -42,6 +43,7 @@ int main(int argc, char** argv) {
         else if (a == "--ppl") ppl = atoi(val().c_str());
         else if (a == "--skip") skip = atoi(val().c_str());
         else if (a == "--spec") spec = true;
+        else if (a == "--windows") windows = true;
         else if (a == "--mtp") { mo.load_mtp = true; go.mtp = true; }
         else if (a == "--no-lookup") go.lookup = false;
         else if (a == "--mtp-max") go.mtp_max = atoi(val().c_str());
@@ -56,6 +58,7 @@ int main(int argc, char** argv) {
         while (f >> v) toks.push_back(v);
     }
     Model m(model, mo);
+    if (env_int("SOLO_WARMUP", 0)) m.warm_up();  // as the server does
     const int V = m.hp.n_vocab;
 
     if (ppl > 0) {
@@ -85,9 +88,31 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    if (windows) {
+        // time of one decode step (forward + sampling, not committed) after the prompt, per window size: the same tokens at the
+        // same position whatever the build, so only the kernels differ
+        m.reset();
+        const int n = (int)toks.size() - 16;
+        m.forward(toks.data(), n, 0, nullptr, false);
+        for (int T : {1, 2, 3, 4, 6, 8, 12, 16}) {
+            std::vector<double> ms;
+            int s[32];
+            SampleParams greedy;
+            for (int r = 0; r < 25; ++r) {
+                const double t0 = now_s();
+                m.forward(toks.data() + n, T, n, nullptr, true, true);
+                m.sample(T, greedy, 0, s, nullptr);
+                ms.push_back((now_s() - t0) * 1e3);
+            }
+            std::sort(ms.begin(), ms.end());
+            printf("window %d: %.2f ms%c", T, ms[ms.size() / 2], 10);
+        }
+        return 0;
+    }
+
     if (spec) {
         Generator g(m, go);
-        g.calibrate();
+        if (env_int("SOLO_CALIBRATE", 1)) g.calibrate();  // =0: prior costs (repeatable drafting)
         double t0 = now_s();
         g.prefill(toks, sp, 1234);
         double t1 = now_s();

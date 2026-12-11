@@ -17,20 +17,24 @@ struct QTab {
 };
 
 template <int T> __host__ __device__ constexpr int qtab_grid_words() {
-    return T == T_IQ2_XXS ? 512 : T == T_IQ2_XS ? 1024 : T == T_IQ2_S ? 2048 : T == T_IQ3_XXS ? 256
+    return (T == T_IQ2_XXS || T == T_2XXL) ? 512 : (T == T_IQ2_XS || T == T_2XSL) ? 1024
+         : (T == T_IQ2_S || T == T_2SL) ? 2048 : (T == T_IQ3_XXS || T == T_3XXL) ? 256
          : (T == T_IQ3_S || T == T_I3L || T == T_I3L8) ? 512 : T == T_IQ1_M ? 2048 : 0;
+}
+template <int T> __host__ __device__ constexpr bool qtab_ks() {  // signs through ksigns_iq2xs
+    return T == T_IQ2_XXS || T == T_IQ2_XS || T == T_IQ3_XXS || T == T_2XXL || T == T_2XSL || T == T_3XXL;
 }
 // shared words a kernel reserves for type T's tables
 template <int T> __host__ __device__ constexpr int qtab_words() {
-    return qtab_grid_words<T>() + ((T == T_IQ2_XXS || T == T_IQ2_XS || T == T_IQ3_XXS) ? 32 : 0) +
+    return qtab_grid_words<T>() + (qtab_ks<T>() ? 32 : 0) +
            (T == T_IQ4_XS ? 4 : 0);
 }
 
 template <int T> __device__ __forceinline__ const uint32_t* qtab_grid_src() {
-    if constexpr (T == T_IQ2_XXS) return (const uint32_t*)iq2xxs_grid;
-    else if constexpr (T == T_IQ2_XS) return (const uint32_t*)iq2xs_grid;
-    else if constexpr (T == T_IQ2_S) return (const uint32_t*)iq2s_grid;
-    else if constexpr (T == T_IQ3_XXS) return iq3xxs_grid;
+    if constexpr (T == T_IQ2_XXS || T == T_2XXL) return (const uint32_t*)iq2xxs_grid;
+    else if constexpr (T == T_IQ2_XS || T == T_2XSL) return (const uint32_t*)iq2xs_grid;
+    else if constexpr (T == T_IQ2_S || T == T_2SL) return (const uint32_t*)iq2s_grid;
+    else if constexpr (T == T_IQ3_XXS || T == T_3XXL) return iq3xxs_grid;
     else if constexpr (T == T_IQ3_S || T == T_I3L || T == T_I3L8) return iq3s_grid;
     else if constexpr (T == T_IQ1_M) return iq1s_grid_gpu;
     else return nullptr;
@@ -45,7 +49,7 @@ template <int T> __device__ __forceinline__ QTab qtab_load(uint32_t* sm) {
         for (int i = threadIdx.x; i < GW; i += blockDim.x) sm[i] = __ldg(src + i);
         tb.g = sm;
     }
-    if constexpr (T == T_IQ2_XXS || T == T_IQ2_XS || T == T_IQ3_XXS) {
+    if constexpr (qtab_ks<T>()) {
         for (int i = threadIdx.x; i < 128; i += blockDim.x) ((uint8_t*)(sm + GW))[i] = ksigns_iq2xs[i];
         tb.ks = (const uint8_t*)(sm + GW);
     }

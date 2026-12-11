@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """long_answers.py URL OUT: a few long answers (reasoning off) from a Project Neo server, saved as text for a
-coherence read. Used for precision tests (e.g. the half2 path), next to the perplexity and GPQA gates."""
+coherence read. Used for precision tests (e.g. the half2 path), next to the perplexity gate."""
 import json
 import sys
 import time

@@ -3,8 +3,8 @@ r"""Project Neo cover images in the stripes/card style of bench_themes.py. cover
 (A: stat cards, B: bars, C: banner) into NEO_CHART_OUT (default bench/charts/out).
 
 Needs Pillow and the Windows fonts Georgia and Consolas (georgia.ttf, georgiab.ttf, consola.ttf, consolab.ttf); set
-BENCH_FONTS to the folder holding them if it is not C:\Windows\Fonts. Numbers: tok/s on one P100, round-5 build
-(Project Neo) and llama.cpp d264076 on the same card and model file."""
+BENCH_FONTS to the folder holding them if it is not C:\Windows\Fonts. Numbers: tok/s on one P100, Project Neo of
+10 Dec 2026 and llama.cpp d264076 on the same card and model file."""
 import os
 import sys
 
@@ -22,7 +22,7 @@ BORDER = (44, 38, 58)
 SB, S, M, MB = "georgiab.ttf", "georgia.ttf", "consola.ttf", "consolab.ttf"
 LINK = "github.com/JahadTK/Project-Neo"
 
-neo = dict(fresh=90.9, py=142.6, md=151.8, read=673, write=63.8)
+neo = dict(fresh=102.2, py=156.0, md=165.1, read=937, write=88.1)
 llama = dict(fresh=44.4, py=57.7, md=62.0, read=395, write=33.1)
 
 
@@ -69,7 +69,7 @@ def cover_a():
         x = x0 + i * (cw + gap)
         card(d, (x, 250, x + cw, 560))
         d.text((x + 34, 280), name, font=F(SB, 30), fill=HEAD)
-        d.text((x + 30, 330), f"{v:.0f}" if v >= 100 else f"{v:.1f}", font=F(MB, 96), fill=RED)
+        d.text((x + 30, 330), f"{v:.0f}" if v >= 200 else f"{v:.1f}", font=F(MB, 96), fill=RED)
         d.text((x + 34, 448), unit, font=F(S, 21), fill=GREY)
         d.text((x + 34, 494), f"llama.cpp, same card: {ref:g}", font=F(M, 21), fill=INK)
     d.text((100, 596), "3.25-bit GGUF (ISTA GSQ-RCO IQ3_XXS), every weight in VRAM - 16 GB, 64K context, int8 K/V",
@@ -118,7 +118,7 @@ def cover_c():
     im, d = canvas(W, H)
     card(d, (70, 60, W - 36, 400), r=24)
     d.text((110, 92), "Project Neo", font=F(SB, 70), fill=INK)
-    d.text((114, 182), "Qwen4-35B-A3B on one Tesla P100. Built for this card, nothing borrowed.", font=F(S, 25), fill=GREY)
+    d.text((114, 182), "Qwen4-35B-A3B on one Tesla P100. Built for this card.", font=F(S, 25), fill=GREY)
     items = [(neo["fresh"], "tok/s writing"), (neo["md"], "tok/s editing"), (neo["read"], "tok/s reading"),
              (16, "GB, all of it")]
     x = 110

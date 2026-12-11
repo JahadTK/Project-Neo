@@ -102,6 +102,74 @@ __global__ void k_idx_score(const float* __restrict__ q, const float* __restrict
     }
 }
 
+// Prompt version (windows of 17+ tokens): the same scores as a tiled product, 32 tokens x 4 heads against 128 blocks per
+// block of threads, 16 dims per stage, two stage buffers. A thread owns 2 tokens (8 query rows) and 8 blocks. fp32; the
+// 128 products of a score are added in dim order instead of as 32 lane sums (a regrouping).
+__global__ void __launch_bounds__(256, 1) k_idx_score_t(const float* __restrict__ q, const float* __restrict__ pk,
+                                                        float* __restrict__ sc, const int* __restrict__ dpos, int T,
+                                                        int nvmax) {
+    constexpr int DS = 16, SP = DS + 4, RQ = 8, RK = 8, NX = 16, NY = 16;  // SP: the uint4 of neighbour rows on other banks
+    const int pos0 = *dpos, t0 = blockIdx.y * 32, b0 = blockIdx.x * 128, tid = threadIdx.x;
+    if (b0 >= (pos0 + min(T, t0 + 32)) / 4) return;
+    __shared__ __align__(16) float Q[2][128][SP], P[2][128][SP];
+    const int tx = tid % NX, ty = tid / NX;  // blocks tx + 16 j, query rows 8 ty + i (tokens 2 ty, 2 ty + 1)
+    float acc[RQ][RK];
+#pragma unroll
+    for (int i = 0; i < RQ; ++i)
+#pragma unroll
+        for (int j = 0; j < RK; ++j) acc[i][j] = 0.f;
+    const bool hi = tid >= 128;  // values 8-15 of a stage's 16 dims
+    const int row = tid & 127;
+    const bool qok = t0 + row / 4 < T, kok = b0 + row < nvmax;
+    const float* qs = q + ((size_t)(qok ? t0 * 4 + row : 0)) * ID + 8 * hi;
+    const float* ks = pk + (size_t)(kok ? b0 + row : 0) * ID + 8 * hi;
+    float4 a0, a1, c0, c1;
+    auto load = [&](int d) {
+        a0 = *(const float4*)(qs + d), a1 = *(const float4*)(qs + d + 4);
+        c0 = *(const float4*)(ks + d), c1 = *(const float4*)(ks + d + 4);
+    };
+    auto store = [&](int b) {
+        *(float4*)&Q[b][row][8 * hi] = a0, *(float4*)&Q[b][row][8 * hi + 4] = a1;
+        *(float4*)&P[b][row][8 * hi] = c0, *(float4*)&P[b][row][8 * hi + 4] = c1;
+    };
+    load(0);
+    store(0);
+    __syncthreads();
+    for (int s = 0; s < ID / DS; ++s) {
+        const int b = s & 1;
+        load(s + 1 < ID / DS ? (s + 1) * DS : 0);
+#pragma unroll
+        for (int e = 0; e < DS; e += 2) {
+            float2 kv[RK];
+#pragma unroll
+            for (int j = 0; j < RK; ++j) kv[j] = *(const float2*)&P[b][tx + NX * j][e];
+#pragma unroll
+            for (int i = 0; i < RQ; ++i) {
+                const float2 qv = *(const float2*)&Q[b][RQ * ty + i][e];
+#pragma unroll
+                for (int j = 0; j < RK; ++j) acc[i][j] = fmaf(qv.x, kv[j].x, acc[i][j]);
+#pragma unroll
+                for (int j = 0; j < RK; ++j) acc[i][j] = fmaf(qv.y, kv[j].y, acc[i][j]);
+            }
+        }
+        store(b ^ 1);
+        __syncthreads();
+    }
+    const float wgt = 1.0f / sqrtf((float)ID);
+#pragma unroll
+    for (int u = 0; u < 2; ++u) {
+        const int t = t0 + 2 * ty + u, nv = t < T ? (pos0 + t + 1) / 4 : 0;
+#pragma unroll
+        for (int j = 0; j < RK; ++j) {
+            const int b = b0 + tx + NX * j;
+            float s = 0.f;
+#pragma unroll
+            for (int h = 0; h < 4; ++h) s += fmaxf(acc[4 * u + h][j], 0.f) * wgt;
+            if (b < nv) sc[(size_t)t * nvmax + b] = s;
+        }
+    }
+}
+
 // exclusive scan of one int per thread over the block (1024 threads); returns the total in *tot
 __device__ int bscan(int v, int* tot) {
     __shared__ int ws[32];
@@ -219,7 +287,11 @@ void idx_select(float* q, const float* q_norm, const float* pk, float* scores, i
     k_idx_q<<<dim3(T, heads), ID, 0, st>>>(q, q_norm, dpos, eps, rope_base, n_rot);
     const int wb = 8;  // warps per block
     const int gx = std::min(std::max(1, (nvmax + wb - 1) / wb), 256);
-    k_idx_score<<<dim3(gx, T), wb * 32, 0, st>>>(q, pk, scores, dpos, heads, nvmax);
+    static const int tiled = env_int("SOLO_IDX_T", 1);  // 0 = the one-warp-per-(token, block) kernel for prompts too
+    if (tiled && T > 16)
+        k_idx_score_t<<<dim3((nvmax + 127) / 128, (T + 31) / 32), 256, 0, st>>>(q, pk, scores, dpos, T, nvmax);
+    else
+        k_idx_score<<<dim3(gx, T), wb * 32, 0, st>>>(q, pk, scores, dpos, heads, nvmax);
     k_idx_select<<<T, 1024, 0, st>>>(scores, cells, ncell, dpos, nvmax, top_blocks, lmax);
 }
 

@@ -19,6 +19,3 @@ Not included, used at run time:
 - The model files, from [ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) (Apache 2.0).
 - `bench.py` from upstream [Megla123/Scream-P100](https://github.com/Megla123/Scream-P100) (`BENCH_PY`), and the
   Strata v0.2.9 texts it reads.
-- GPQA-Diamond ([Idavidrein/gpqa](https://huggingface.co/datasets/Idavidrein/gpqa), gated), downloaded by
-  `bench/gpqa_run.py` and `bench/gpqa_probe.py`. No GPQA questions or answers are stored in this repository, as the
-  dataset's authors ask.

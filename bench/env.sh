@@ -35,10 +35,11 @@ neo_need() {  # neo_need FILE...: stop with a message if a file is missing
   done
 }
 
-# neo_start TREE GPU PORT [ENV=VALUE ...]: start TREE's server (64K context) in the background, wait until it answers
+# neo_start TREE GPU PORT [ENV=VALUE ...]: start TREE's server in the background (context NEO_CTX, default 65536), wait
+# until it answers
 neo_start() {
   local tree=$1 gpu=$2 port=$3; shift 3
-  env "$@" bash "$tree/server/run.sh" 65536 "$gpu" "$port" > "${NEO_SERVER_LOG:-/dev/null}" 2>&1 &
+  env "$@" bash "$tree/server/run.sh" "${NEO_CTX:-65536}" "$gpu" "$port" > "${NEO_SERVER_LOG:-/dev/null}" 2>&1 &
   NEO_PID=$!
   for _ in $(seq 1 "${NEO_WAIT:-300}"); do
     sleep 1

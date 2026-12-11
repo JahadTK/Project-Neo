@@ -3,6 +3,7 @@
 // multiplies them with fp32 activations, accumulating in fp32. llama.cpp's P100 path quantizes the activations to
 // q8_1 first; this keeps them in fp32, which is at least as precise.
 #include "matvec.h"
+#include "mem.h"
 #include "dequant.cuh"
 #include "dot.cuh"
 #include "util.h"
@@ -639,9 +640,9 @@ void launch_ls(const DW& W, int64_t r0, int64_t nr, const float* x, float* y, in
     const int K = (int)W.K, nch = K / 2048, nsb = K / 256;
     if (K % 2048) throw std::runtime_error("ls matvec: K must be a multiple of 2048");
     if (nch > 1 && (size_t)nch * nc * nr > g_part_n) {
-        if (g_part) cudaFree(g_part);
+        if (g_part) gpu_free(g_part);
         g_part_n = std::max((size_t)1 << 20, (size_t)nch * nc * nr);
-        CK(cudaMalloc(&g_part, g_part_n * 4));
+        g_part = (float*)gpu_alloc(g_part_n * 4, "split-K sums (decode)");
     }
     static const int blocks = env_int("SOLO_LS_BLOCKS", LS_BLOCKS);
     // windows keep k_reduce: their finish (up to R x NC outputs x P parts in one lane) measured slower (edits -15%)
@@ -681,9 +682,9 @@ void launch_mv(const DW& W, int64_t r0, int64_t nr, const float* x, float* y, in
             const int P = nch / CPP;
             const int R = nr >= 256 ? 2 : 1;
             if (P > 1 && (size_t)P * nr > g_part_n) {
-                if (g_part) cudaFree(g_part);
+                if (g_part) gpu_free(g_part);
                 g_part_n = std::max((size_t)1 << 20, (size_t)P * nr);
-                CK(cudaMalloc(&g_part, g_part_n * 4));
+                g_part = (float*)gpu_alloc(g_part_n * 4, "split-K sums (decode)");
             }
             float* yy = y;
             int rr0 = (int)r0;
@@ -717,9 +718,9 @@ void launch_mv(const DW& W, int64_t r0, int64_t nr, const float* x, float* y, in
         if (warps < 2048 && nsb >= 8) P = std::min(nsb / 4, (int)((2048 + warps - 1) / warps));
         P = std::max(1, std::min(P, 8));
         if (P > 1 && (size_t)P * nc * nr > g_part_n) {
-            if (g_part) cudaFree(g_part);
+            if (g_part) gpu_free(g_part);
             g_part_n = std::max((size_t)1 << 20, (size_t)P * nc * nr);
-            CK(cudaMalloc(&g_part, g_part_n * 4));
+            g_part = (float*)gpu_alloc(g_part_n * 4, "split-K sums (decode)");
         }
         if (p_out && P == 1) {
             y = g_part;
@@ -847,19 +848,23 @@ void matvec_experts(const DW& W, const int* ids, int nslots, const float* x, int
 }  // namespace solo
 
 namespace solo {
+size_t matvec_vram() {
+    const size_t a = (size_t)H2_MAXC * H2_MAXK * 2, b = (size_t)H2_MAXC * (H2_MAXK / 256 + H2_MAXK / 8) * 4;
+    return 2 * (gpu_round(a) + gpu_round(b)) + gpu_round((size_t)16 << 20) + gpu_round((size_t)CNT_N * 4);
+}
 void matvec_init() {
     if (!g_xh) {
-        CK(cudaMalloc(&g_xh, (size_t)H2_MAXC * H2_MAXK * 2));
-        CK(cudaMalloc(&g_xaux, (size_t)H2_MAXC * (H2_MAXK / 256 + H2_MAXK / 8) * 4));
-        CK(cudaMalloc(&g_xhl, (size_t)H2_MAXC * H2_MAXK * 2));
-        CK(cudaMalloc(&g_xauxl, (size_t)H2_MAXC * (H2_MAXK / 256 + H2_MAXK / 8) * 4));
+        g_xh = (decltype(g_xh))gpu_alloc((size_t)H2_MAXC * H2_MAXK * 2, "decode scratch");
+        g_xaux = (decltype(g_xaux))gpu_alloc((size_t)H2_MAXC * (H2_MAXK / 256 + H2_MAXK / 8) * 4, "decode scratch");
+        g_xhl = (decltype(g_xhl))gpu_alloc((size_t)H2_MAXC * H2_MAXK * 2, "decode scratch");
+        g_xauxl = (decltype(g_xauxl))gpu_alloc((size_t)H2_MAXC * (H2_MAXK / 256 + H2_MAXK / 8) * 4, "decode scratch");
     }
     if (!g_part) {
         g_part_n = (size_t)4 << 20;
-        CK(cudaMalloc(&g_part, g_part_n * 4));
+        g_part = (float*)gpu_alloc(g_part_n * 4, "split-K sums (decode)");
     }
     if (!g_cnt) {
-        CK(cudaMalloc(&g_cnt, (size_t)CNT_N * 4));
+        g_cnt = (decltype(g_cnt))gpu_alloc((size_t)CNT_N * 4, "decode scratch");
         CK(cudaMemset(g_cnt, 0, (size_t)CNT_N * 4));
     }
 }
@@ -900,38 +905,42 @@ uint32_t ls_repack(uint32_t type, uint8_t* d, int64_t K, int64_t M, cudaStream_t
     if (!tested) {  // the Q4L/Q5L kernels need denormal operands (built with -ftz=false; a flush would zero weights)
         float* dv;
         float hv = 0.f;
-        CK(cudaMalloc(&dv, 4));
+        dv = (float*)gpu_tmp(4);
         k_ls_denorm_test<<<1, 1, 0, st>>>(dv);
         CK(cudaMemcpyAsync(&hv, dv, 4, cudaMemcpyDeviceToHost, st));
         CK(cudaStreamSynchronize(st));
-        cudaFree(dv);
+        gpu_tmp_free(dv);
         if (hv != 19.5f) throw std::runtime_error(fmt("ls: denormal operands are flushed (got %g); build with -ftz=false", hv));
         tested = true;
     }
     const uint32_t lt = ls_of(type) ? ls_of(type) : q8l_of(type);
     if (!lt || (lt != T_Q8L && K % 2048) || K % 256) throw std::runtime_error("ls_repack: unsupported");
-    const size_t rb = row_bytes(type, K), bytes = rb * M;
-    uint8_t* tmp;
-    CK(cudaMalloc(&tmp, bytes));
-    CK(cudaMemcpyAsync(tmp, d, bytes, cudaMemcpyDeviceToDevice, st));
+    const size_t rb = row_bytes(type, K);
     const int64_t nck = std::min<int64_t>(M, 32);
-    float *a, *b;
-    CK(cudaMalloc(&a, 2 * nck * K * 4));
-    CK(cudaMalloc(&b, 2 * nck * K * 4));
+    float* a = (float*)gpu_tmp(2 * nck * K * 4);
+    float* b = (float*)gpu_tmp(2 * nck * K * 4);
     DW o;
-    o.type = type; o.K = K; o.M = M; o.d = tmp; o.row_bytes = rb;
+    o.type = type; o.K = K; o.M = M; o.d = d; o.row_bytes = rb;
     dequant_rows(o, 0, nck, a, st);
     dequant_rows(o, M - nck, nck, a + nck * K, st);
-    switch (lt) {
-        case T_Q4L: ls_pack_launch<T_Q4L>(tmp, d, K, M, st); break;
-        case T_Q5L: ls_pack_launch<T_Q5L>(tmp, d, K, M, st); break;
-        case T_Q6L: ls_pack_launch<T_Q6L>(tmp, d, K, M, st); break;
-        case T_Q8L: {
-            const long n = (long)M * (K / 256);
-            k_q8l_pack<<<(unsigned)((n + 255) / 256), 256, 0, st>>>(tmp, d, (int)K, (long)M);
-            break;
+    // each row is re-arranged within its own bytes: in slabs through a scratch copy
+    const int64_t slab = std::min<int64_t>(M, std::max<int64_t>(1, (int64_t)(LOAD_SLAB / rb)));
+    uint8_t* tmp = (uint8_t*)gpu_tmp((size_t)slab * rb);
+    for (int64_t r0 = 0; r0 < M; r0 += slab) {
+        const int64_t m = std::min(slab, M - r0);
+        uint8_t* p = d + (size_t)r0 * rb;
+        CK(cudaMemcpyAsync(tmp, p, (size_t)m * rb, cudaMemcpyDeviceToDevice, st));
+        switch (lt) {
+            case T_Q4L: ls_pack_launch<T_Q4L>(tmp, p, K, m, st); break;
+            case T_Q5L: ls_pack_launch<T_Q5L>(tmp, p, K, m, st); break;
+            case T_Q6L: ls_pack_launch<T_Q6L>(tmp, p, K, m, st); break;
+            case T_Q8L: {
+                const long n = (long)m * (K / 256);
+                k_q8l_pack<<<(unsigned)((n + 255) / 256), 256, 0, st>>>(tmp, p, (int)K, (long)m);
+                break;
+            }
+            default: ls_pack_launch<T_I4L>(tmp, p, K, m, st); break;
         }
-        default: ls_pack_launch<T_I4L>(tmp, d, K, M, st); break;
     }
     CK(cudaGetLastError());
     DW l = o;
@@ -942,9 +951,9 @@ uint32_t ls_repack(uint32_t type, uint8_t* d, int64_t K, int64_t M, cudaStream_t
     CK(cudaMemcpyAsync(ha.data(), a, ha.size() * 4, cudaMemcpyDeviceToHost, st));
     CK(cudaMemcpyAsync(hb.data(), b, hb.size() * 4, cudaMemcpyDeviceToHost, st));
     CK(cudaStreamSynchronize(st));
-    cudaFree(tmp);
-    cudaFree(a);
-    cudaFree(b);
+    gpu_tmp_free(tmp);
+    gpu_tmp_free(a);
+    gpu_tmp_free(b);
     if (memcmp(ha.data(), hb.data(), ha.size() * 4) != 0)
         throw std::runtime_error(fmt("ls_repack: %s rows differ after re-arrangement", qinfo(type).name));
     return lt;

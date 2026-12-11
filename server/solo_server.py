@@ -100,6 +100,20 @@ def make_template(kv):
     return env.from_string(kv["tokenizer.chat_template"])
 
 
+class EngineError(RuntimeError):
+    pass
+
+
+class RequestError(ValueError):
+    """The request cannot be served as sent (HTTP 400)."""
+    def __init__(self, msg, code="invalid_request"):
+        super().__init__(msg)
+        self.code = code
+
+
+CTX_RESERVE = 20  # positions kept free at the end of the context (a draft window is up to 16 tokens)
+
+
 class Engine:
     def __init__(self, lib, model, ctx, batch, mtp, lookup):
         self.L = ctypes.CDLL(lib)
@@ -114,6 +128,9 @@ class Engine:
         L.solo_step.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int]
         L.solo_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_long)]
         L.solo_n_ctx.argtypes = [ctypes.c_void_p]
+        L.solo_n_batch.argtypes = [ctypes.c_void_p]
+        L.solo_open_error.restype = ctypes.c_char_p
+        L.solo_vram.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_long)]
         L.solo_loop_config.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
                                        ctypes.c_float, ctypes.c_float, ctypes.c_int, ctypes.c_int]
         L.solo_loop_status.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_long)]
@@ -121,8 +138,9 @@ class Engine:
         L.solo_force.argtypes = [ctypes.c_void_p, ctypes.c_int]
         self.h = L.solo_open(model.encode(), ctx, batch, 1 if mtp else 0, 1 if lookup else 0)
         if not self.h:
-            raise RuntimeError("engine failed to load")
+            raise EngineError(L.solo_open_error().decode("utf-8", "replace"))
         self.n_ctx = L.solo_n_ctx(self.h)
+        self.n_batch = L.solo_n_batch(self.h)
         self.out = (ctypes.c_int * 64)()
         self.lock = threading.Lock()
 
@@ -133,8 +151,16 @@ class Engine:
         return t, comp.value
 
     def step(self):
+        """The next tokens, or None when the context is full."""
         n = self.L.solo_step(self.h, self.out, 64)
+        if n < -1:
+            raise EngineError("decode step failed (see the server log)")
         return list(self.out[:n]) if n > 0 else None
+
+    def vram(self):
+        s = (ctypes.c_long * 2)()
+        self.L.solo_vram(self.h, s)
+        return list(s)
 
     def loop_config(self, mode, g):
         self.L.solo_loop_config(self.h, mode, g["span"], g["min_rep"], g["window"], g["mult"], g["base"],
@@ -191,8 +217,18 @@ def loop_settings(p):
     elif isinstance(v, dict):
         g.update({k: v[k] for k in v if k in g})
     if g["mode"] not in LOOP_MODES:
-        raise ValueError("loop_guard: mode must be one of " + ", ".join(LOOP_MODES))
+        raise RequestError("loop_guard: mode must be one of " + ", ".join(LOOP_MODES))
     return g
+
+
+def check_length(prompt_ids):
+    room = ENGINE.n_ctx - len(prompt_ids) - CTX_RESERVE
+    if room <= 0:
+        raise RequestError(f"the prompt has {len(prompt_ids)} tokens; the context of {ENGINE.n_ctx} tokens takes at most "
+                           f"{ENGINE.n_ctx - CTX_RESERVE - 1}", "context_length_exceeded")
+    if not prompt_ids:
+        raise RequestError("the prompt is empty")
+    return room
 
 
 def generate(prompt_ids, p, on_text=None):
@@ -208,19 +244,17 @@ def generate(prompt_ids, p, on_text=None):
         stops = [stops]
     in_think = p.get("_in_think", False)
     eog = set() if p.get("ignore_eos") else EOG
-    max_tokens = min(max_tokens, ENGINE.n_ctx - len(prompt_ids) - 20)
+    max_tokens = min(max_tokens, check_length(prompt_ids))
     lg = loop_settings(p)
     lmode = lg["mode"]
     loop_info = {"mode": lmode, "action": None, "action_token": None}
-    if max_tokens <= 0:
-        raise ValueError("prompt longer than the context")
     with ENGINE.lock:
         ENGINE.loop_config(LOOP_MODES[lmode], lg)
         s0 = ENGINE.stats()
         t0 = time.time()
         first, computed = ENGINE.prefill(prompt_ids, temp, top_k, top_p, min_p, seed)
         if first < 0:
-            raise RuntimeError("prefill failed")
+            raise EngineError("reading the prompt failed (see the server log)")
         t1 = time.time()
         ids = []
         done = 0
@@ -362,7 +396,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.startswith("/stats"):  # cumulative decode steps, drafted, accepted, emitted tokens
             s = ENGINE.stats()
-            return self._json(200, {"steps": s[0], "drafted": s[1], "accepted": s[2], "emitted": s[3]})
+            v = ENGINE.vram()
+            return self._json(200, {"steps": s[0], "drafted": s[1], "accepted": s[2], "emitted": s[3],
+                                    "n_ctx": ENGINE.n_ctx, "batch": ENGINE.n_batch,
+                                    "vram_free": v[0], "vram_free_at_start": v[1]})
         if self.path.startswith("/health"):
             return self._json(200, {"status": "ok", "loaded": True})
         if self.path.startswith("/v1/models") or self.path.startswith("/models"):
@@ -385,15 +422,23 @@ class Handler(BaseHTTPRequestHandler):
                 prompt = p.get("prompt", "")
                 ids = TOK.encode(prompt, add_special_tokens=False).ids
                 return self.respond(p, ids, chat=False)
+        except RequestError as e:
+            self.log_message("400: %s", e)
+            return self._json(400, {"error": {"message": str(e), "type": "invalid_request_error", "code": e.code}})
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+            return self.log_message("the client closed the connection")
         except Exception as e:  # noqa
             import traceback
             traceback.print_exc()
-            return self._json(500, {"error": {"message": str(e)}})
+            return self._json(500, {"error": {"message": str(e), "type": "server_error"}})
         return self._json(404, {"error": "not found"})
 
     def respond(self, p, ids, chat):
         rid = ("chatcmpl-" if chat else "cmpl-") + uuid.uuid4().hex[:24]
         created = int(time.time())
+        check_length(ids)  # before any byte of a stream is sent
+        loop_settings(p)
         if p.get("stream"):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -418,7 +463,17 @@ class Handler(BaseHTTPRequestHandler):
             if chat:
                 send({"id": rid, "object": "chat.completion.chunk", "created": created, "model": ARGS.alias,
                       "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}]})
-            r = generate(ids, p, on_text)
+            try:
+                r = generate(ids, p, on_text)
+            except (BrokenPipeError, ConnectionResetError):
+                raise
+            except Exception as e:  # noqa: the headers are out, so the error goes into the stream
+                import traceback
+                traceback.print_exc()
+                send({"error": {"message": str(e), "type": "server_error"}})
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+                return
             last = {"id": rid, "object": "chat.completion.chunk" if chat else "text_completion", "created": created,
                     "model": ARGS.alias, "choices": [{"index": 0, "delta": {}, "finish_reason": r["finish"]}]
                     if chat else [{"index": 0, "text": "", "finish_reason": r["finish"]}],
@@ -462,8 +517,9 @@ def main():
     ap.add_argument("model")
     ap.add_argument("--host", default="localhost")
     ap.add_argument("--port", type=int, default=8094)
-    ap.add_argument("--ctx", type=int, default=65536)
-    ap.add_argument("--batch", type=int, default=1024)
+    ap.add_argument("--ctx", type=int, default=65536, help="context size in tokens (default 65536; 98304 fits too)")
+    ap.add_argument("--batch", type=int, default=int(os.environ.get("SOLO_BATCH") or 0),
+                    help="prompt tokens per forward call (env SOLO_BATCH); unset or 0: 2048, or 1024 or 512 if VRAM is short")
     ap.add_argument("--alias", default="qwen4-35b-a3b")
     ap.add_argument("--reasoning-effort", default="xhigh", choices=["off", "low", "high", "xhigh"])
     ap.add_argument("--loop-guard", default=os.environ.get("SOLO_LOOP_GUARD", "nudge"), choices=list(LOOP_MODES),
@@ -483,9 +539,13 @@ def main():
     DEFAULTS["temp"] = float(kv.get("general.sampling.temp", 1.0))
     DEFAULTS["top_p"] = float(kv.get("general.sampling.top_p", 1.0))
     DEFAULTS["top_k"] = int(kv.get("general.sampling.top_k", 0))
-    ENGINE = Engine(ARGS.lib, ARGS.model, ARGS.ctx, ARGS.batch, not ARGS.no_mtp, not ARGS.no_lookup)
+    try:
+        ENGINE = Engine(ARGS.lib, ARGS.model, ARGS.ctx, ARGS.batch, not ARGS.no_mtp, not ARGS.no_lookup)
+    except EngineError as e:
+        sys.exit(f"solo: cannot start: {e}")
     srv = ThreadingHTTPServer((ARGS.host, ARGS.port), Handler)
-    print(f"Project Neo server on {ARGS.host}:{ARGS.port} (ctx {ENGINE.n_ctx}, effort {ARGS.reasoning_effort})",
+    print(f"Project Neo server on {ARGS.host}:{ARGS.port} (ctx {ENGINE.n_ctx}, batch {ENGINE.n_batch}, "
+          f"effort {ARGS.reasoning_effort})",
           flush=True)
     srv.serve_forever()
 

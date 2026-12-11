@@ -1,0 +1,299 @@
+// Project Neo: the decode hc chain in one persistent launch (round 7, SOLO_HC_TAIL).
+//
+// Replaces k_hc_post_norm (or k_hc_norm) + the down_inject matvec (k_q8l_mv1<2,2>, split-K P = 8) + k_q8l_hc_up_mix
+// for windows of T <= 8 tokens: one block per SM, three phases separated by grid barriers:
+//   A  blocks 0..4T-1: res[t][s] += out[t] * 2 sigmoid(inject[t][s]) (mode 2), xn = rms_norm(res) * w (modes 1, 2)
+//   B  warp u < 130 * 8: rows 2g, 2g+1 of down_inject, 512-value chunks 2p, 2p+1, all T columns -> part[p][t][row]
+//   C  warp u < 1024: lo = silu(sum_p part / 4), inject = sum_p part[256 + s] / 4, gate = up . lo, mixed = mean_s xn
+//      * sigmoid(gate) for output columns 2u, 2u+1 of every token
+// Every warp issues its weight loads for B and C before phase A, so the 4.5 MB of weights stream in while the
+// residual update and the norm run. Arithmetic per output is the same expression sequence as the three kernels at
+// T = 1 (bit-identical); for T > 1 the down_inject sums follow the T = 1 grouping per column (the separate path used
+// the generic multi-column matvec): an fp32 regrouping.
+#pragma once
+
+#include <cstdint>
+#include <cuda_fp16.h>
+
+#include "q8l.cuh"
+
+namespace solo {
+namespace hct {
+__device__ __forceinline__ uint32_t __reduce_xor_sync_fallback(uint32_t a) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) a ^= __shfl_xor_sync(0xffffffffu, a, o);
+    return a;
+}
+#ifdef HCT_TS
+__device__ unsigned long long g_ts[64 * 8];
+__device__ __forceinline__ void ts_(int k) {
+    if (threadIdx.x == 0) {
+        unsigned long long t;
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+        g_ts[blockIdx.x * 8 + k] = t;
+    }
+}
+#define TS(k) ts_(k)
+#else
+#define TS(k)
+#endif
+
+constexpr int E = 2048, NLO = 256, KDI = 4 * E, P = 8, NWARP = 20, NTHR = NWARP * 32;
+
+__device__ __forceinline__ float sigm_(float x) { return 1.0f / (1.0f + expf(-x)); }
+__device__ __forceinline__ float silu_(float x) { return x / (1.0f + expf(-x)); }
+__device__ __forceinline__ float wsum_(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+__device__ __forceinline__ unsigned long long ld_vol(const unsigned long long* p) {
+    unsigned long long v;
+    asm volatile("ld.volatile.global.u64 %0, [%1];" : "=l"(v) : "l"(p));
+    return v;
+}
+// grid barrier: all blocks resident (grid = SM count, one block per SM); the counter only grows (64 bits)
+__device__ __forceinline__ void gbar(unsigned long long* ctr) {
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence();
+        const unsigned long long nb = gridDim.x;
+        const unsigned long long old = atomicAdd(ctr, 1ull);
+        const unsigned long long target = (old / nb + 1) * nb;
+        while (ld_vol(ctr) < target) {
+        }
+        __threadfence();
+    }
+    __syncthreads();
+}
+// the 512-thread block_sum of ops.cu, with warps 16+ of this block contributing nothing (same additions)
+__device__ __forceinline__ float bsum512(float v, float* sh) {
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    v = wsum_(v);
+    __syncthreads();
+    if (lane == 0 && w < 16) sh[w] = v;
+    __syncthreads();
+    v = lane < 16 ? sh[lane] : 0.f;
+    return wsum_(v);
+}
+__device__ __forceinline__ void x16l1(const float* p, float (&xv)[16]) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float4 v = __ldg((const float4*)p + i);  // L1: xn is final after barrier 1 (fence invalidates L1)
+        xv[4 * i] = v.x;
+        xv[4 * i + 1] = v.y;
+        xv[4 * i + 2] = v.z;
+        xv[4 * i + 3] = v.w;
+    }
+}
+
+// mode 0: xn already holds the norm; 1: xn = norm(res); 2: post then norm. nr = 260 (inject rows) or 256.
+template <int NT>
+__global__ void __launch_bounds__(NTHR, 1)
+    k_hc_tail(const uint8_t* __restrict__ Wdi, size_t rbdi, const uint8_t* __restrict__ Wup, size_t rbup,
+              float* __restrict__ res, const float* __restrict__ out, const float* __restrict__ inject_in,
+              const float* __restrict__ nw, float* __restrict__ xn, float* __restrict__ part,
+              float* __restrict__ mixed, float* __restrict__ inject_out, int mode, int nr, float eps,
+              unsigned long long* __restrict__ bar) {
+    __shared__ float sh[32];
+    __shared__ __align__(16) float lo[NT][NLO];
+    __shared__ __align__(16) float xs[2][NT < 4 ? NT : 4][1024];
+    TS(0);
+    const int lane = threadIdx.x & 31;
+    const int gw = blockIdx.x * NWARP + (threadIdx.x >> 5);
+    const int ng = (nr + 1) / 2;
+    const bool hasB = gw < ng * P;
+    const int gwb = min(gw, ng * P - 1);
+    const int pB = gwb / ng, gB = gwb % ng;
+    const bool hasC = gw < E / 2;
+    const int i0 = min(gw, E / 2 - 1) * 2, hf = lane >> 4;
+    // phase A's inputs first (blocks past 4T read block 0's rows, unused), so A does not wait for the weights
+    const bool isA = mode && blockIdx.x < NT * 4;
+    const int ts = isA ? blockIdx.x : 0, t_a = ts / 4, s_a = ts % 4;
+    float* xa = res + (size_t)ts * E;
+    const float* oa = out + (size_t)t_a * E;
+    const float wi = mode == 2 ? sigm_(inject_in[t_a * 4 + s_a]) * 2.0f : 0.f;
+    float v[4];
+    if (threadIdx.x < 512) {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int i = threadIdx.x + 512 * k;
+            v[k] = mode == 2 ? xa[i] + oa[i] * wi : xa[i];
+        }
+    }
+    Q8Lw wb[2][2], wc[2][2];
+#pragma unroll
+    for (int k = 0; k < 2; ++k)
+#pragma unroll
+        for (int r = 0; r < 2; ++r) q8l_load(Wdi + (size_t)min(gB * 2 + r, nr - 1) * rbdi, pB * 2 + k, lane, wb[k][r]);
+    auto loadC = [&]() {
+#pragma unroll
+        for (int cc = 0; cc < 2; ++cc)
+#pragma unroll
+            for (int k = 0; k < 2; ++k)
+                q8l_load256(Wup + (size_t)((hf + 2 * k) * E + min(i0 + cc, E - 1)) * rbup, lane, wc[cc][k]);
+    };
+#ifndef HCT_CMODE
+#define HCT_CMODE 0
+#endif
+    // when the up weights are requested: T = 1 at the start; T > 1 (registers) after barrier 1 (CMODE 1) or phase B (0)
+    constexpr bool CEARLY = NT == 1;
+    if (CEARLY) loadC();
+
+    // ---- A
+    if (isA) {
+        float ss = 0.f;
+        if (threadIdx.x < 512) {
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                if (mode == 2) xa[threadIdx.x + 512 * k] = v[k];
+                ss += v[k] * v[k];
+            }
+        }
+        ss = bsum512(ss, sh);
+        const float scale = rsqrtf(ss / E + eps);
+        const float* ws = nw + (size_t)s_a * E;
+        float* o = xn + (size_t)ts * E;
+        if (threadIdx.x < 512) {
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int i = threadIdx.x + 512 * k;
+                o[i] = (v[k] * scale) * ws[i];
+            }
+        }
+    }
+    TS(1);
+    gbar(bar);
+    TS(2);
+    if (!CEARLY && HCT_CMODE == 1) loadC();
+
+    // ---- B: the block's warps need at most two chunk pairs (pB, pB + 1); stage them for up to 4 columns at a time
+    const int pb0 = (blockIdx.x * NWARP) / ng;
+#pragma unroll
+    for (int t0 = 0; t0 < NT; t0 += 4) {
+        constexpr int NC = NT < 4 ? NT : 4;
+        const int nt = NT - t0 < NC ? NT - t0 : NC;
+        for (int idx = threadIdx.x; idx < 2 * nt * 256; idx += NTHR) {
+            const int slot = idx / (nt * 256), rem = idx % (nt * 256), c = rem / 256, q = rem % 256;
+            const int pp = pb0 + slot;
+            if (pp < P)
+                *(float4*)&xs[slot][c][4 * q] = __ldcg((const float4*)(xn + (size_t)(t0 + c) * KDI + 1024 * pp) + q);
+        }
+        __syncthreads();
+        if (hasB) {
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                if (c < nt) {
+                    const float* xr = &xs[pB - pb0][c][0];
+                    float acc[2] = {0.f, 0.f};
+#pragma unroll
+                    for (int k = 0; k < 2; ++k) {
+                        float xv[16];
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            const float4 v = *(const float4*)(xr + 512 * k + 16 * lane + 4 * i);
+                            xv[4 * i] = v.x;
+                            xv[4 * i + 1] = v.y;
+                            xv[4 * i + 2] = v.z;
+                            xv[4 * i + 3] = v.w;
+                        }
+#pragma unroll
+                        for (int r = 0; r < 2; ++r) acc[r] += q8l_dot(wb[k][r], xv);
+                    }
+#pragma unroll
+                    for (int r = 0; r < 2; ++r) {
+                        const float v = wsum_(acc[r]);
+                        const int row = gB * 2 + r;
+                        if (lane == 0 && row < nr) part[((size_t)pB * NT + t0 + c) * nr + row] = v;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (!CEARLY && HCT_CMODE == 0) loadC();
+    // the epilogue's xn values (final since barrier 1): value v = 8 t + 2 s + cc in lane v % 32, slot v / 32
+    constexpr int NQ = (8 * NT + 31) / 32;
+    float xq[NQ];
+#pragma unroll
+    for (int j = 0; j < NQ; ++j) {
+        const int v = 32 * j + lane, t = min(v / 8, NT - 1), sq = (v % 8) / 2, cq = v % 2;
+        xq[j] = __ldcg(xn + (size_t)t * 4 * E + sq * E + i0 + cq);
+    }
+    TS(3);
+    gbar(bar);
+    TS(4);
+
+    // ---- C
+    for (int idx = threadIdx.x; idx < NT * NLO; idx += NTHR) {
+        const int t = idx / NLO, j = idx % NLO;
+        float pv[P];
+#pragma unroll
+        for (int p = 0; p < P; ++p) pv[p] = __ldcg(part + ((size_t)p * NT + t) * nr + j);
+        float v = 0.f;
+#pragma unroll
+        for (int p = 0; p < P; ++p) v += pv[p];
+        lo[t][j] = silu_(v * 0.25f);
+    }
+    if (nr > NLO && blockIdx.x == 0 && threadIdx.x < NT * 4) {
+        const int t = threadIdx.x / 4, j = NLO + threadIdx.x % 4;
+        float v = 0.f;
+        for (int p = 0; p < P; ++p) v += __ldcg(part + ((size_t)p * NT + t) * nr + j);
+        inject_out[threadIdx.x] = v * 0.25f;
+    }
+    __syncthreads();
+    TS(5);
+    if (!hasC) return;
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        float xv[16];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float4 v = *(const float4*)(&lo[t][16 * (lane & 15) + 4 * k]);
+            xv[4 * k] = v.x;
+            xv[4 * k + 1] = v.y;
+            xv[4 * k + 2] = v.z;
+            xv[4 * k + 3] = v.w;
+        }
+#pragma unroll
+        for (int cc = 0; cc < 2; ++cc) {
+            float g0 = q8l_dot(wc[cc][0], xv), g1 = q8l_dot(wc[cc][1], xv);
+#pragma unroll
+            for (int o = 8; o > 0; o >>= 1) {
+                g0 += __shfl_xor_sync(0xffffffffu, g0, o);
+                g1 += __shfl_xor_sync(0xffffffffu, g1, o);
+            }
+            const float o0 = __shfl_xor_sync(0xffffffffu, g0, 16), o1 = __shfl_xor_sync(0xffffffffu, g1, 16);
+            float xs4[4];
+#pragma unroll
+            for (int sq = 0; sq < 4; ++sq) xs4[sq] = __shfl_sync(0xffffffffu, xq[t / 4], (8 * t + 2 * sq + cc) % 32);
+            const int i = i0 + cc;
+            if (lane == 0) {
+                const float gs[4] = {g0, o0, g1, o1};
+                float acc = xs4[0] * sigm_(gs[0]);
+                for (int sq = 1; sq < 4; ++sq) acc += xs4[sq] * sigm_(gs[sq]);
+                mixed[(size_t)t * E + i] = acc * 0.25f;
+            }
+        }
+    }
+}
+
+}  // namespace hct
+
+// host launcher: grid = SM count (56 on the P100), one block per SM. bar: a zeroed 8-byte device counter.
+inline void hc_tail_launch(const uint8_t* Wdi, size_t rbdi, const uint8_t* Wup, size_t rbup, float* res,
+                           const float* out, const float* inject_in, const float* nw, float* xn, float* part,
+                           float* mixed, float* inject_out, int mode, int nr, float eps, unsigned long long* bar, int T,
+                           int nsm, cudaStream_t st) {
+#define HCT(n)                                                                                                     \
+    case n:                                                                                                        \
+        hct::k_hc_tail<n><<<nsm, hct::NTHR, 0, st>>>(Wdi, rbdi, Wup, rbup, res, out, inject_in, nw, xn, part, mixed, \
+                                                     inject_out, mode, nr, eps, bar);                              \
+        break;
+    switch (T) {
+        HCT(1) HCT(2) HCT(3) HCT(4) HCT(5) HCT(6) HCT(7) HCT(8)
+    }
+#undef HCT
+}
+
+}  // namespace solo
