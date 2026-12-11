@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 #include "matvec.h"
+#include "kvs.h"
 
 namespace solo {
 
@@ -35,11 +36,7 @@ void gdn_out_norm(const float* o, const float* z, int ldz, const float* w, float
                   cudaStream_t st);
 
 // QSA attention. K/V cache per layer: [ctx][n_kv][256] as f16, or q8_0 blocks (Hadamard-rotated) when int8.
-struct KVView {
-    void* k = nullptr;
-    void* v = nullptr;
-    bool int8 = true;
-};
+// KVView: kvs.h
 void qsa_prep(const float* qf, const float* kin, const float* vin, const float* q_norm, const float* k_norm,
               float* q_out, KVView kv, const int* dpos, int T, int n_head, int n_kv, float eps, float rope_base,
               int n_rot, cudaStream_t st);
@@ -47,17 +44,21 @@ void qsa_prep(const float* qf, const float* kin, const float* vin, const float* 
 // dpos: device position of the first token; pos0 (host) sizes the grid unless nch_force > 0.
 void qsa_attend(const float* q, KVView kv, float* out, float* part, int pos0, const int* dpos, int T, int n_head,
                 int n_kv, float scale, cudaStream_t st, const int* cells = nullptr, const int* ncell = nullptr,
-                int lmax = 0, int nch_force = 0);
+                int lmax = 0, int nch_force = 0, int t1 = 0, int t2 = 0);
+// t1, t2 (t2 > 0; cells lists, T > 16): only the tokens [t1, t2) of the chunk
 
 // QSA indexer (llama.cpp build_qsa_sel): blocks of kpool=4 cells, each scored by one pooled key = rope(rms(mean of
 // the members' raw keys)) at the block's first position; a token at p sees floor((p+1)/4) blocks plus its
 // (p+1)%4-cell tail; when it sees more than top_blocks blocks it attends to the top_blocks best plus the tail.
 // kraw [T][128]: raw keys of this chunk; ring [4][128]: raw keys of the not yet pooled cells; pk [blocks][128].
-void idx_pool(const float* kraw, float* ring, float* pk, const float* k_norm, const int* dpos, int T, float eps,
+// kst: floats between groups of 1,024 blocks in pk
+void idx_pool(const float* kraw, float* ring, float* pk, size_t kst, const float* k_norm, const int* dpos, int T, float eps,
               float rope_base, int n_rot, cudaStream_t st);
-// q [T][heads][128] normalized+roped in place; scores [T][nvmax]; cells [T][lmax], ncell [T]
-void idx_select(float* q, const float* q_norm, const float* pk, float* scores, int nvmax, int* cells, int* ncell, const int* dpos,
-                int T, int heads, int top_blocks, int lmax, float eps, float rope_base, int n_rot, cudaStream_t st);
+// q [T][heads][128] normalized+roped in place; cells [T][lmax], ncell [T]. scores: scratch of score_cap floats; the tokens are
+// scored in as many groups as fit. pos0 < 0: not known to the host (graph capture), the whole context is covered
+void idx_select(float* q, const float* q_norm, const float* pk, size_t kst, float* scores, size_t score_cap, int nvmax, int* cells, int* ncell,
+                const int* dpos, int pos0, int T, int heads, int top_blocks, int lmax, float eps, float rope_base, int n_rot,
+                cudaStream_t st);
 void gate_sigmoid_mul(float* o, const float* qf, int T, int n_head, int head_dim, cudaStream_t st);
 
 // MoE

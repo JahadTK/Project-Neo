@@ -973,15 +973,17 @@ void moe_combine(const float* yp, const float* w, float* moe, int T, int n_used,
 }  // namespace solo
 
 namespace solo {
-// VRAM gemm_init(max_T) takes
+// VRAM gemm_init(max_T, kpart) takes
 size_t gemm_vram(int max_T) {
     const size_t cap = (size_t)max_T * 8192;
-    size_t n = gpu_round(1024 * sizeof(GTile)) + gpu_round(4) + gpu_round(KPART_N * 4);
+    size_t n = gpu_round(1024 * sizeof(GTile)) + gpu_round(4);
     if (env_int("SOLO_GEMM_H2", 1)) n += gpu_round(cap * 2) + gpu_round(cap / 256 * 4) + gpu_round(cap / 16 * 4);
     return n;
 }
 // allocate the GEMM's tile list and split-K scratch up front (nothing is allocated later, see mem.h)
-void gemm_init(int max_T) {
+size_t gemm_kpart_bytes() { return KPART_N * 4; }
+void gemm_init(int max_T, void* kpart) {
+    if (kpart) g_kpart = (float*)kpart;
     if (env_int("SOLO_GEMM_H2", 1) && !g_xh) {
         // largest X: max_T rows of K = 8192 (hc down_inject), or max_T * 8 rows of 512 (expert down)
         g_xh_cap = (size_t)max_T * 8192;

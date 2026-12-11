@@ -39,6 +39,9 @@ set(SOLO_SRC
   src/gemmn_d.cu
   src/gemms.cu
   src/idx.cu
+  src/kvs.cu
+  src/pages.cpp
+  src/disk.cpp
   src/sample.cu
   src/gen.cpp
   src/model.cu

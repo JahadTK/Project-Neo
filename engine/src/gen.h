@@ -2,10 +2,12 @@
 // accepted only when it matches the model's own choice.
 #pragma once
 #include "model.h"
+#include "disk.h"
 #include "sample.h"
 
 #include <atomic>
 #include <cstdint>
+#include <list>
 #include <unordered_map>
 #include <vector>
 
@@ -47,8 +49,20 @@ struct GenStats {
 
 class Generator {
 public:
-    // snapshots: how many state snapshots to keep (67 MB of pinned memory each), 0 = none
+    // snapshots: how many state snapshots of the latest prompt ends to keep per conversation (67 MB each), 0 = none
     Generator(Model& m, const GenOptions& o, int snapshots = 0);
+    // Parked conversations: a prompt that does not continue the running sequence parks it, and goes on from the parked conversation that
+    // shares the longest start with it, if any. Needs K/V streaming. 0 = off
+    void set_parking(size_t budget_bytes);
+    struct ParkStats { long hits = 0, partial = 0, misses = 0, parked = 0, evicted = 0; double park_ms = 0, resume_ms = 0; };
+    ParkStats park_stats;
+    struct ConvInfo { int tokens; size_t bytes; double age_s; int snaps; };
+    std::vector<ConvInfo> parked_info() const;
+    void drop_parked();  // forget all parked conversations, stored ones too
+    // conversations that the memory budget pushes out go to files in dir, up to limit bytes (disk.h); fingerprint: everything their bits depend on
+    void set_storage(const std::string& dir, size_t limit, const std::string& fingerprint);
+    void store_all();    // everything in RAM, the running conversation included, to storage (before the engine ends)
+    std::unique_ptr<DiskStore> disk;
     ~Generator();
 
     // Prompt: continues the current sequence if prompt extends it, else starts over. Samples the first token.
@@ -81,15 +95,38 @@ public:
     // limit), so that the next request can continue from exactly the text that was returned
     std::vector<int> stop_toks;
     int budget = -1;
+    bool draft = true;  // false: one token per step (the MTP block still follows, so drafting can resume)
+    int sys_end = 0;  // the system prompt's end in the next prompt (0: none): long ones get a snapshot there, for conversations that share it
     int reused = 0, restored = -1;  // the last prefill: tokens not read again; the snapshot's position if one was used
 
 private:
     struct Snap {
-        int pos = -1;  // tokens before it (seq_[0, pos)); -1: empty
-        uint8_t* host = nullptr;
+        int pos = -1;   // tokens before it (seq_[0, pos))
+        int slab = -1;  // of the model's store
+        bool turn = false;  // the end of a prompt (the last n_turn_ are kept), else a point of the 32K grid or the system prompt's end
     };
-    std::vector<Snap> snaps_;
-    void snapshot(int pos);  // the state now, at pos; replaces the snapshot furthest back
+    struct Conv {
+        std::vector<int> seq, pages;
+        int last = -1;
+        std::vector<Snap> snaps;
+        double used = 0;
+        std::shared_ptr<DiskConv> file;  // its stored copy, whose first file_pages pages are still right
+        int file_pages = 0;
+    };
+    std::shared_ptr<DiskConv> file_;  // of the running sequence
+    int file_pages_ = 0;
+    std::vector<Snap> snaps_;  // of the running sequence, by position
+    int n_turn_ = 0;
+    bool parking_ = false;
+    std::list<Conv> parked_;  // least recently used first
+    void snapshot(int pos, bool turn);
+    void thin(std::vector<Snap>& v, int end);
+    void drop_snaps(std::vector<Snap>& v, int above);  // those with pos > above
+    int slab_for(SlabStore::Kind k, bool must);        // evicts parked conversations for it
+    void free_conv(Conv& c);
+    void evict(Conv& c);  // out of RAM: to storage, or gone
+    bool park();  // false: parking is off, or the sequence is too short to matter
+    size_t conv_bytes(const Conv& c) const;
     Model& m_;
     SampleParams sp_;
     uint64_t seed_ = 0, ncall_ = 0;

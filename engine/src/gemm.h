@@ -34,8 +34,10 @@ int moe_mix_off(int T, int n_used, int n_expert, int bt);
 bool gemm_small_ok(const DW& W);  // gemm_tiles with bt = 8 runs k_gemmS (half2 GEMM on, xrow and yrow given)
 void moe_build_tiles_mixed(const int* ids, int T, int n_used, int n_expert, int bt, int cut, int* pairs, int* toks, GTile* tiles,
                            int* ntiles, cudaStream_t st);
-void gemm_init(int max_T);
-size_t gemm_vram(int max_T);  // bytes gemm_init takes
+// kpart: scratch of gemm_kpart_bytes() that no launch from 17 tokens up needs otherwise; null = allocate it
+void gemm_init(int max_T, void* kpart = nullptr);
+size_t gemm_kpart_bytes();
+size_t gemm_vram(int max_T);  // bytes gemm_init takes when kpart is given
 void gemm_set_h2(int on);
 void gemm_set_n(int on);
 void gemm_set_dbg(int v);

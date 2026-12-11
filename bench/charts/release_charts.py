@@ -1,6 +1,6 @@
 r"""Project Neo release images: 1) the cover (docs/images/neo-cover.png, neo_cover.cover_a), 2) the speed breakdown
 against llama.cpp on the same card (neo-speed.png), 3) one card against two (neo-vs-2card.png: TK-P100 and
-Scream-P100 q4e on two cards, UD-Q4_K_XL). Numbers: clean A/B through the server on one card, warm, 10 Dec 2026.
+Scream-P100 q4e on two cards, UD-Q4_K_XL). Numbers: clean A/B through the server on one card, warm, 11 Dec 2026.
 
     python bench/charts/release_charts.py          (writes into docs/images, or NEO_CHART_OUT if set)
 
@@ -18,8 +18,10 @@ OUT = os.environ.get("NEO_CHART_OUT", os.path.join(HERE, "..", "..", "docs", "im
 os.makedirs(OUT, exist_ok=True)
 LINK = "github.com/JahadTK/Project-Neo"
 
-# Project Neo, 10 Dec 2026: bench.py, mean of two runs; cold reads for the 2K (five starts) and 8K (two) prompts
-neo = dict(fresh=102.2, py=156.0, md=165.1, read=937, write=88.1, p2k=847, p8k=946)
+# Project Neo, 11 Dec 2026: bench.py, mean of two runs; cold reads for the 2K and 8K prompts
+neo = dict(fresh=101.0, py=156.7, md=164.9, read=930, write=85.4, p2k=841, p8k=936)
+# the same build set up for a 768K context
+big = dict(fresh=102.9, py=156.6, md=164.5, read=930, write=87.0, p2k=838, p8k=937)
 # llama.cpp d264076, same card and model file (8 Dec; bench.py; ctx_speed 2K/8K prompt)
 llama = dict(fresh=44.4, py=57.7, md=62.0, read=395, write=33.1, p2k=522, p8k=506)
 mean = lambda a, b: (a + b) / 2
@@ -44,8 +46,8 @@ details = [["Model", "ISTA GSQ-RCO IQ3_XXS, 3.25 bpw"], ["Benchmark", "upstream'
            ["Clocks / power", "stock 1328 MHz, 175 W limit"],
            ["Drafting", "MTP + lookup, checked by the model"], ["VRAM", "every weight on the card"],
            ["N-gram table", "41 GB BF16 in RAM (mmap)"],
-           ["Context / KV cache", "64K / int8"], ["Perplexity", "= llama.cpp's, within noise"],
-           ["Long context", "needle test 4/4 at 94K tokens"]]
+           ["Context / KV cache", "64K to 768K / int8"], ["Perplexity", "= llama.cpp's, within noise"],
+           ["Long context", "needle test 4/4 at 750K tokens"]]
 
 # ---- 2) full speed breakdown vs llama.cpp
 W = [("fresh", "Fresh text", "12 answers of 300 tokens"), ("py", "Code edits", "a .py file repeated"),
@@ -55,14 +57,14 @@ R = [("read", "A 39K-token prompt", f"first token {38844 / neo['read']:.0f} s"),
 spec = {"theme": "stripes", "title": "Qwen4-35B-A3B on one Tesla P100",
         "subtitle": "Project Neo against llama.cpp on the same card",
         "sections": [{"name": "Writing", "unit": "tokens / s",
-                      "rows": [{"label": l, "sub": f"{s} · {x(neo[k], llama[k])}", "values": [["a", neo[k]], ["b", llama[k]]]}
+                      "rows": [{"label": l, "sub": f"{s} · {x(neo[k], llama[k])}", "values": [["a", neo[k]], ["b", big[k]], ["c", llama[k]]]}
                                for k, l, s in W]},
                      {"name": "Reading", "unit": "tokens / s",
-                      "rows": [{"label": l, "sub": f"{s} · {x(neo[k], llama[k])}", "values": [["a", neo[k]], ["b", llama[k]]]}
+                      "rows": [{"label": l, "sub": f"{s} · {x(neo[k], llama[k])}", "values": [["a", neo[k]], ["b", big[k]], ["c", llama[k]]]}
                                for k, l, s in R]}],
-        "legend": {"a": "Project Neo", "b": "llama.cpp d264076 (MTP drafting)"},
+        "legend": {"a": "Project Neo, 64K context", "b": "Project Neo, 768K context", "c": "llama.cpp d264076 (MTP drafting), 64K"},
         "details": details,
-        "notes": ["1x Tesla P100-PCIE-16GB (x16), Core i9-7900X, 92 GB DDR4. Project Neo: mean of two clean passes, 10 Dec 2026, warm.",
+        "notes": ["1x Tesla P100-PCIE-16GB (x16), Core i9-7900X, 92 GB DDR4. Project Neo: mean of two clean passes, 11 Dec 2026, warm.",
                   "llama.cpp measured on 8 Dec on the same card and model file. Greedy answers; Project Neo's loop guard off."],
         "link": LINK}
 bt.render(spec, os.path.join(OUT, "neo-speed.png"))
@@ -87,7 +89,7 @@ spec3 = {"theme": "stripes", "title": "One Tesla P100 against two",
                      ["Why two files", "the 2-card engines can't load IQ3_XXS"],
                      ["Per card (writing)", f"Neo is {min(sh) * 100:.0f}-{max(sh) * 100:.0f}% of the others"],
                      ["Context / KV", "64K / int8 (Neo)"], ["Run order", "one engine at a time"]],
-         "notes": ["Tesla P100-PCIE-16GB (x16/x16), Core i9-7900X, 92 GB DDR4. Project Neo 10 Dec 2026; TK-P100 and q4e 9 Dec 2026.",
+         "notes": ["Tesla P100-PCIE-16GB (x16/x16), Core i9-7900X, 92 GB DDR4. Project Neo 11 Dec 2026; TK-P100 and q4e 9 Dec 2026.",
                    "The 2-card engines are tensor-split across both cards; Project Neo uses one, and leaves the other free."],
          "link": LINK}
 bt.render(spec3, os.path.join(OUT, "neo-vs-2card.png"))

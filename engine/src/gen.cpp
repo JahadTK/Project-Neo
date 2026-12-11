@@ -20,34 +20,189 @@ inline uint64_t h3(int a, int b, int c) {
 }
 }  // namespace
 
-Generator::Generator(Model& m, const GenOptions& o, int snapshots) : m_(m), opt_(o) {
-    snaps_.resize(std::max(0, snapshots));
-    for (Snap& s : snaps_)
-        if (cudaMallocHost((void**)&s.host, m.state_bytes()) != cudaSuccess) {
-            fprintf(stderr, "solo: cannot pin memory for state snapshots; edited or shortened conversations are read from the start\n");
-            s.host = nullptr;
-            break;
-        }
-    while (!snaps_.empty() && !snaps_.back().host) snaps_.pop_back();
-}
+Generator::Generator(Model& m, const GenOptions& o, int snapshots) : m_(m), opt_(o), n_turn_(std::max(0, snapshots)) {}
+
 Generator::~Generator() {
-    for (Snap& s : snaps_) cudaFreeHost(s.host);
+    disk.reset();  // finishes writing; stored conversations stay for the next start
+    for (Conv& c : parked_) free_conv(c);
+    parked_.clear();
+    drop_snaps(snaps_, -1);
 }
 
-void Generator::snapshot(int pos) {
-    if (snaps_.empty()) return;
-    Snap* o = &snaps_[0];
-    for (Snap& s : snaps_) {
-        if (s.pos == pos) return;
-        if (s.pos < o->pos) o = &s;
+void Generator::drop_snaps(std::vector<Snap>& v, int above) {
+    size_t n = 0;
+    for (Snap& s : v) {
+        if (s.pos > above) m_.store->unref(s.slab);
+        else v[n++] = s;
     }
-    if (o->pos > pos) return;
-    o->pos = pos;
-    m_.save_state(o->host);
+    v.resize(n);
+}
+
+void Generator::free_conv(Conv& c) {
+    for (int id : c.pages) m_.store->unref(id);
+    drop_snaps(c.snaps, -1);
+}
+
+void Generator::drop_parked() {
+    for (Conv& c : parked_) free_conv(c);
+    parked_.clear();
+    if (disk) disk->clear();
+    file_.reset();
+    file_pages_ = 0;
+}
+
+void Generator::set_storage(const std::string& dir, size_t limit, const std::string& fp) {
+    if (parking_ && limit > 0)
+        disk.reset(new DiskStore(*m_.store, dir, limit, fp, m_.store->slab_bytes(SlabStore::PAGE), m_.store->slab_bytes(SlabStore::SNAP)));
+}
+
+void Generator::evict(Conv& c) {
+    park_stats.evicted++;
+    if (!disk || c.snaps.empty() || c.seq.size() < 2048) {
+        fprintf(stderr, "solo: parked conversation of %zu tokens dropped (memory budget %.1f GB)%c", c.seq.size(), m_.store->budget() / 1e9, 10);
+        return free_conv(c);
+    }
+    DiskJob j;
+    j.conv = c.file;
+    j.same_pages = c.file_pages;
+    j.seq.swap(c.seq);
+    j.pages.swap(c.pages);  // with their references
+    j.last = c.last;
+    for (Snap& s : c.snaps) {
+        j.snap_pos.push_back(s.pos);
+        j.snap_slab.push_back(s.slab);
+        j.snap_turn.push_back(s.turn);
+    }
+    c.snaps.clear();
+    disk->put(std::move(j));
+}
+
+void Generator::store_all() {
+    if (!disk) return;
+    park();
+    for (Conv& c : parked_) evict(c);
+    parked_.clear();
+    disk->drain();
+}
+
+size_t Generator::conv_bytes(const Conv& c) const {
+    return c.pages.size() * m_.store->slab_bytes(SlabStore::PAGE) + c.snaps.size() * m_.store->slab_bytes(SlabStore::SNAP);
+}
+
+std::vector<Generator::ConvInfo> Generator::parked_info() const {
+    std::vector<ConvInfo> r;
+    for (const Conv& c : parked_) r.push_back({(int)c.seq.size(), conv_bytes(c), now_s() - c.used, (int)c.snaps.size()});
+    return r;
+}
+
+void Generator::set_parking(size_t budget) {
+    parking_ = budget > 0 && m_.can_park() && n_turn_ > 0;
+    if (parking_) m_.store->set_budget(budget);
+}
+
+int Generator::slab_for(SlabStore::Kind k, bool must) {
+    SlabStore& st = *m_.store;
+    const size_t n = st.slab_bytes(k);
+    auto used = [&] { return st.used() - (disk ? std::min(st.used(), disk->pending_bytes()) : 0); };  // what is being stored is as good as free
+    while (used() + n > st.budget() && !parked_.empty()) {
+        evict(parked_.front());
+        parked_.pop_front();
+    }
+    if (used() + n > st.budget() && !must) return -1;
+    int id = st.get(k, true);
+    if (disk && (id < 0 || disk->pending_bytes() > ((size_t)4 << 30))) {  // memory is really short, or the drive does not keep up: wait for it
+        disk->drain();
+        if (id < 0) id = st.get(k, true);
+    }
+    return id;
+}
+
+// which snapshots to keep: the last n_turn_ prompt ends; the first other one (the system prompt's end); the 32K grid for the last 128K
+// tokens, every 128K before that
+void Generator::thin(std::vector<Snap>& v, int end) {
+    int turns = 0;
+    std::vector<char> keep(v.size(), 0);
+    for (size_t i = v.size(); i-- > 0;)
+        if (v[i].turn) keep[i] = ++turns <= n_turn_;
+    int last = -1 << 30;
+    bool first = true;
+    for (size_t i = 0; i < v.size(); ++i) {
+        if (v[i].turn) continue;
+        keep[i] = first || end - v[i].pos <= 128 * 1024 || v[i].pos - last >= 126 * 1024;
+        if (keep[i]) last = v[i].pos;
+        first = false;
+    }
+    size_t n = 0;
+    for (size_t i = 0; i < v.size(); ++i) {
+        if (keep[i]) v[n++] = v[i];
+        else m_.store->unref(v[i].slab);
+    }
+    v.resize(n);
+}
+
+void Generator::snapshot(int pos, bool turn) {
+    if (n_turn_ <= 0) return;
+    if (!snaps_.empty() && snaps_.back().pos == pos) {
+        snaps_.back().turn |= turn;
+        return;
+    }
+    Snap s;
+    s.pos = pos;
+    s.turn = turn;
+    snaps_.push_back(s);
+    // make room first: the oldest prompt end's slab can serve again (its copy has finished: every forward waits for the stream)
+    thin(snaps_, pos);
+    if (snaps_.empty() || snaps_.back().pos != pos) return;
+    const int id = slab_for(SlabStore::SNAP, true);
+    if (id < 0) {
+        snaps_.pop_back();
+        return;
+    }
+    snaps_.back().slab = id;
+    m_.save_state(m_.store->ptr(id));
+}
+
+// the running sequence becomes a parked conversation
+bool Generator::park() {
+    if (!parking_ || seq_.size() < 256) return false;
+    const double t0 = now_s();
+    const int n = (int)seq_.size();
+    // its state now, so that it can go on exactly where it is
+    const int id = slab_for(SlabStore::SNAP, false);
+    if (id >= 0) {
+        m_.save_state(m_.store->ptr(id));
+        Snap s;
+        s.pos = n;
+        s.slab = id;
+        s.turn = true;
+        if (!snaps_.empty() && snaps_.back().pos == n) drop_snaps(snaps_, n - 1);
+        snaps_.push_back(s);
+        thin(snaps_, n);
+    }
+    Conv c;
+    c.pages = m_.park_seq(n);
+    c.seq.swap(seq_);
+    c.last = last_;
+    c.snaps.swap(snaps_);
+    c.used = now_s();
+    c.file.swap(file_);
+    c.file_pages = file_pages_;
+    file_pages_ = 0;
+    parked_.push_back(std::move(c));
+    park_stats.parked++;
+    park_stats.park_ms = (now_s() - t0) * 1e3;
+    // over the budget (the running conversation may exceed it): the least recently used ones go
+    while (parked_.size() > 1 && m_.store->used() - std::min(m_.store->used(), disk ? disk->pending_bytes() : 0) > m_.store->budget()) {
+        evict(parked_.front());
+        parked_.pop_front();
+    }
+    return true;
 }
 
 void Generator::reset() {
-    for (Snap& s : snaps_) s.pos = -1;
+    drop_snaps(snaps_, -1);
+    file_.reset();
+    file_pages_ = 0;
     seq_.clear();
     last_ = -1;
     idx3_.clear();
@@ -193,25 +348,149 @@ int Generator::prefill(const std::vector<int>& prompt, const SampleParams& sp, u
     size_t lcp = had;
     int differ[2] = {-1, -1};  // the first token that differs: in the stored sequence, in the prompt
     if (keep == 0) {
-        // the latest snapshot inside the common prefix
-        lcp = 0;
-        auto have = [&](size_t i) { return i < seq_.size() ? seq_[i] : last_; };  // the stored sequence ends with last_
-        const size_t len = last_ >= 0 ? seq_.size() + 1 : 0;
-        while (lcp < len && lcp < prompt.size() && have(lcp) == prompt[lcp]) ++lcp;
-        if (lcp < len) differ[0] = have(lcp);
+        auto common = [&](const std::vector<int>& q) {
+            size_t n = 0;
+            while (n < q.size() && n < prompt.size() && q[n] == prompt[n]) ++n;
+            return n;
+        };
+        auto best_of = [](const std::vector<Snap>& v, size_t lcp) {
+            int p = 0;
+            for (const Snap& s : v)
+                if ((size_t)s.pos <= lcp) p = std::max(p, s.pos);
+            return p;
+        };
+        lcp = common(seq_);
+        const bool to_end = lcp == seq_.size() && lcp < prompt.size();  // it ends with last_, which is not in seq_
+        if (last_ >= 0 && lcp < seq_.size()) differ[0] = seq_[lcp];
+        else if (to_end) differ[0] = last_;
         if (lcp < prompt.size()) differ[1] = prompt[lcp];
-        lcp = std::min(lcp, seq_.size());
-        Snap* best = nullptr;
-        for (Snap& s : snaps_)
-            if (s.pos > 0 && (size_t)s.pos <= lcp && (!best || s.pos > best->pos)) best = &s;
-        if (best) {
-            m_.load_state(best->host);
-            keep = restored = best->pos;
-            for (Snap& s : snaps_)
-                if (s.pos > best->pos) s.pos = -1;  // their K/V rows are about to be overwritten
-            // the lookup index knows only the kept tokens
-            seq_.resize(keep);
-            idx3_.clear();
+        int pos = best_of(snaps_, lcp);
+        // a parked conversation that shares more; switching costs ~20-50 ms, reading 64 tokens about as much
+        std::list<Conv>::iterator from = parked_.end();
+        size_t from_lcp = 0;
+        for (auto it = parked_.begin(); it != parked_.end(); ++it) {
+            const size_t l = common(it->seq);
+            const int p = best_of(it->snaps, l);
+            if (p > pos + 64) pos = p, from = it, from_lcp = l;
+        }
+        // stored conversations: reading one back takes ~0.5 to 3 s, so it must save more than that
+        for (int tries = 0; disk && tries < 4; ++tries) {  // again only after a damaged copy
+            if (disk->pending_match(prompt) > (size_t)pos + 2048) disk->drain();
+            std::shared_ptr<DiskConv> dc;
+            int ds = -1, dp = 0;
+            size_t dl = 0;
+            {
+                std::lock_guard<std::mutex> l(disk->lock());
+                for (auto& x : disk->list) {
+                    const size_t lc = common(x->seq);
+                    for (size_t i = 0; i < x->snaps.size(); ++i)
+                        if ((size_t)x->snaps[i].pos <= lc && x->snaps[i].pos > std::max(dp, pos + 2048)) dc = x, ds = (int)i, dp = x->snaps[i].pos, dl = lc;
+                }
+            }
+            if (!dc) break;
+            {
+                const double t0 = now_s();
+                Conv c;
+                const int np = (dp + PAGE_TOKENS - 1) / PAGE_TOKENS;
+                std::vector<int> which(np);
+                bool ok = true;
+                Snap sn;
+                sn.pos = dp;
+                sn.turn = dc->snaps[ds].turn;
+                // the conversation that would be switched to must not be pushed out for this
+                for (int i = 0; i < np && ok; ++i) {
+                    which[i] = i;
+                    const int id = slab_for(SlabStore::PAGE, true);
+                    ok = id >= 0;
+                    if (ok) c.pages.push_back(id);
+                }
+                if (ok) ok = (sn.slab = slab_for(SlabStore::SNAP, true)) >= 0;
+                if (ok) c.snaps.push_back(sn);
+                if (ok && !disk->load(*dc, which, c.pages, ds, sn.slab)) {
+                    fprintf(stderr, "solo: the stored copy of a conversation of %zu tokens is damaged; it is dropped and read again%c", dc->seq.size(), 10);
+                    disk->erase(dc);
+                    ok = false;
+                }
+                if (ok) {
+                    fprintf(stderr, "solo: %d tokens of a conversation read back from storage (%.2f GB in %.2f s)%c", dp,
+                            (np * (double)m_.store->slab_bytes(SlabStore::PAGE) + m_.store->slab_bytes(SlabStore::SNAP)) / 1e9, now_s() - t0, 10);
+                    c.seq.assign(dc->seq.begin(), dc->seq.begin() + dp);
+                    c.last = (size_t)dp == dc->seq.size() ? dc->last : dc->seq[dp];
+                    c.used = now_s();
+                    if ((int)dc->seq.size() - dp < 4096) {  // the same conversation goes on: its file too
+                        c.file = dc;
+                        c.file_pages = dp / PAGE_TOKENS;
+                    }
+                    parked_.push_back(std::move(c));
+                    from = std::prev(parked_.end());
+                    from_lcp = dl;
+                    pos = dp;
+                    break;
+                } else {
+                    free_conv(c);
+                    // slab_for may have pushed the earlier choice out: choose again
+                    from = parked_.end(), from_lcp = 0, pos = best_of(snaps_, lcp);
+                    for (auto it = parked_.begin(); it != parked_.end(); ++it) {
+                        const size_t l = common(it->seq);
+                        const int p = best_of(it->snaps, l);
+                        if (p > pos + 64) pos = p, from = it, from_lcp = l;
+                    }
+                }
+            }
+        }
+        const size_t shared = from == parked_.end() ? lcp : from_lcp;
+        if (pos > 0) (shared - pos <= 4096 ? park_stats.hits : park_stats.partial)++;
+        else park_stats.misses++;
+        constexpr int KEEP_TAIL = 4096;  // what a conversation holds past the point where the prompt leaves it is worth a place of its own
+        if (from == parked_.end()) {
+            const int tail = (int)seq_.size() - pos;
+            if (pos > 0 && (!parking_ || tail < KEEP_TAIL)) {  // go back in place
+                for (Snap& s : snaps_)
+                    if (s.pos == pos) m_.load_state(m_.store->ptr(s.slab));
+                m_.rollback(pos);
+                drop_snaps(snaps_, pos);
+                seq_.resize(pos);
+                file_pages_ = std::min(file_pages_, pos / PAGE_TOKENS);
+                keep = pos;
+            } else {
+                if (park() && pos > 0) from = std::prev(parked_.end());  // and branch off from it
+            }
+        } else {
+            // keep `from` safe from the eviction that parking may cause: it is used now
+            parked_.splice(parked_.end(), parked_, from);
+            Conv c = std::move(*from);
+            parked_.erase(from);
+            park();
+            parked_.push_back(std::move(c));
+            from = std::prev(parked_.end());
+        }
+        if (keep == 0 && pos > 0 && from != parked_.end()) {
+            const double t0 = now_s();
+            Conv& c = *from;
+            const bool take = (int)c.seq.size() - pos < KEEP_TAIL;
+            reset();
+            m_.resume_seq(c.pages, pos, c.seq.data(), take);
+            for (Snap& s : c.snaps)
+                if (s.pos <= pos) {
+                    if (s.pos == pos) m_.load_state(m_.store->ptr(s.slab));
+                    m_.store->ref(s.slab);
+                    snaps_.push_back(s);
+                }
+            seq_.assign(c.seq.begin(), c.seq.begin() + pos);
+            c.used = now_s();
+            if (take) {
+                file_ = c.file;
+                file_pages_ = std::min(c.file_pages, pos / PAGE_TOKENS);
+                free_conv(c);
+                parked_.erase(from);
+            }
+            keep = pos;
+            park_stats.resume_ms = (now_s() - t0) * 1e3;
+            fprintf(stderr, "solo: back to a parked conversation at token %d of %zu (%.0f ms)%c", pos, prompt.size(), park_stats.resume_ms, 10);
+        }
+        if (keep > 0) {
+            restored = (int)keep;
+            idx3_.clear();  // the lookup index knows only the kept tokens
             indexed_ = 0;
         }
     }
@@ -226,7 +505,7 @@ int Generator::prefill(const std::vector<int>& prompt, const SampleParams& sp, u
     // chunk ends: every max_batch tokens from the last turn mark or the start of the read, and at the turn marks themselves
     const int nm = (int)turn_mark.size();
     auto mark_at = [&](size_t e) {  // a turn mark ends at token e
-        return nm > 0 && !snaps_.empty() && e >= (size_t)nm && std::equal(turn_mark.begin(), turn_mark.end(), prompt.begin() + (e - nm));
+        return nm > 0 && n_turn_ > 0 && e >= (size_t)nm && std::equal(turn_mark.begin(), turn_mark.end(), prompt.begin() + (e - nm));
     };
     // SOLO_SNAP_SPLIT: 0 (default) = a read ends its chunks nowhere else than without snapshots, only the end of the prompt is saved;
     // 1 = chunks end at every turn mark, so a conversation is read in the same chunks whether or not earlier turns are still held (the
@@ -236,7 +515,14 @@ int Generator::prefill(const std::vector<int>& prompt, const SampleParams& sp, u
     std::vector<size_t> marks;
     for (size_t e = keep + 1; split && e < prompt.size(); ++e)
         if (mark_at(e)) marks.push_back(e);
-    if (split == 2 && marks.size() + 1 > snaps_.size()) marks.erase(marks.begin(), marks.end() - (snaps_.size() - 1));
+    if (split == 2 && (int)marks.size() + 1 > n_turn_) marks.erase(marks.begin(), marks.end() - (n_turn_ - 1));
+    // a long system prompt (with its tools) ends a chunk, for the conversations that start with the same one
+    if (n_turn_ > 0 && sys_end >= 2048 && (size_t)sys_end > keep && (size_t)sys_end < prompt.size()) {
+        marks.push_back(sys_end);
+        std::sort(marks.begin(), marks.end());
+        marks.erase(std::unique(marks.begin(), marks.end()), marks.end());
+    }
+    static const int grid = std::max(4096, env_int("SOLO_SNAP_EVERY", 32768));
     const int B = m_.opt.max_batch;
     int computed = 0;
     size_t im = 0;
@@ -251,7 +537,10 @@ int Generator::prefill(const std::vector<int>& prompt, const SampleParams& sp, u
         c += n;
         read_pos = (long)c;
         // the last turns' starts, and the end of the prompt (its logits too, for the same request again)
-        if (c == prompt.size() || (c == stop && marks.size() - im < snaps_.size())) snapshot((int)c);
+        if (c == prompt.size()) snapshot((int)c, true);
+        else if (sys_end >= 2048 && c == (size_t)sys_end) snapshot((int)c, false);
+        else if (c == stop && (int)(marks.size() - im) < n_turn_) snapshot((int)c, true);
+        else if (parking_ && c / grid != (c - n) / grid) snapshot((int)c, false);
         if (cancel && c < prompt.size()) {
             seq_.assign(prompt.begin(), prompt.begin() + c);
             last_ = prompt[c];
@@ -311,13 +600,13 @@ int Generator::step(std::vector<int>& out) {
     const int maxT = 16;
     std::vector<int> d;
     bool from_lookup = false;
-    if (opt_.lookup && lookup_draft(last_, std::min(opt_.lookup_max, maxT - 1), d) > 0) {
+    if (draft && opt_.lookup && lookup_draft(last_, std::min(opt_.lookup_max, maxT - 1), d) > 0) {
         const int K = best_len((int)d.size(), acc_s_[1] / std::max(acc_t_[1], 1e-9));
         d.resize(K);
         from_lookup = K > 0;
     }
     lap(0);
-    if (d.empty() && opt_.mtp && m_.opt.load_mtp) {
+    if (draft && d.empty() && opt_.mtp && m_.opt.load_mtp) {
         const int kmax = std::min(opt_.mtp_max, std::max(1, best_len(opt_.mtp_max, acc_s_[0] / std::max(acc_t_[0], 1e-9))));
         SampleParams greedy;
         int prev = last_;
@@ -331,6 +620,11 @@ int Generator::step(std::vector<int>& out) {
             prev = t;
             if (p < opt_.mtp_gate) break;
         }
+    }
+    static const int fuzz = env_int("SOLO_DRAFT_FUZZ", 0);  // test: drafts of 1 to 15 arbitrary tokens, nearly all rejected
+    if (fuzz) {
+        d.assign(1 + (pos * 7L) % 15, 0);
+        for (size_t k = 0; k < d.size(); ++k) d[k] = 1000 + (int)((pos * 7919L + k * 104729L) % 90000);
     }
     lap(1);
     const int K = (int)d.size();

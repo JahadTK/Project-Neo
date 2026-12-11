@@ -850,7 +850,7 @@ void matvec_experts(const DW& W, const int* ids, int nslots, const float* x, int
 namespace solo {
 size_t matvec_vram() {
     const size_t a = (size_t)H2_MAXC * H2_MAXK * 2, b = (size_t)H2_MAXC * (H2_MAXK / 256 + H2_MAXK / 8) * 4;
-    return 2 * (gpu_round(a) + gpu_round(b)) + gpu_round((size_t)16 << 20) + gpu_round((size_t)CNT_N * 4);
+    return 2 * (gpu_round(a) + gpu_round(b)) + gpu_round((size_t)4 << 20) + gpu_round((size_t)CNT_N * 4);
 }
 void matvec_init() {
     if (!g_xh) {
@@ -860,7 +860,7 @@ void matvec_init() {
         g_xauxl = (decltype(g_xauxl))gpu_alloc((size_t)H2_MAXC * (H2_MAXK / 256 + H2_MAXK / 8) * 4, "decode scratch");
     }
     if (!g_part) {
-        g_part_n = (size_t)4 << 20;
+        g_part_n = (size_t)1 << 20;  // the largest use is 8 parts x 8 columns x 8,192 rows
         g_part = (float*)gpu_alloc(g_part_n * 4, "split-K sums (decode)");
     }
     if (!g_cnt) {

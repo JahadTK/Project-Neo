@@ -655,7 +655,8 @@ __global__ void k_qsa_prep(const float* __restrict__ qf, const float* __restrict
         const float amax = warp_max(fabsf(x));
         const float dd = amax / 127.0f;
         const float id = dd ? 1.0f / dd : 0.0f;
-        block_q8_0* blk = (block_q8_0*)cache + ((size_t)pos * n_kv + h) * (HD / 32) + d / 32;
+        const int row = kv.ring > 0 ? pos % kv.ring : pos;
+        block_q8_0* blk = (block_q8_0*)cache + ((size_t)row * n_kv + h) * (HD / 32) + d / 32;
         blk->qs[d % 32] = (int8_t)roundf(x * id);
         if ((d % 32) == 0) blk->d = __float2half(dd);
     } else {
@@ -682,11 +683,30 @@ __device__ __forceinline__ void load_kv8(const KVView& kv, const void* cache, si
     }
 }
 
+// streaming (kvs.h): where the K/V rows of cell p are, as one int: bits 31-30 = 0 ring row, 1 cache row, 2 system memory, 3 staging row
+__device__ __forceinline__ int kvs_code(const KVView& kv, int p) {
+    if (p >= kv.lo) return p % kv.ring;
+    const int s = kv.slot[p >> 2];
+    if (s < 0) return (int)(0x80000000u | (unsigned)p);
+    return (s & KVS_STAGE) ? (int)(0xC0000000u | (unsigned)((s & ~KVS_STAGE) * 4 + (p & 3))) : (0x40000000 | (s * 4 + (p & 3)));
+}
+// the 272-byte row of head h (n_kv = 2) of the K (val = 0) or V (val = 1) of a cell
+__device__ __forceinline__ const block_q8_0* kvs_row(const KVView& kv, int code, int h, int val) {
+    const unsigned w = (unsigned)code >> 30, r = (unsigned)code & 0x3FFFFFFFu;
+    const uint8_t* b;
+    if (w == 0) b = (const uint8_t*)(val ? kv.v : kv.k) + (size_t)(r >> 2) * KVS_HALF;
+    else if (w == 1) b = (val ? kv.cv : kv.ck) + (long)(r >> 2) * kv.cstep;
+    else if (w == 3) b = (val ? kv.sv : kv.sk) + (size_t)(r >> 2) * KVS_HALF;
+    else b = kvs_host(kv, (int)(r >> 2)) + val * KVS_HALF;
+    return (const block_q8_0*)(b + ((r & 3) * 2 + h) * 272);
+}
+
 // grid (n_kv, n_chunks, T), 256 threads = 8 warps, warp w is q head kvh*8 + w (GQA group of 8). The chunk's keys go
 // through shared memory 16 at a time: K dequantized to fp32 once for all 8 heads, V kept as int8 + scales. Scores:
 // lanes l and l+16 each take half the dims of key l. Online softmax per warp; lane owns output dims 8*lane..+7.
 // part: per (t, head, chunk): m, l, acc[256] (merged by k_qsa_combine)
 constexpr int AT = 16;  // keys per tile
+template <bool S>
 __global__ void __launch_bounds__(256) k_qsa_attend(const float* __restrict__ q, KVView kv, float* __restrict__ part,
                                                     const int* __restrict__ dpos, int n_head, int n_kv, float scale,
                                                     const int* __restrict__ cells, const int* __restrict__ ncell,
@@ -716,21 +736,24 @@ __global__ void __launch_bounds__(256) k_qsa_attend(const float* __restrict__ q,
     for (int i0 = p0; i0 < p1; i0 += AT) {
         const int nk = min(AT, p1 - i0);
         __syncthreads();
-        if (threadIdx.x < AT) pos_s[threadIdx.x] = threadIdx.x < nk ? (cl ? cl[i0 + threadIdx.x] : i0 + threadIdx.x) : -1;
+        if (threadIdx.x < AT) {
+            const int p = threadIdx.x < nk ? (cl ? cl[i0 + threadIdx.x] : i0 + threadIdx.x) : -1;
+            pos_s[threadIdx.x] = S && p >= 0 ? kvs_code(kv, p) : p;
+        }
         __syncthreads();
         {
             // thread: key r = tid/16, 16 values seg*16..+15
             const int r = threadIdx.x / 16, seg = threadIdx.x % 16;
             const int p = pos_s[r];
-            if (p >= 0) {
+            if (S ? r < nk : p >= 0) {
                 const size_t row = (size_t)p * n_kv + kvh;
                 if (kv.int8) {
-                    const block_q8_0* kb = (const block_q8_0*)kv.k + row * (HD / 32) + seg / 2;
+                    const block_q8_0* kb = (S ? kvs_row(kv, p, kvh, 0) : (const block_q8_0*)kv.k + row * (HD / 32)) + seg / 2;
                     const float d = __half2float(kb->d);
                     const int8_t* kq = kb->qs + (seg % 2) * 16;
 #pragma unroll
                     for (int i = 0; i < 16; ++i) Kf[r][seg * 16 + (seg >= 8) + i] = (float)kq[i] * d;
-                    const block_q8_0* vb = (const block_q8_0*)kv.v + row * (HD / 32) + seg / 2;
+                    const block_q8_0* vb = (S ? kvs_row(kv, p, kvh, 1) : (const block_q8_0*)kv.v + row * (HD / 32)) + seg / 2;
                     const int8_t* vq = vb->qs + (seg % 2) * 16;
 #pragma unroll
                     for (int i = 0; i < 16; ++i) Vi[r][seg * 16 + i] = vq[i];
@@ -942,8 +965,8 @@ __device__ __forceinline__ float gn_q8f(uint32_t w, int i) {
     return __int_as_float((int)__byte_perm(w, 0x4B000000u, 0x7540 | i)) - 8388736.f;
 }
 // 16 values [16 seg, +16) of a q8_0 cache row (8 blocks of 32) as floats q * d, in two-byte loads (34-byte blocks)
-__device__ __forceinline__ void gn_kv16(const void* cache, size_t row, int seg, float* v) {
-    const block_q8_0* b = (const block_q8_0*)cache + row * (HD / 32) + seg / 2;
+__device__ __forceinline__ void gn_kv16(const block_q8_0* row, int seg, float* v) {
+    const block_q8_0* b = row + seg / 2;
     const float d = __half2float(b->d);
     const uint16_t* w = (const uint16_t*)(b->qs + (seg % 2) * 16);
 #pragma unroll
@@ -962,11 +985,12 @@ __device__ __forceinline__ void gn_kv16(const void* cache, size_t row, int seg, 
 // adds p v (each V tile dequantized once; thread = 4 heads x 2 dims). fp32 throughout, the same products as
 // k_qsa_attend regrouped (and v = q d formed before the multiply by p). Output as k_qsa_attend (k_qsa_combine).
 constexpr int SC = 256, ST = 16;
+template <bool S_>
 __global__ void __launch_bounds__(256) k_qsa_attend_s(const float* __restrict__ q, KVView kv, float* __restrict__ part,
                                                       const int* __restrict__ dpos, int T, int n_head, int n_kv,
                                                       float scale, const int* __restrict__ cells,
-                                                      const int* __restrict__ ncell, int lmax) {
-    const int kvh = blockIdx.x, c = blockIdx.y, t = blockIdx.z, tid = threadIdx.x;
+                                                      const int* __restrict__ ncell, int lmax, int t1) {
+    const int kvh = blockIdx.x, c = blockIdx.y, t = t1 + blockIdx.z, tid = threadIdx.x;
     __shared__ __align__(16) float buf[ST][HD];  // K tile (32-dim block b rotated by 4 b floats) or V tile
     __shared__ __align__(16) float S[SC][8];     // scores, then probabilities, [key][head]
     __shared__ float Mh[8], Lh[8], Ch[8];
@@ -992,7 +1016,10 @@ __global__ void __launch_bounds__(256) k_qsa_attend_s(const float* __restrict__ 
     for (int s0 = p0; s0 < p1; s0 += SC) {
         const int ns = min(SC, p1 - s0);
         __syncthreads();
-        for (int i = tid; i < ns; i += 256) pos_s[i] = cl ? cl[s0 + i] : s0 + i;
+        for (int i = tid; i < ns; i += 256) {
+            const int p = cl ? cl[s0 + i] : s0 + i;
+            pos_s[i] = S_ ? kvs_code(kv, p) : p;
+        }
         __syncthreads();
         for (int k0 = 0; k0 < ns; k0 += ST) {  // pass 1: scores
             const int nk = min(ST, ns - k0);
@@ -1000,7 +1027,8 @@ __global__ void __launch_bounds__(256) k_qsa_attend_s(const float* __restrict__ 
                 const int r = tid >> 4, seg = tid & 15;
                 if (r < nk) {
                     float v[16];
-                    gn_kv16(kv.k, (size_t)pos_s[k0 + r] * n_kv + kvh, seg, v);
+                    gn_kv16(S_ ? kvs_row(kv, pos_s[k0 + r], kvh, 0)
+                               : (const block_q8_0*)kv.k + ((size_t)pos_s[k0 + r] * n_kv + kvh) * (HD / 32), seg, v);
                     const int bb = seg / 2, i0 = (seg % 2) * 16;
 #pragma unroll
                     for (int e = 0; e < 16; e += 4)
@@ -1073,7 +1101,8 @@ __global__ void __launch_bounds__(256) k_qsa_attend_s(const float* __restrict__ 
                 const int r = tid >> 4, seg = tid & 15;
                 if (r < nk) {
                     float v[16];
-                    gn_kv16(kv.v, (size_t)pos_s[k0 + r] * n_kv + kvh, seg, v);
+                    gn_kv16(S_ ? kvs_row(kv, pos_s[k0 + r], kvh, 1)
+                               : (const block_q8_0*)kv.v + ((size_t)pos_s[k0 + r] * n_kv + kvh) * (HD / 32), seg, v);
 #pragma unroll
                     for (int e = 0; e < 16; e += 4)
                         *(float4*)&buf[r][seg * 16 + e] = make_float4(v[e], v[e + 1], v[e + 2], v[e + 3]);
@@ -2479,7 +2508,10 @@ void qsa_prep(const float* qf, const float* kin, const float* vin, const float* 
 // part must hold T*n_head*nch*(HD+2) floats (64 MB plus one token's 64 chunks). pos0 (host) only sizes the grid;
 // nch_force > 0 fixes the chunk count (CUDA graphs: the kernel derives the chunk length from the device position).
 void qsa_attend(const float* q, KVView kv, float* out, float* part, int pos0, const int* dpos, int T, int n_head,
-                int n_kv, float scale, cudaStream_t st, const int* cells, const int* ncell, int lmax, int nch_force) {
+                int n_kv, float scale, cudaStream_t st, const int* cells, const int* ncell, int lmax, int nch_force, int t1, int t2) {
+    const bool S = kv.ring > 0;
+    if (S && !kv.int8) throw std::runtime_error("K/V streaming: int8 cache only");
+    if (t2 <= 0) t2 = T;
     int nch;
     if (nch_force > 0) {
         nch = nch_force;
@@ -2503,16 +2535,22 @@ void qsa_attend(const float* q, KVView kv, float* out, float* part, int pos0, co
     if (G != 8) throw std::runtime_error("attention: 8 query heads per KV head expected");
     static const int tq_on = env_int("SOLO_ATTN_TQ", 1);
     static const int s_on = env_int("SOLO_ATTN_S", 1);
-    if (s_on && cells && T > 16 && kv.int8)
-        k_qsa_attend_s<<<dim3(n_kv, nch, T), 256, 0, st>>>(q, kv, part, dpos, T, n_head, n_kv, scale, cells, ncell, lmax);
-    else if (tq_on && !cells && T > 16)
+    if ((s_on || S) && cells && T > 16 && kv.int8) {
+        // part and out are indexed by the token's place in the chunk
+        if (S) k_qsa_attend_s<true><<<dim3(n_kv, nch, t2 - t1), 256, 0, st>>>(q, kv, part, dpos, T, n_head, n_kv, scale, cells, ncell, lmax, t1);
+        else k_qsa_attend_s<false><<<dim3(n_kv, nch, t2 - t1), 256, 0, st>>>(q, kv, part, dpos, T, n_head, n_kv, scale, cells, ncell, lmax, t1);
+        if (t2 < T) return;  // the last group combines the whole chunk
+    }
+    else if (tq_on && !cells && T > 16)  // positions below 2,051: in the ring, unwrapped
         k_qsa_attend_tq<<<dim3(n_kv, nch, (T + TQ - 1) / TQ), 256, 0, st>>>(q, kv, part, dpos, T, n_head, n_kv, scale,
                                                                             cells, ncell, lmax);
+    else if (S)
+        k_qsa_attend<true><<<dim3(n_kv, nch, T), 256, 0, st>>>(q, kv, part, dpos, n_head, n_kv, scale, cells, ncell, lmax, cell_chunk);
     else
-        k_qsa_attend<<<dim3(n_kv, nch, T), 256, 0, st>>>(q, kv, part, dpos, n_head, n_kv, scale, cells, ncell, lmax, cell_chunk);
+        k_qsa_attend<false><<<dim3(n_kv, nch, T), 256, 0, st>>>(q, kv, part, dpos, n_head, n_kv, scale, cells, ncell, lmax, cell_chunk);
     k_qsa_combine<<<dim3(T, n_head), HD, 0, st>>>(part, out, n_head, nch, kv.int8 ? 1 : 0);
     static const int chk = env_int("SOLO_ATTN_CHECK", 0);  // test: k_qsa_attend_s against k_qsa_attend
-    if (chk && s_on && cells && T > 16 && kv.int8) {
+    if (chk && s_on && !S && cells && T > 16 && kv.int8) {
         static float* o2 = nullptr;
         static size_t o2n = 0;
         const size_t n = (size_t)T * n_head * HD;
@@ -2521,7 +2559,7 @@ void qsa_attend(const float* q, KVView kv, float* out, float* part, int pos0, co
             CK(cudaMalloc(&o2, n * 4));
             o2n = n;
         }
-        k_qsa_attend<<<dim3(n_kv, nch, T), 256, 0, st>>>(q, kv, part, dpos, n_head, n_kv, scale, cells, ncell, lmax, cell_chunk);
+        k_qsa_attend<false><<<dim3(n_kv, nch, T), 256, 0, st>>>(q, kv, part, dpos, n_head, n_kv, scale, cells, ncell, lmax, cell_chunk);
         k_qsa_combine<<<dim3(T, n_head), HD, 0, st>>>(part, o2, n_head, nch, kv.int8 ? 1 : 0);
         std::vector<float> a(n), b(n);
         CK(cudaStreamSynchronize(st));

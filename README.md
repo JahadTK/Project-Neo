@@ -30,7 +30,7 @@ cd Project-Neo
 ./neo setup
 ```
 
-Setup asks a few questions (which card, where the models are or should go, 64K or 96K context, port, this computer only
+Setup asks a few questions (which card, where the models are or should go, the context size, port, this computer only
 or the whole network) and does the rest: it downloads the ready-made engine (26 MB), the server's Python packages and the
 model (56.5 GB, or whatever part of it you do not have yet), checks everything, starts the server and tests it. No
 compiler and no CUDA toolkit are needed. It never uses `sudo` and installs nothing outside this folder, except the models
@@ -103,12 +103,68 @@ tokens per second:
 
 8 and 16 GB gave the same figures. The server also ran at the same speed with limits of 4 and 3 GB; the system needs its
 own memory on top, so 8 GB is a sensible minimum for the computer. Larger computers that cannot hold the table (32 or
-48 GB) were not measured separately, and neither were NVMe drives. Forcing `ram` where the table does not fit is the slowest
+48 GB) were not measured separately. Forcing `ram` where the table does not fit is the slowest
 choice: 270 tokens per second for the same prompt at 16 GB.
 
 That prompt took about 174,000 small reads from the SSD, and each written token takes about 20 until its rows have been used
 before. A hard disk manages one or two hundred such reads per second, so it would need many minutes for a prompt like this
 one: it is not suitable for `drive`.
+
+With the context set to 768K and the files on an NVMe SSD (12,000 random 4 KB reads per second one at a time, 208,000 at 32
+at a time), the same tests as under [Results](#results):
+
+| | table in memory | from the SSD, limit 8 GB |
+| --- | ---: | ---: |
+| reading a 38.8K-token prompt | 930 | 878 |
+| writing, fresh text | 102.9 | 99.2 |
+| writing after the long read | 87.0 | 84.9 |
+
+**What the server itself takes,** next to the n-gram table: about 1 GB (1.5 GB with the table on the drive), plus about
+1.2 GB for every 100K tokens of conversation: the running one and those set aside. So a full 768K conversation takes about
+10 GB, or about 52 GB together with the table in memory. With 8 GB in all, keep to the 64K context.
+
+## Long conversations, and several of them
+
+```bash
+./neo config context 768K
+./neo restart
+```
+
+The context can be 64K, 128K, 256K, 512K or 768K. The newest part of the conversation is on the card; older parts are in the
+computer's memory and are read from there as they are needed. Short prompts are as fast as with 64K (see
+[Results](#results)). With the context really full, measured once each while other jobs were running:
+
+| tokens already in the conversation | reading | writing |
+| --- | ---: | ---: |
+| 131K | 878 | 89 - 109 |
+| 262K | 828 | 87 - 90 |
+| 512K | 781 | 74 - 84 |
+| 760K | 734 | 70 - 73 |
+
+Only what is new is read, so the wait for an answer depends on the new message, not on the conversation:
+
+| seconds until the answer starts | 2K new tokens | 8K | 32K |
+| --- | ---: | ---: | ---: |
+| after 100K tokens | 2.4 | 9.5 | 38 |
+| after 512K tokens | 3.1 | 12.1 | 49 |
+
+Reading 760K tokens at once takes 17 minutes. Codes hidden at four depths of a prompt of about 750K tokens were found 4 out
+of 4 times.
+
+**Several conversations.** When a request belongs to another conversation, the current one is set aside in memory and
+continued later without reading it again: coming back to 105K tokens takes about half a second instead of two minutes.
+Conversations with the same long system prompt share it. One answer is still written at a time.
+
+- `conversations_ram`: how much memory they may take, in GB. `auto` (default) is half of what is left next to the n-gram
+  table and the system; `0` turns it off. The one unused for longest goes first.
+- `conversations_disk`: GB on the drive for those that no longer fit; `0` (default) is off. These survive a restart. The files
+  hold the text of your conversations, readable only by you; they are in `.neo/conversations` or `conversations_folder`.
+
+```bash
+./neo config conversations_disk 50
+```
+
+`GET /stats` shows what is set aside. Continued answers are the same as if the conversation had never been set aside.
 
 ## Everyday use
 
@@ -120,7 +176,7 @@ one: it is not suitable for `drive`.
 | `./neo status` | is it running, at which address, with which models |
 | `./neo test` | a quick test of the running server, with a tool call |
 | `./neo logs` | the server's log (`-f` follows it) |
-| `./neo config` | shows the settings; `./neo config context 96K` changes one; `./neo restart` applies it |
+| `./neo config` | shows the settings; `./neo config context 768K` changes one; `./neo restart` applies it |
 | `./neo setup` | asks the questions again, for example to change the card or the models folder |
 | `./neo service on` | starts the server automatically (a systemd user service; off by default) |
 | `./neo uninstall` | removes what setup made; the models only if you say so separately |
@@ -213,14 +269,14 @@ All numbers are from one Tesla P100-PCIE-16GB at stock clocks (1328 MHz, 175 W l
 
 ![Project Neo against llama.cpp on the same card](docs/images/neo-speed.png)
 
-| test | Project Neo | llama.cpp d264076 | ratio |
-| --- | ---: | ---: | ---: |
-| writing, fresh text | 102.2 | 44.4 | 2.3x |
-| code edits (a .py file repeated with a change) | 156.0 | 57.7 | 2.7x |
-| doc edits (a .md file repeated with a change) | 165.1 | 62.0 | 2.7x |
-| reading a 38.8K-token prompt | 937 | 395 | 2.4x |
-| writing after the long read | 88.1 | 33.1 | 2.7x |
-| reading a 2K / 8K-token prompt | 847 / 946 | 522 / 506 | 1.6x / 1.9x |
+| test | Project Neo, 64K context | Project Neo, 768K context | llama.cpp d264076 | ratio |
+| --- | ---: | ---: | ---: | ---: |
+| writing, fresh text | 101.0 | 102.9 | 44.4 | 2.3x |
+| code edits (a .py file repeated with a change) | 156.7 | 156.6 | 57.7 | 2.7x |
+| doc edits (a .md file repeated with a change) | 164.9 | 164.5 | 62.0 | 2.7x |
+| reading a 38.8K-token prompt | 930 | 930 | 395 | 2.4x |
+| writing after the long read | 85.4 | 87.0 | 33.1 | 2.6x |
+| reading a 2K / 8K-token prompt | 841 / 936 | 838 / 937 | 522 / 506 | 1.6x / 1.8x |
 
 llama.cpp is upstream commit d264076 on the same card with the same model file, built for sm_60 with CUDA 12.6, with
 its MTP drafting on (`bench/llama_ref.sh`). Project Neo drafts with the model's MTP block and with n-gram lookup.
@@ -236,10 +292,10 @@ For context, the same tests on two 2-card engines, each tensor-split over two P1
 
 | test | Project Neo, 1 card | [TK-P100](https://github.com/JahadTK/TK-P100), 2 cards | [Scream-P100](https://github.com/Megla123/Scream-P100) q4e, 2 cards |
 | --- | ---: | ---: | ---: |
-| writing, fresh text | 102.2 | 149.6 | 158.4 |
-| code / doc edits | 156.0 / 165.1 | 308 / 333 | 321 / 339 |
-| reading a 38.8K-token prompt | 937 | 1884 | 2116 |
-| writing after the long read | 88.1 | 131 | 129 |
+| writing, fresh text | 101.0 | 149.6 | 158.4 |
+| code / doc edits | 156.7 / 164.9 | 308 / 333 | 321 / 339 |
+| reading a 38.8K-token prompt | 930 | 1884 | 2116 |
+| writing after the long read | 85.4 | 131 | 129 |
 
 The 2-card engines run a different file, Unsloth's UD-Q4_K_XL GGUF of the same model, because neither of them can
 load IQ3_XXS. So this is not a like-for-like comparison of engines: it shows what one card does next to two.
@@ -262,8 +318,8 @@ load IQ3_XXS. So this is not a like-for-like comparison of engines: it shows wha
 - Clean A/B on one card: a freshly started server for each run, the builds alternating (A B A B), the mean of two
   runs (`bench/ab.sh`, `bench/abn.sh`, `bench/prompt_ab.sh`). Warm: the n-gram table already in the page cache.
   Project Neo's loop guard off for speed runs.
-- Nothing else was running on the machine during Project Neo's runs. The 2K prompt rate is the mean of five cold
-  starts (830 to 870 tok/s); a prompt that short varies a few percent from start to start.
+- Nothing else was running on the machine during Project Neo's runs. The 2K and 8K prompt rates are
+  means of two cold starts; a 2K prompt varies a few percent from start to start.
 - Machine: Core i9-7900X, 92 GB DDR4, P100 at PCIe x16. The 2-card engines were measured one at a time on the same
   machine, the day before.
 
@@ -295,19 +351,15 @@ For tests and comparisons; normal use needs none of them.
 
 The default is a 64K context (65,536 tokens), with prompts read 2,048 tokens at a time (the batch). All GPU memory is
 reserved while the server starts, before it reports ready (`solo: ready: all VRAM reserved, ...` in its log). Nothing
-more is allocated after that, so a running server cannot run out of VRAM. On a P100 with nothing else on the card:
+more is allocated after that, so a running server cannot run out of VRAM. On a P100 with nothing else on the card, 425 MiB
+stay free at 64K and about 160 MiB at 768K.
 
-| context (`--ctx`) | prompt tokens per call (`--batch`) | VRAM left free |
-| --- | --- | --- |
-| 65,536 (default) | 2,048 | 289 MiB |
-| 65,536 | 1,024 | 621 MiB |
-| 98,304 | 1,024 | 203 MiB |
-
+- The K/V cache of older tokens (about 12 KB a token) lives in system memory; the card keeps the newest ones and those used
+  recently, in whatever space the context's index leaves: about 100K tokens while a 768K context is nearly empty, about 9K
+  when it is full. This moves data and changes no arithmetic: logits and texts are bit-identical to a run that keeps
+  everything on the card, checked up to 94K tokens, and at 257K between two very different amounts on the card.
 - The batch is chosen at startup: 2,048 if it fits, else 1,024, else 512, with a line in the log saying why. Prompts
   read about 5% slower at 1,024 and about 20% slower at 512; writing speed is about the same.
-- `--ctx 98304` (`./neo config context 96K`) gives a 96K context. It runs at batch 1,024, because 2,048 does not
-  fit. Tested with prompts of 94K tokens: a code hidden at four depths was found 4 out of 4 times, and the prompts were
-  read at 826-841 tok/s (`bench/needle_long.py`).
 - `--batch N` or `SOLO_BATCH=N` is taken as given. If it does not fit, the server stops with a message that names a
   batch or a context that would.
 - At the context limit: a prompt that is too long gets HTTP 400 (`context_length_exceeded`), also for streamed requests.

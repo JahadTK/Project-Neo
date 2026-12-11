@@ -4,6 +4,10 @@
 #include "model.h"
 #include "util.h"
 
+#include <algorithm>
+#include <cstring>
+#include <sys/stat.h>
+
 #include <memory>
 
 using namespace solo;
@@ -16,6 +20,30 @@ struct SoloCtx {
 };
 
 static std::string g_open_err;
+
+// Everything the stored bits of a conversation depend on: the model files, this engine's arithmetic, and the settings that change it.
+// NEO_ARITH: raise it with every change that alters K/V rows, index keys or recurrent state, also in the last bit
+static constexpr int NEO_ARITH = 1;
+extern char** environ;
+static std::string fingerprint(const std::string& model, const ModelOptions& mo, int batch) {
+    std::string s = fmt("arith %d batch %d kv8 %d mtp %d\n", NEO_ARITH, batch, mo.kv_int8, mo.load_mtp);
+    struct stat st;
+    const bool there = stat(model.c_str(), &st) == 0;
+    s += fmt("%s %lld %lld\n", model.c_str(), there ? (long long)st.st_size : -1LL, there ? (long long)st.st_mtime : -1LL);
+    // all SOLO_* settings but those that only say where things are kept or how much is logged
+    static const char* harmless[] = {"SOLO_PARK", "SOLO_KV_", "SOLO_SNAP", "SOLO_LOG", "SOLO_MEM_LOG", "SOLO_NGRAM", "SOLO_VRAM_MARGIN", "SOLO_CALIBRATE", "SOLO_BATCH",
+                                     "SOLO_LOOP", "SOLO_DRAFT", "SOLO_MTP_MAX", "SOLO_MTP_GATE", "SOLO_PROF", "SOLO_GEN", "SOLO_DUMP", "SOLO_WARMUP", "SOLO_ACC", "SOLO_COST", "SOLO_STOP", "SOLO_SEL_CHECK"};
+    std::vector<std::string> v;
+    for (char** e = environ; *e; ++e) {
+        if (strncmp(*e, "SOLO_", 5)) continue;
+        bool skip = false;
+        for (const char* h : harmless) skip |= !strncmp(*e, h, strlen(h));
+        if (!skip) v.push_back(*e);
+    }
+    std::sort(v.begin(), v.end());
+    for (auto& x : v) s += x + "\n";
+    return s;
+}
 
 extern "C" {
 
@@ -30,6 +58,7 @@ void* solo_open(const char* path, int ctx, int batch, int mtp, int lookup) {
         mo.max_ctx = ctx;
         mo.max_batch = batch;
         mo.load_mtp = mtp != 0;
+        mo.logit_rows = 16;
         c->m.reset(new Model(path, mo));
         GenOptions go;
         go.mtp = mtp != 0;
@@ -39,6 +68,29 @@ void* solo_open(const char* path, int ctx, int batch, int mtp, int lookup) {
         c->g.reset(new Generator(*c->m, go, env_int("SOLO_SNAPSHOTS", 3)));  // state snapshots, 67 MB of pinned memory each
         if (env_int("SOLO_CALIBRATE", 1)) c->g->calibrate();  // =0: prior costs (repeatable drafting, for A/B of outputs)
         c->m->warm_up();  // no GPU allocation after this point
+        // parked conversations: SOLO_PARK_GB of system memory (0 = off); default: half of what is left next to the n-gram table, what
+        // streaming can need itself, and 8 GB for everything else
+        if (c->m->can_park()) {
+            const double GB = 1e9;
+            double b = -1;
+            if (const char* v = getenv("SOLO_PARK_GB")) b = atof(v);
+            if (b < 0) {
+                const double free = mem_available() / GB, table = (getenv("SOLO_NGRAM") && !strcmp(getenv("SOLO_NGRAM"), "ssd")) ? 2 : 43;
+                const double own = c->m->kv_host_bytes() / GB;
+                b = std::max(0.0, (free - table - own - 8) / 2);
+                if (b < 2)
+                    fprintf(stderr, "solo: conversations are not parked: %.0f GB of system memory is free, of which the n-gram table takes %.0f, this "
+                            "context's older K/V up to %.1f and the system 8 (SOLO_PARK_GB=N to set a budget)%c", free, table, own, 10), b = 0;
+                else b += own;  // one budget for the running conversation and the parked ones
+            }
+            c->g->set_parking((size_t)(b * GB));
+            if (b > 0) fprintf(stderr, "solo: conversations are parked in up to %.1f GB of system memory%c", b, 10);
+            const char *dir = getenv("SOLO_PARK_DIR"), *lim = getenv("SOLO_PARK_DISK_GB");
+            if (b > 0 && dir && *dir && lim && atof(lim) > 0) {
+                c->g->set_storage(dir, (size_t)(atof(lim) * GB), fingerprint(path, mo, c->m->opt.max_batch));
+                fprintf(stderr, "solo: conversations that do not fit there go to %s, up to %.0f GB%c", dir, atof(lim), 10);
+            }
+        }
         return c.release();
     } catch (const std::exception& e) {
         g_open_err = e.what();
@@ -64,6 +116,28 @@ void solo_request(void* h, const int* stop, int n_stop, int budget, const int* m
     g->budget = budget < 0 || !cut ? -1 : std::max(0, budget - 1);  // the first token comes from solo_prefill
     g->turn_mark.assign(mark, mark + n_mark);
 }
+// drafting for the next requests (the output does not depend on it beyond fp32 rounding)
+void solo_draft(void* h, int on) { ((SoloCtx*)h)->g->draft = on != 0; }
+// K/V streaming: window (tokens per layer in VRAM, 0 = off), newest tokens among them, pinned bytes; blocks since the last new
+// sequence: fetched by decode steps, read from system memory for lack of a slot, found in the cache, staged for prompts
+void solo_kv_stats(void* h, long* s) {
+    const auto k = ((SoloCtx*)h)->m->kv_stats();
+    s[0] = k.window, s[1] = k.ring, s[2] = (long)k.host_bytes, s[3] = k.fetched, s[4] = k.unslotted, s[5] = k.hits, s[6] = k.staged;
+}
+// the next prompt's system prompt (with its tools) ends at this token; 0: none
+void solo_sys_end(void* h, int n) { ((SoloCtx*)h)->g->sys_end = n; }
+// parked conversations: how many, their tokens, bytes of the store in use, pinned, its budget; hits (all but the end was there), partial,
+// misses, parked, evicted; the last switch out and in, microseconds
+void solo_park_stats(void* h, long* s) {
+    auto* c = (SoloCtx*)h;
+    const auto v = c->g->parked_info();
+    long tok = 0;
+    for (auto& x : v) tok += x.tokens;
+    const auto& p = c->g->park_stats;
+    s[0] = (long)v.size(), s[1] = tok, s[2] = (long)c->m->store->used(), s[3] = (long)c->m->store->pinned(), s[4] = (long)c->m->store->budget();
+    s[5] = p.hits, s[6] = p.partial, s[7] = p.misses, s[8] = p.parked, s[9] = p.evicted, s[10] = (long)(p.park_ms * 1e3), s[11] = (long)(p.resume_ms * 1e3);
+}
+void solo_drop_parked(void* h) { ((SoloCtx*)h)->g->drop_parked(); }
 // VRAM in bytes: free now, free when the engine became ready (equal unless something allocated since)
 void solo_vram(void* h, long* s) {
     size_t f, t;
@@ -163,6 +237,29 @@ void solo_stats(void* h, long* s) {
     s[3] = c->g->stats.emitted;
 }
 
-void solo_close(void* h) { delete (SoloCtx*)h; }
+// ends the engine; with storage, the conversations in RAM are stored first
+void solo_close(void* h) {
+    auto* c = (SoloCtx*)h;
+    try {
+        c->g->store_all();
+    } catch (const std::exception& e) {
+        fprintf(stderr, "solo_close: %s%c", e.what(), 10);
+    }
+    delete c;
+}
+// stored conversations: how many, bytes, limit, bytes written and read since the start, stored, loaded, evicted, refused, damaged; the last
+// write and read, milliseconds
+void solo_disk_stats(void* h, long* s) {
+    auto* g = ((SoloCtx*)h)->g.get();
+    std::fill(s, s + 12, 0L);
+    if (!g->disk) return;
+    const auto d = g->disk->stats();
+    {
+        std::lock_guard<std::mutex> l(g->disk->lock());
+        s[0] = (long)g->disk->list.size();
+    }
+    s[1] = (long)d.bytes, s[2] = (long)g->disk->limit(), s[3] = (long)d.written, s[4] = (long)d.read, s[5] = d.stored, s[6] = d.loaded, s[7] = d.evicted;
+    s[8] = d.refused, s[9] = d.bad, s[10] = (long)(d.last_write_s * 1e3), s[11] = (long)(d.last_read_s * 1e3);
+}
 
 }  // extern "C"

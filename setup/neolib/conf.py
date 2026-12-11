@@ -18,7 +18,10 @@ KEYS = {  # name: (default, what)
     "ngram_file": ("", "The n-gram table's file, if it is not next to the model (or in ngram/ there). It may be on another drive."),
     "ngram": ("auto", "Where the 41 GB n-gram table is read from: ram (kept in memory), drive, or auto (ram if it fits). Same answers either way."),
     "gpus": ("0", "Which card, by the number nvidia-smi shows. (A list such as 0,1 is for a later version.)"),
-    "context": ("65536", "Context in tokens: 65536 or 98304."),
+    "context": ("65536", "Context in tokens: 64K (65536), 128K, 256K, 512K or 768K (786432). What does not fit on the card stays in memory."),
+    "conversations_ram": ("auto", "Memory for conversations that are set aside, in GB: auto, 0 (off) or a number."),
+    "conversations_disk": ("0", "Drive space for conversations that do not fit there, in GB. 0: off. The files hold their text."),
+    "conversations_folder": ("", "Where those files go (default: .neo/conversations)."),
     "port": ("8094", "The port the server listens on."),
     "host": ("127.0.0.1", "127.0.0.1: only this computer. 0.0.0.0: the whole network (needs api_key)."),
     "api_key": ("", "Clients must send it as 'Authorization: Bearer KEY'. Empty: no key."),
@@ -77,9 +80,14 @@ def check(k, v):
         if not re.fullmatch(r"\d+(,\d+)*", v):
             raise ValueError("a card is a number, as shown by nvidia-smi (0, 1, ...)")
     elif k == "context":
-        v = {"64k": "65536", "96k": "98304"}.get(v.lower(), v)
-        if not v.isdigit() or not 1024 <= int(v) <= 98304:
-            raise ValueError("the context is 64K or 96K (or a number of tokens, at most 98304)")
+        if re.fullmatch(r"\d+[kK]", v):
+            v = str(int(v[:-1]) * 1024)
+        if not v.isdigit() or not 1024 <= int(v) <= 786432:
+            raise ValueError("the context is 64K, 128K, 256K, 512K or 768K (or a number of tokens, at most 786432)")
+    elif k in ("conversations_ram", "conversations_disk"):
+        v = {"off": "0"}.get(v.lower(), v.lower())
+        if not (re.fullmatch(r"\d+(\.\d+)?", v) or (v == "auto" and k == "conversations_ram")):
+            raise ValueError(f"{k} is a number of GB, 0 for off" + (", or auto" if k == "conversations_ram" else ""))
     elif k == "port":
         if not v.isdigit() or not 1 <= int(v) <= 65535:
             raise ValueError("the port is a number from 1024 to 65535")

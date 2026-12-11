@@ -114,7 +114,7 @@ def card(c):
                    f"Choose the P100:  ./neo config gpus {p[0]}" if p else "No 16 GB P100 was found; see ./neo doctor")
     if int(x["driver"].split(".")[0]) < S.DRIVER_MIN:
         raise Stop(f"NVIDIA driver {x['driver']} is too old; {S.DRIVER_MIN} or newer is needed.", S.driver_hint())
-    want = min(v for k, v in S.VRAM_MIN.items() if k >= min(int(c["context"]), 98304))
+    want = S.VRAM_MIN[65536]
     for i in range(20):  # a server that just ended gives its memory back within seconds
         if x["free"] >= want or S.users(x):
             break
@@ -141,6 +141,13 @@ def command(c, e):
     env.setdefault("SOLO_DRAFT_SET", os.path.join(conf.ROOT, "engine/data/draft_set_qwen4.txt"))
     env.setdefault("SOLO_DRAFT_VOCAB", "65536")
     env.update(TABLE_ENV[models.table_place(c)[0]])
+    env.setdefault("SOLO_KV_STREAM", "1")  # one memory layout for every context size; conversations can be set aside
+    if c["conversations_ram"] != "auto":
+        env["SOLO_PARK_GB"] = c["conversations_ram"]
+    if float(c["conversations_disk"]) > 0:
+        d = os.path.expanduser(c["conversations_folder"]) or os.path.join(conf.STATE, "conversations")
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        env.update(SOLO_PARK_DIR=d, SOLO_PARK_DISK_GB=c["conversations_disk"])
     env.pop("NEO_API_KEY", None)
     if c["api_key"]:
         env["NEO_API_KEY"] = c["api_key"]  # not on the command line, where every user could read it
@@ -294,7 +301,7 @@ def stop(quiet=False):
         for w in ws:
             os.kill(w["pid"], signal.SIGTERM)
     say("Stopping; an answer in progress gets a few seconds to finish.")
-    for sig, seconds in ((None, 15), (signal.SIGKILL, 10)):
+    for sig, seconds in ((None, 90), (signal.SIGKILL, 10)):
         left = [w for w in ws if alive(w)]
         for w in left if sig else []:
             os.kill(w["pid"], sig)

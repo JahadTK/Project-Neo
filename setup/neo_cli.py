@@ -25,7 +25,7 @@ HELP = """Project Neo: Qwen4-35B-A3B on one Tesla P100.
   ./neo chat               a small chat in the terminal
   ./neo logs [-f]          the server's log
   ./neo doctor             check this computer (changes nothing)
-  ./neo config             show the settings;  ./neo config context 96K  changes one
+  ./neo config             show the settings;  ./neo config context 256K  changes one
   ./neo update             get the newest version;  --rollback goes back to the one before
   ./neo service on|off     start automatically with the computer (off by default)
   ./neo uninstall          remove what setup made
@@ -87,8 +87,8 @@ def setup(a):
     if a.context is not None:
         c["context"] = arg("context", a.context)
     else:
-        c["context"] = ui.ask("Context, the longest conversation it can hold: 64K, or 96K (reads prompts about 5% slower)",
-                              {"65536": "64K", "98304": "96K"}.get(c["context"], c["context"]), lambda v: conf.check("context", v))
+        c["context"] = ui.ask("Context, the longest conversation it can hold: 64K, 128K, 256K, 512K or 768K (a full 768K takes 10 GB of memory)",
+                              f"{int(c['context']) // 1024}K", lambda v: conf.check("context", v))
     running = proc.workers()
 
     def port_ok(v):
@@ -362,7 +362,7 @@ def main():
                    "in memory if it fits)")
     s.add_argument("--find", action="store_true", help="search all mounted drives for the model files first (can take minutes)")
     s.add_argument("--gpu", metavar="N", help="which card (nvidia-smi's number)")
-    s.add_argument("--context", metavar="64K|96K")
+    s.add_argument("--context", metavar="64K..768K")
     s.add_argument("--port", metavar="PORT")
     g = s.add_mutually_exclusive_group()
     g.add_argument("--local", action="store_true", help="only this computer can use the server")

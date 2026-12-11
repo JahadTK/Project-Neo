@@ -22,7 +22,7 @@ BORDER = (44, 38, 58)
 SB, S, M, MB = "georgiab.ttf", "georgia.ttf", "consola.ttf", "consolab.ttf"
 LINK = "github.com/JahadTK/Project-Neo"
 
-neo = dict(fresh=102.2, py=156.0, md=165.1, read=937, write=88.1)
+neo = dict(fresh=101.0, py=156.7, md=164.9, read=930, write=85.4)
 llama = dict(fresh=44.4, py=57.7, md=62.0, read=395, write=33.1)
 
 
@@ -72,7 +72,7 @@ def cover_a():
         d.text((x + 30, 330), f"{v:.0f}" if v >= 200 else f"{v:.1f}", font=F(MB, 96), fill=RED)
         d.text((x + 34, 448), unit, font=F(S, 21), fill=GREY)
         d.text((x + 34, 494), f"llama.cpp, same card: {ref:g}", font=F(M, 21), fill=INK)
-    d.text((100, 596), "3.25-bit GGUF (ISTA GSQ-RCO IQ3_XXS), every weight in VRAM - 16 GB, 64K context, int8 K/V",
+    d.text((100, 596), "3.25-bit GGUF (ISTA GSQ-RCO IQ3_XXS), every weight in VRAM - 16 GB, up to 768K context, int8 K/V",
            font=F(S, 21), fill=GREY)
     link_card(d, W, 640)
     preview(d, W, H)

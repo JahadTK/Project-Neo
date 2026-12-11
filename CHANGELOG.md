@@ -1,5 +1,13 @@
 # Changes
 
+## 0.4.0
+
+- A context of up to 768K tokens on one card (`./neo config context 768K`): older parts of the conversation stay in the
+  computer's memory. Short prompts are as fast as before.
+- Several conversations: each is set aside in memory, and on the drive if you allow it, and continued without reading it
+  again.
+- New settings: `conversations_ram`, `conversations_disk`, `conversations_folder`.
+
 ## 0.3.0
 
 - `./neo`: one command for setup, start, stop, restart, status, test, update and more. `./neo setup` downloads a ready-made

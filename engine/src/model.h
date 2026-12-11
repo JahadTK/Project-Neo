@@ -1,7 +1,9 @@
 // Project Neo: Qwen4-35B-A3B (qwen4exp) on one P100. Weights, state and the forward pass.
 #pragma once
 #include "gguf.h"
+#include "kvs.h"
 #include "matvec.h"
+#include "pages.h"
 #include "sample.h"
 
 #include <cuda_runtime.h>
@@ -54,6 +56,9 @@ struct ModelOptions {
     int max_batch = 512;      // tokens per forward call; 0: the largest of 2048, 1024, 512 that fits
     bool kv_int8 = true;      // q8_0 K/V with Hadamard rotation (as llama.cpp's q8_0 cache); else f16
     bool load_mtp = false;
+    int logit_rows = 32;      // logits kept in VRAM at once (a draft window has up to 16)
+    int kv_stream = -1;       // K/V streaming from system RAM (kvs.h): 1 on, 0 off, -1 when the K/V cache does not fit in VRAM
+    int kv_window = 0;        // streaming: tokens of K/V per layer kept in VRAM with the context full; 0 = all that fit
     int device = 0;
 };
 
@@ -88,8 +93,21 @@ public:
     size_t state_bytes() const;
     void save_state(uint8_t* host);
     void load_state(const uint8_t* host);
+    void rollback(int pos);  // K/V streaming: the sequence goes on from token pos, earlier than its end
+    // Conversations (K/V streaming only). The running sequence owns pages of the store (pages.h). park_seq writes out what is only in
+    // VRAM and hands the pages over: the first `pos` tokens of the sequence are then complete in them. resume_seq goes on from token
+    // pos of a sequence parked in `pages` with its tokens; load_state() is separate. The caller keeps its references; taken: it
+    // gives them up right after, so a partly filled page need not be copied for it
+    bool can_park() const;
+    std::vector<int> park_seq(int pos);
+    void resume_seq(const std::vector<int>& pages, int pos, const int* tokens, bool taken);
+    size_t kv_host_bytes() const;  // system memory the older K/V of a full context takes (0: no streaming)
+    size_t page_count() const;  // pages the running sequence holds
+    std::unique_ptr<SlabStore> store;
     // run every kernel path once at full size (the driver sizes its own buffers then), seal the GPU memory (mem.h)
     void warm_up();
+    struct KvStats { int window, ring; size_t host_bytes; long long fetched, unslotted, hits, staged; };
+    KvStats kv_stats();  // window 0: streaming is off; block counts since the last reset
     size_t vram_free_ready = 0;  // free VRAM after warm_up()
 
     HParams hp;
@@ -106,7 +124,13 @@ public:
     std::unique_ptr<Impl> im;
 
 private:
-    size_t alloc_buffers(int n_attn, int n_recr, int ctx, int batch, bool dry);
+    size_t alloc_buffers(int n_attn, int n_recr, int ctx, int batch, size_t pool, bool dry);
+    KVView kv_base(int ai);
+    void need_pages(int n);
+    int own_page(int id);
+    void write_out(int ai, int end);
+    KVView kv_view(int ai, int T, int pos0);
+    void kv_attend(const KVView& kv, int ai, int T, int pos0, const int* dpos);
     void reserve(size_t weights, int n_attn, int n_recr);
     void body(int T, int pos0, bool sparse, bool all_logits, bool graph, bool deferred);
     void mtp_body(int T, int pos0, bool sparse, bool logits, bool graph, bool kv_only = false);

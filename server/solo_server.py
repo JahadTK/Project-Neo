@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Solo-P100 OpenAI-compatible server: /v1/chat/completions (streaming and not), /v1/completions, /v1/models,
+"""Project Neo OpenAI-compatible server: /v1/chat/completions (streaming and not), /v1/completions, /v1/models,
 /health. One request at a time on one P100.
 
 The tokenizer and the chat template come from the GGUF itself: GPT-2 byte-level BPE built from the file's vocab and
@@ -114,6 +114,10 @@ class EngineError(RuntimeError):
     pass
 
 
+class Cancelled(Exception):
+    """The client closed the connection while its prompt was being read."""
+
+
 class RequestError(ValueError):
     """The request cannot be served as sent (HTTP 400)."""
     def __init__(self, msg, code="invalid_request"):
@@ -141,6 +145,14 @@ class Engine:
         L.solo_n_batch.argtypes = [ctypes.c_void_p]
         L.solo_open_error.restype = ctypes.c_char_p
         L.solo_vram.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_long)]
+        L.solo_sys_end.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        L.solo_park_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_long)]
+        L.solo_drop_parked.argtypes = [ctypes.c_void_p]
+        L.solo_disk_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_long)]
+        L.solo_close.argtypes = [ctypes.c_void_p]
+        L.solo_kv_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_long)]
+        L.solo_cancel.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        L.solo_draft.argtypes = [ctypes.c_void_p, ctypes.c_int]
         L.solo_request.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int,
                                    ctypes.POINTER(ctypes.c_int), ctypes.c_int]
         L.solo_loop_config.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
@@ -192,6 +204,26 @@ class Engine:
         if n < -1:
             raise EngineError("decode step failed (see the server log)")
         return list(self.out[:n]) if n > 0 else None
+
+    def kv(self):
+        s = (ctypes.c_long * 7)()
+        self.L.solo_kv_stats(self.h, s)
+        return dict(zip(("window", "newest", "pinned_bytes", "fetched", "unslotted", "hits", "staged"), s)) if s[0] else None
+
+    def parked(self):
+        s = (ctypes.c_long * 12)()
+        self.L.solo_park_stats(self.h, s)
+        return dict(zip(("parked", "tokens", "bytes_used", "bytes_pinned", "bytes_budget", "hits", "partial_hits", "misses", "parkings", "evictions",
+                         "last_park_us", "last_resume_us"), s))
+
+    def stored(self):
+        s = (ctypes.c_long * 12)()
+        self.L.solo_disk_stats(self.h, s)
+        return dict(zip(("stored", "bytes", "bytes_limit", "bytes_written", "bytes_read", "writes", "reads", "evictions", "refused", "damaged",
+                         "last_write_ms", "last_read_ms"), s)) if s[2] else None
+
+    def close(self):
+        self.L.solo_close(self.h)
 
     def vram(self):
         s = (ctypes.c_long * 2)()
@@ -310,6 +342,8 @@ def generate(prompt_ids, p, on_text=None, client=None):
     loop_info = {"mode": lmode, "action": None, "action_token": None}
     with QUEUE.turn(client):
         ENGINE.cancel(False)
+        ENGINE.L.solo_draft(ENGINE.h, 0 if p.get("draft") is False else 1)  # "draft": false: one token per step
+        ENGINE.L.solo_sys_end(ENGINE.h, int(p.get("_sys_end") or 0))
         ENGINE.request(set(eog) | set(ends), max_tokens, p.get("_mark") or [])
         client.on_gone = lambda: ENGINE.cancel(True)
         ENGINE.loop_config(LOOP_MODES[lmode], lg)
@@ -467,6 +501,9 @@ def chat_prompt(p):
     # how this prompt asks for a reply: the same tokens end every earlier prompt of the conversation
     k = text.rfind("<|im_start|>")
     p["_mark"] = ENCODE(text[k:]) if k >= 0 else []
+    # the end of the system messages (tools included), for conversations that share them
+    u = text.find("<|im_start|>user")
+    p["_sys_end"] = len(ENCODE(text[:u])) if u > 8000 else 0
     return ids, text.endswith("<think>"), tools, choice
 
 
@@ -560,6 +597,14 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *a):
         sys.stderr.write("%s %s\n" % (time.strftime("%H:%M:%S"), fmt % a))
 
+    def alive(self):
+        """False once the client has closed its side of the connection."""
+        try:
+            r, _, _ = select.select([self.connection], [], [], 0)
+            return not r or bool(self.connection.recv(1, socket.MSG_PEEK))
+        except OSError:
+            return False
+
     def _json(self, code, obj):
         b = json.dumps(obj).encode()
         self.send_response(code)
@@ -601,7 +646,8 @@ class Handler(BaseHTTPRequestHandler):
             v = ENGINE.vram()
             return self._json(200, {"steps": s[0], "drafted": s[1], "accepted": s[2], "emitted": s[3],
                                     "n_ctx": ENGINE.n_ctx, "batch": ENGINE.n_batch,
-                                    "vram_free": v[0], "vram_free_at_start": v[1]})
+                                    "vram_free": v[0], "vram_free_at_start": v[1], "kv_stream": ENGINE.kv(),
+                                    "conversations": ENGINE.parked(), "storage": ENGINE.stored()})
         return self._fail(404, f"There is nothing at {path or '/'}.", what="not_found")
 
     def do_POST(self):
@@ -749,7 +795,11 @@ def stopper(grace):
     """SIGTERM: new requests are refused, the current answer gets `grace` seconds, then the process ends."""
     def run():
         QUEUE.drain(grace)
-        os._exit(0)
+        try:
+            if ENGINE.stored():  # parked conversations survive a restart when storage is on
+                ENGINE.close()
+        finally:
+            os._exit(0)
 
     def handle(sig, frame):
         if QUEUE.closed or ENGINE is None:
@@ -776,9 +826,12 @@ def main():
     ap.add_argument("model")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8094)
-    ap.add_argument("--ctx", type=int, default=65536, help="context size in tokens (default 65536; 98304 fits too)")
+    ap.add_argument("--ctx", type=int, default=65536, help="context size in tokens (default 65536, up to 786432)")
     ap.add_argument("--batch", type=int, default=int(os.environ.get("SOLO_BATCH") or 0),
                     help="prompt tokens per forward call (env SOLO_BATCH); unset or 0: 2048, or 1024 or 512 if VRAM is short")
+    ap.add_argument("--kv-window", type=int, default=0,
+                    help="tokens of K/V per layer kept in VRAM, the rest in system memory (env SOLO_KV_WINDOW); unset: the whole context if it "
+                    "fits, else as many as fit")
     ap.add_argument("--alias", default="qwen4-35b-a3b")
     ap.add_argument("--reasoning-effort", default="xhigh", choices=["off", "low", "high", "xhigh"])
     ap.add_argument("--loop-guard", default=os.environ.get("SOLO_LOOP_GUARD", "nudge"), choices=list(LOOP_MODES),

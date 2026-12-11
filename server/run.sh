@@ -25,5 +25,6 @@ export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=$GPU   # the numbers nv
 # MTP draft head: the 64K tokens Qwen4 itself generates most (bench/draft_corpus.py, draft_set.py); SOLO_DRAFT_SET= (empty)
 # falls back to token ids 0..SOLO_DRAFT_VOCAB-1
 export SOLO_DRAFT_SET=${SOLO_DRAFT_SET-$D/../engine/data/draft_set_qwen4.txt} SOLO_DRAFT_VOCAB=${SOLO_DRAFT_VOCAB:-65536}
+export SOLO_KV_STREAM=${SOLO_KV_STREAM:-1}  # older K/V in system memory; conversations can be set aside
 exec "${PYTHON:-python3}" "$D/solo_server.py" "$M" --port "$PORT" --ctx "$CTX" --lib "$NEO_LIB" \
   --reasoning-effort xhigh "$@"
