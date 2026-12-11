@@ -1,0 +1,22 @@
+Project Neo, ready-made engine library (libsolo_api.so)
+https://github.com/JahadTK/Project-Neo
+
+The library is built from the engine/ folder of the Project Neo version named in setup/engine.json. To build the same
+thing yourself: ./neo setup --build
+
+What is in it, and under whose terms:
+
+1. Project Neo's own code: MIT licence (LICENSE in this file's folder or in the repository).
+
+2. ggml's block layouts and grid tables (ggml-common.h): MIT licence, Copyright (c) 2023-2026 The ggml authors
+   (engine/third_party/ggml/LICENSE in the repository).
+
+3. The NVIDIA CUDA runtime 12.6.77, linked statically from libcudart_static.a. This part is NVIDIA's software and stays
+   under the CUDA Toolkit End User License Agreement: https://docs.nvidia.com/cuda/eula/index.html
+   Its Attachment A lists libcudart_static.a among the files that may be distributed with an application. The MIT
+   licence above does not cover it. It is there only for this library's own use.
+
+4. The GCC 13 runtime libraries (libstdc++, libgcc), linked statically: GPL version 3 with the GCC Runtime Library
+   Exception 3.1 (https://www.gnu.org/licenses/gcc-exception-3.1.html), which permits this.
+
+NVIDIA, CUDA and Tesla are trademarks of NVIDIA Corporation. Project Neo is not affiliated with NVIDIA.

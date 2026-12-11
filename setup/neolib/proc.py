@@ -1,0 +1,451 @@
+"""Start, stop and look at the server. Only processes that this installation started are ever stopped."""
+import glob
+import json
+import os
+import shlex
+import signal
+import subprocess
+import time
+import urllib.error
+import urllib.request
+
+from . import conf, engine, models, system as S, ui
+from .ui import Stop
+
+SCRIPT = "solo_server.py"
+UNIT = "project-neo.service"
+
+
+def started_at(pid):
+    """The kernel's start time of a process: with the pid it names one process, even after the pid is used again."""
+    s = S.read(f"/proc/{pid}/stat")
+    f = s[s.rfind(")") + 2:].split()
+    return f[19] if len(f) > 19 and f[0] != "Z" else None
+
+
+def boot():
+    return S.read("/proc/sys/kernel/random/boot_id")
+
+
+def alive(w):
+    return w.get("boot") == boot() and started_at(w["pid"]) == w["started"] is not None
+
+
+def workers():
+    """The running server processes of this installation (one per card; today always one)."""
+    return [w for w in (conf.state("server") or {}).get("workers", []) if alive(w)]
+
+
+def ours(c=None):
+    return {w["pid"] for w in workers()}
+
+
+def by_hand():
+    """Servers of this folder that were started without neo (server/run.sh): [pid]."""
+    mine, out = ours(), []
+    for d in glob.glob("/proc/[0-9]*/cmdline"):
+        pid = int(d.split("/")[2])
+        a = S.read(d).split("\0")
+        s = next((x for x in a[1:5] if os.path.basename(x) == SCRIPT), None)
+        if s and pid not in mine:
+            s = os.path.realpath(os.path.join(os.path.realpath(f"/proc/{pid}/cwd"), s))
+            if s.startswith(os.path.realpath(conf.HOME) + "/"):
+                out.append(pid)
+    return out
+
+
+def url(w):
+    h = {"0.0.0.0": "127.0.0.1", "::": "[::1]"}.get(w["host"], w["host"])
+    return f"http://{h}:{w['port']}"
+
+
+def call(w, path, body=None, timeout=10, key=None):
+    """(HTTP status, parsed JSON) or (0, reason)."""
+    h = {"Content-Type": "application/json"}
+    if key:
+        h["Authorization"] = "Bearer " + key
+    req = urllib.request.Request(url(w) + path, None if body is None else json.dumps(body).encode(), h)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # never through a proxy
+    try:
+        with opener.open(req, timeout=timeout) as r:
+            return r.status, json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.loads(e.read())
+        except ValueError:
+            return e.code, {}
+    except (OSError, ValueError) as e:
+        return 0, str(getattr(e, "reason", e))
+
+
+def log_tail(n=12):
+    return engine.tail(conf.LOG, n)
+
+
+def need(c):
+    """Everything start needs, or a Stop that says what to do."""
+    if c is None:
+        raise Stop("Project Neo is not set up yet.", "Run ./neo setup")
+    conf.validate(c)
+    e = engine.find()
+    if not e:
+        raise Stop(f"The engine that belongs to this version ({conf.version()}) is missing. An engine from another version is "
+                   "never used, because code and engine must match.", "Run ./neo setup; it fetches the right one and keeps your settings.")
+    if not engine.venv_ok():
+        raise Stop("The Python packages for this version are missing.", "Run ./neo setup")
+    miss = models.status(c)["missing"]
+    if miss:
+        f = models.files(c)
+        raise Stop("Missing or incomplete: " + "; ".join(f"{models.NAME[n]}" + (f" ({conf.tilde(f[n])})" if n in f else "") for n in miss) + ".",
+                   ["If its drive is not connected, connect it.", "If it moved:            ./neo config model /new/folder   (or: ngram_file)",
+                    "To download it:         ./neo setup"])
+    return e
+
+
+def card(c):
+    g = conf.gpus(c)[0]
+    cards, err = S.smi()
+    if not cards:
+        raise Stop("The NVIDIA driver does not answer.", "See what is wrong:  ./neo doctor")
+    x = next((x for x in cards if x["index"] == g), None)
+    p = [str(y["index"]) for y in cards if y["p100"] and not y["small"]]
+    if x is None or not x["p100"] or x["small"]:
+        raise Stop(f"Card {g} is " + ("not there." if x is None else f"a {x['name']}, not a 16 GB Tesla P100."),
+                   f"Choose the P100:  ./neo config gpus {p[0]}" if p else "No 16 GB P100 was found; see ./neo doctor")
+    if int(x["driver"].split(".")[0]) < S.DRIVER_MIN:
+        raise Stop(f"NVIDIA driver {x['driver']} is too old; {S.DRIVER_MIN} or newer is needed.", S.driver_hint())
+    want = min(v for k, v in S.VRAM_MIN.items() if k >= min(int(c["context"]), 98304))
+    for i in range(20):  # a server that just ended gives its memory back within seconds
+        if x["free"] >= want or S.users(x):
+            break
+        time.sleep(0.5)
+        x = next((y for y in S.smi()[0] if y["index"] == g), x)
+    if x["free"] < want:
+        who = [f"{name} (process {pid}) holds {mib} MiB" for pid, name, mib in S.users(x)] or ["something the driver does not name"]
+        raise Stop(f"Card {g} has {x['free']} MiB free; a {int(c['context']) // 1024}K context needs about {want}. In use by: " + "; ".join(who) + ".",
+                   ["Close that program (neo never stops programs it did not start), then run ./neo start again.",
+                    *([f"Or use another card:  ./neo config gpus {next(i for i in p if i != str(g))}"] if len(p) > 1 else [])])
+    return x
+
+
+TABLE_ENV = {"ram": {"SOLO_NGRAM": "ram", "SOLO_NGRAM_WARM": "1"}, "drive": {"SOLO_NGRAM": "ssd", "SOLO_NGRAM_WARM": "0"}}
+
+
+def command(c, e):
+    cmd = [engine.python(), "-B", os.path.join(conf.ROOT, "server", SCRIPT), models.engine_path(c), "--host", c["host"], "--port", c["port"],
+           "--ctx", c["context"], "--reasoning-effort", c["reasoning"], "--lib", e["path"], *shlex.split(c["extra_args"])]
+    env = dict(os.environ)
+    env.pop("PYTHONPATH", None)
+    env.pop("PYTHONHOME", None)
+    env.update(CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES=str(conf.gpus(c)[0]), PYTHONUNBUFFERED="1", PYTHONUTF8="1")
+    env.setdefault("SOLO_DRAFT_SET", os.path.join(conf.ROOT, "engine/data/draft_set_qwen4.txt"))
+    env.setdefault("SOLO_DRAFT_VOCAB", "65536")
+    env.update(TABLE_ENV[models.table_place(c)[0]])
+    env.pop("NEO_API_KEY", None)
+    if c["api_key"]:
+        env["NEO_API_KEY"] = c["api_key"]  # not on the command line, where every user could read it
+    return cmd, env
+
+
+def record(c, pid):
+    w = {"pid": pid, "started": started_at(pid), "boot": boot(), "gpu": conf.gpus(c)[0], "host": c["host"], "port": int(c["port"]),
+         "context": int(c["context"]), "table": models.table_place(c)[0], "version": conf.version(), "root": conf.ROOT, "time": time.time()}
+    conf.save_state("server", {"workers": [w]})
+    return w
+
+
+def service_active():
+    return S.run(["systemctl", "--user", "is-active", "-q", UNIT])[0] == 0
+
+
+def service_enabled():
+    return S.run(["systemctl", "--user", "is-enabled", "-q", UNIT])[0] == 0
+
+
+def preflight(c):
+    """The checks before a start; returns the engine, or None if the server already runs."""
+    e = need(c)
+    for w in workers():
+        if w["root"] != conf.ROOT:  # left by an interrupted update
+            stop(quiet=True)
+            continue
+        st, h = call(w, "/health", timeout=5)
+        state = "is already running" if st == 200 else "is still loading" if st == 503 else "runs but does not answer (./neo logs, ./neo restart)"
+        ui.say(f"The server {state}: {url(w)}/v1   (process {w['pid']}, card {w['gpu']})")
+        return None
+    last = conf.state("server")
+    if last and last.get("workers"):
+        w = last["workers"][0]
+        if w.get("boot") == boot():
+            ui.say("The last server ended without ./neo stop (it crashed or was killed). Its last lines:")
+            ui.say(log_tail(5))
+        conf.drop_state("server")
+    hand = by_hand()
+    if hand:
+        raise Stop(f"A server of this folder is already running; it was started by hand (process {hand[0]}).",
+                   [f"Keep using it, or end it with  kill {hand[0]}  and run ./neo start again."])
+    free, why = S.port_free(c["host"], c["port"])
+    if not free:
+        who = S.port_holder(c["port"])
+        by = f"by {who[1]} (process {who[0]})" if who else "by another program"
+        if "in use" in why:
+            raise Stop(f"Port {c['port']} is already used {by}.", ["Choose another port:  ./neo config port 8095",
+                       *([] if who else [f"To see what uses it:  sudo ss -ltnp 'sport = :{c['port']}'"])])
+        raise Stop(f"The server cannot listen on {c['host']}:{c['port']}: {why}.", "Check 'host' and 'port' in neo.conf.")
+    card(c)
+    return e
+
+
+def start(foreground=False, service=True):
+    c = conf.load()
+    if not foreground and service and conf.ROOT == conf.HOME and service_enabled() and not workers():
+        need(c)
+        preflight(c)
+        S.run(["systemctl", "--user", "reset-failed", UNIT])
+        rc, _, err = S.run(["systemctl", "--user", "start", "--no-block", UNIT])
+        if rc:
+            raise Stop(f"The service did not start: {err.strip()}", "Turn it off to start without it:  ./neo service off")
+        for _ in range(60):
+            if workers():
+                return wait_ready(c, workers()[0])
+            time.sleep(0.5)
+        raise Stop("The service did not start the server.", f"Look at:  journalctl --user -u {UNIT} -n 30")
+    e = preflight(c)
+    if e is None:
+        return True
+    cmd, env = command(c, e)
+    ui.say(f"Starting; {models.table_line(c)}.")
+    os.makedirs(conf.STATE, exist_ok=True)
+    if os.path.exists(conf.LOG):
+        os.replace(conf.LOG, conf.LOG + ".1")
+    log = os.open(conf.LOG, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_APPEND, 0o600)
+    if foreground:
+        record(c, os.getpid())
+        if ui.TTY:
+            ui.say(f"Running in the foreground on {url({'host': c['host'], 'port': c['port']})}/v1; Ctrl-C ends it.")
+            os.close(log)
+        else:
+            os.dup2(log, 1)
+            os.dup2(log, 2)
+        os.execve(cmd[0], cmd, env)
+    p = subprocess.Popen(cmd, env=env, cwd=conf.HOME, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+    os.close(log)
+    return wait_ready(c, record(c, p.pid), p)
+
+
+def wait_ready(c, w, p=None):
+    """Shows the loading progress until the server answers."""
+    say = ui.Progress("loading the model", 15.4e9)
+    t0 = time.time()
+    last = 0
+    try:
+        while True:
+            if p:
+                p.poll()  # reaps it, so that a crash shows at once
+            if not alive(w):
+                say.done()
+                conf.drop_state("server")
+                raise Stop("The server ended while starting. Its last lines:\n" + log_tail(), explain(S.read(conf.LOG)))
+            st, _ = call(w, "/health", timeout=5)
+            if st == 200:
+                break
+            now = time.time()
+            if now - last > (2 if ui.TTY else 10):
+                last = now
+                got = sum(m for x in S.smi()[0] if x["index"] == w["gpu"] for pid, _, m in S.users(x)) * 2**20
+                say.line(f"  loading the model: {min(99, 100 * got / 16.3e9):.0f}%, {now - t0:.0f} s" if got < 15.9e9 else
+                         f"  checking and warming up, {now - t0:.0f} s")
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        say.done()
+        ui.say("Cancelled.")
+        stop(quiet=True)
+        raise
+    say.line(f"  ready after {time.time() - t0:.0f} s")
+    say.done()
+    ui.say(f"The server is running: {url(w)}/v1")
+    if not conf.is_local(c["host"]):
+        ui.say("Other computers reach it at this computer's address, same port, with the API key from neo.conf.")
+    return True
+
+
+def explain(log):
+    if "VRAM" in log and ("needs" in log or "fit" in log) or "out of memory" in log:
+        return ["The card does not have enough free memory. See who uses it:  ./neo doctor", "A smaller context needs less:  ./neo config context 64K"]
+    if "Address already in use" in log:
+        return "Another program took the port. Choose another:  ./neo config port 8095"
+    return "The whole log: ./neo logs. If this looks like a bug, open a GitHub issue with it and the output of ./neo doctor."
+
+
+def stop(quiet=False):
+    say = (lambda s: None) if quiet else ui.say
+    ws = workers()
+    if not ws:
+        conf.drop_state("server")
+        hand = by_hand()
+        if hand and not quiet:
+            say(f"No server started by neo is running. One was started by hand: process {hand[0]} (end it with  kill {hand[0]} ).")
+        else:
+            say("The server is not running.")
+        return False
+    if service_active() and any(str(w["pid"]) == S.run(["systemctl", "--user", "show", "-p", "MainPID", "--value", UNIT])[1].strip() for w in ws):
+        S.run(["systemctl", "--user", "stop", "--no-block", UNIT])
+    else:
+        for w in ws:
+            os.kill(w["pid"], signal.SIGTERM)
+    say("Stopping; an answer in progress gets a few seconds to finish.")
+    for sig, seconds in ((None, 15), (signal.SIGKILL, 10)):
+        left = [w for w in ws if alive(w)]
+        for w in left if sig else []:
+            os.kill(w["pid"], sig)
+        end = time.time() + seconds
+        while time.time() < end and any(alive(w) for w in ws):
+            reap()
+            time.sleep(0.2)
+    if any(alive(w) for w in ws):
+        raise Stop(f"Process {ws[0]['pid']} does not end. The driver may be stuck.", "Restart the computer if it stays that way.")
+    conf.drop_state("server")
+    for _ in range(20):  # the driver takes the memory back a moment after the process is gone
+        cards = [x for x in S.smi()[0] if x["index"] in {w["gpu"] for w in ws}]
+        if all(x["free"] > 0.9 * x["total"] for x in cards):
+            break
+        time.sleep(0.5)
+    say("Stopped." + "".join(f" Card {x['index']} has {x['free']} of {x['total']} MiB free." for x in cards))
+    if any(x["free"] <= 0.9 * x["total"] for x in cards):
+        say("Another program holds the rest (see ./neo doctor).")
+    return True
+
+
+def reap():
+    try:
+        while os.waitpid(-1, os.WNOHANG)[0]:
+            pass
+    except ChildProcessError:
+        pass
+
+
+def status():
+    c = conf.load()
+    if c is None:
+        ui.say("Project Neo is not set up yet. Run ./neo setup")
+        return 1
+    ws = workers()
+    ui.say(f"Project Neo {conf.version()}")
+    if not ws:
+        last = conf.state("server")
+        if last and last["workers"][0].get("boot") == boot():
+            ui.say("The server is not running; it ended without ./neo stop. See ./neo logs, then ./neo start")
+        else:
+            ui.say("The server is not running. Start it:  ./neo start")
+        ui.say(f"  models    {models.where(c)}")
+        for pid in by_hand():
+            ui.say(f"One was started by hand: process {pid}")
+        return 1
+    for w in ws:
+        st, h = call(w, "/health", timeout=5)
+        st2, s = call(w, "/stats", timeout=5, key=c["api_key"])
+        ui.say(f"  address   {url(w)}/v1")
+        ui.say(f"  state     {'ready' if st == 200 else 'loading' if st == 503 else 'not answering'}, up {ui.duration(time.time() - w['time'])}"
+               + (f", {h['busy']} working, {h['waiting']} waiting" if st == 200 and "busy" in h else ""))
+        ui.say(f"  models    {models.where(c)}; n-gram table " + ("in memory" if w.get("table") != "drive" else "read from the drive"))
+        ui.say(f"  context   {w['context']} tokens" + (f", prompts read {s['batch']} at a time" if st2 == 200 else ""))
+        for x in S.smi()[0]:
+            if x["index"] == w["gpu"]:
+                ui.say(f"  card      {x['index']}: {x['name']}, {x['free']} MiB free")
+        ui.say(f"  process   {w['pid']}, version {w['version']}")
+        if w["version"] != conf.version():
+            ui.say("  The code has changed since it started:  ./neo restart")
+    return 0
+
+
+def logs(follow=False, n=60):
+    if not os.path.exists(conf.LOG):
+        ui.say("There is no log yet.")
+        return 1
+    if follow:
+        os.execvp("tail", ["tail", "-n", str(n), "-F", conf.LOG])
+    ui.say("\n".join(S.read(conf.LOG).splitlines()[-n:]))
+    return 0
+
+
+def service(on):
+    path = os.path.expanduser(f"~/.config/systemd/user/{UNIT}")
+    if S.run(["systemctl", "--user", "show-environment"])[0]:
+        raise Stop("This system has no systemd user services.", "Start the server with ./neo start instead.")
+    if not on:
+        if workers() and service_active():
+            stop()
+        S.run(["systemctl", "--user", "disable", "--now", UNIT], 60)
+        if os.path.exists(path):
+            os.remove(path)
+        S.run(["systemctl", "--user", "daemon-reload"])
+        ui.say("The service is off and removed. ./neo start still works by hand.")
+        return
+    was = bool(workers())
+    if was:
+        stop()
+    q = os.path.join(conf.HOME, "neo").replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+    conf.write_atomic(path, f"""[Unit]
+Description=Project Neo
+
+[Service]
+ExecStart="{q}" start --foreground
+Restart=on-failure
+RestartSec=20
+TimeoutStopSec=20
+
+[Install]
+WantedBy=default.target
+""", 0o644)
+    S.run(["systemctl", "--user", "daemon-reload"])
+    rc, _, err = S.run(["systemctl", "--user", "enable", UNIT])
+    if rc:
+        raise Stop(f"The service could not be turned on: {err.strip()}")
+    ui.say("The service is on: the server starts when you log in. ./neo start, stop and restart work as before.")
+    if S.run(["loginctl", "show-user", str(os.getuid()), "-p", "Linger", "--value"])[1].strip() != "yes":
+        ui.say(f"To start it at boot, before anyone logs in, run once:  sudo loginctl enable-linger {shlex.quote(os.environ.get('USER') or str(os.getuid()))}")
+    if was:
+        start()
+
+
+TOOL = {"type": "function", "function": {"name": "get_weather", "description": "Current weather in a city", "parameters": {
+    "type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}}, "required": ["city", "days"]}}}
+
+
+def quick_test():
+    """A few requests to the running server. Returns True if all is well."""
+    c = conf.load(quiet=True)
+    ws = workers()
+    if not ws:
+        raise Stop("The server is not running.", "Start it first:  ./neo start")
+    w, good = ws[0], True
+
+    def chat(text, **kw):
+        st, r = call(w, "/v1/chat/completions", dict({"messages": [{"role": "user", "content": text}], "temperature": 0,
+                                                      "reasoning_effort": "off"}, **kw), 300, c["api_key"])
+        if st != 200:
+            return None, f"{st}: {r if isinstance(r, str) else (r.get('error') or r)}"
+        return r, ""
+
+    def result(okay, name, detail=""):
+        nonlocal good
+        good = good and okay
+        (ui.ok if okay else ui.fail)(name + (f": {detail}" if detail else ""))
+
+    ui.say("Testing the server.")
+    r, why = chat("What is 17 + 25? Answer with the number only.", max_tokens=20)
+    a = r["choices"][0]["message"]["content"].strip() if r else why
+    result("42" in a, "a short question", f"17 + 25 = {a}" if r else a)
+    r, why = chat("Write about 200 words on why the sky is blue.", max_tokens=300)
+    result(bool(r) and len(r["choices"][0]["message"]["content"]) > 300, "a longer answer",
+           f"{r['timings']['predicted_per_second']:.0f} tokens per second" if r else why)
+    r, why = chat("What will the weather be in Zürich over the next 3 days?", tools=[TOOL], max_tokens=200)
+    calls = (r["choices"][0]["message"].get("tool_calls") or []) if r else []
+    try:
+        args = json.loads(calls[0]["function"]["arguments"])
+        fine = calls[0]["function"]["name"] == "get_weather" and "rich" in args["city"] and args["days"] == 3
+    except (IndexError, KeyError, ValueError, TypeError):
+        fine = False
+    result(fine, "a tool call (what agents need)", "" if fine else why or "the model did not call the tool")
+    ui.say("All good." if good else "Something is wrong. Look at ./neo logs, and open a GitHub issue with ./neo doctor's output.")
+    return good

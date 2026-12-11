@@ -5,7 +5,6 @@
 #include "sample.h"
 
 #include <cuda_runtime.h>
-#include <cublas_v2.h>
 #include <memory>
 #include <string>
 #include <vector>
@@ -67,6 +66,9 @@ public:
     // T tokens if all_logits (host buffer, T*n_vocab floats).
     // deferred: draft verification, the recurrent state is not advanced until commit(n) (n <= T <= 8)
     void forward(const int* tokens, int T, int pos0, float* logits_host, bool all_logits, bool deferred = false);
+    // SOLO_NGRAM=ssd: ask the disk for the n-gram rows of tokens [pos, pos + T) of a sequence (returns at once)
+    void prefetch_rows(const int* seq, int pos, int T);
+    void ngram_rows(const int* seq, int p, size_t* rows) const;  // the table rows of token p: hp.ple_heads of them
     void commit(int n);
     // trunk residual rows of the last forward call (T rows of hc*n_embd, device), the MTP input
     const float* h_rows_dev() const;
@@ -80,6 +82,12 @@ public:
     // pen (optional): loop guard penalties per row, applied to the logits before sampling (trunk logits only)
     void sample(int rows, const SampleParams& sp, uint64_t seed, int* tok, float* top_p, const RowPen* pen = nullptr);
     void reset();  // clear the sequence state
+    // Snapshot of everything that cannot be rolled back to an earlier token: GDN and PLE state, the indexer's open block, the MTP
+    // input row, and the last logits. K/V rows and index keys below the position stay in place. save_state returns at once
+    // (the copy is ordered before any later work); both need state_bytes() of pinned memory
+    size_t state_bytes() const;
+    void save_state(uint8_t* host);
+    void load_state(const uint8_t* host);
     // run every kernel path once at full size (the driver sizes its own buffers then), seal the GPU memory (mem.h)
     void warm_up();
     size_t vram_free_ready = 0;  // free VRAM after warm_up()

@@ -3,3 +3,6 @@ build*/
 results/
 __pycache__/
 bench/charts/out/
+.neo/
+neo.conf
+models/

@@ -4,6 +4,7 @@
 #include "model.h"
 #include "sample.h"
 
+#include <atomic>
 #include <cstdint>
 #include <unordered_map>
 #include <vector>
@@ -46,11 +47,17 @@ struct GenStats {
 
 class Generator {
 public:
-    Generator(Model& m, const GenOptions& o) : m_(m), opt_(o) {}
+    // snapshots: how many state snapshots to keep (67 MB of pinned memory each), 0 = none
+    Generator(Model& m, const GenOptions& o, int snapshots = 0);
+    ~Generator();
 
     // Prompt: continues the current sequence if prompt extends it, else starts over. Samples the first token.
     // Returns the number of prompt tokens actually computed.
+    // cancel (set from another thread) stops the read after the current chunk: returns -1. What was read is kept, so the same
+    // prompt sent again continues there
     int prefill(const std::vector<int>& prompt, const SampleParams& sp, uint64_t seed);
+    std::atomic<bool> cancel{false};
+    std::atomic<long> read_pos{0}, read_total{0};  // progress of prefill, for other threads: prompt tokens in place, all of them
     // One verify step: appends the newly decided tokens (1 or more) to out.
     int step(std::vector<int>& out);
     int last() const { return last_; }     // the most recent decided token (not yet fed to the model)
@@ -66,8 +73,23 @@ public:
 
     GenStats stats;
     GenOptions opt_;
+    // The tokens a prompt ends with before the model replies (the start of an assistant turn). Prompts are read in chunks that also
+    // end there, and the state is saved there: the next prompt of the conversation, which often replaces the reply (clients drop
+    // the reasoning) or the message before it, continues from the last such point that it shares
+    std::vector<int> turn_mark;
+    // where the caller will stop: a step never commits past the first of these tokens, nor past `budget` more tokens (< 0: no
+    // limit), so that the next request can continue from exactly the text that was returned
+    std::vector<int> stop_toks;
+    int budget = -1;
+    int reused = 0, restored = -1;  // the last prefill: tokens not read again; the snapshot's position if one was used
 
 private:
+    struct Snap {
+        int pos = -1;  // tokens before it (seq_[0, pos)); -1: empty
+        uint8_t* host = nullptr;
+    };
+    std::vector<Snap> snaps_;
+    void snapshot(int pos);  // the state now, at pos; replaces the snapshot furthest back
     Model& m_;
     SampleParams sp_;
     uint64_t seed_ = 0, ncall_ = 0;

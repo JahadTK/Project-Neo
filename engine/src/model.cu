@@ -68,6 +68,11 @@ struct Model::Impl {
     // n-gram table warming (SOLO_NGRAM_WARM): a low-priority thread pages the mapped table into the page cache
     std::thread warm;
     std::atomic<bool> warm_stop{false};
+    // SOLO_NGRAM=ssd: the n-gram table is not read into memory; its rows come from the disk, and the token embedding is an
+    // anonymous copy that memory pressure cannot evict
+    bool ngram_ssd = false;
+    std::vector<uint8_t> embd_copy;
+    const uint8_t* embd = nullptr;
     float* mtp_pending = nullptr;  // trunk residual of the last committed position (MTP input of the next token)
     int* d_tok = nullptr;
     float* d_p = nullptr;
@@ -161,6 +166,9 @@ void load_draft_set(I& im, size_t row, int n_vocab) {
 }  // namespace
 
 Model::Model(const std::string& path, const ModelOptions& o) : opt(o), im(new Impl) {
+    const char* ng = getenv("SOLO_NGRAM");
+    if (ng && *ng && strcmp(ng, "ssd") && strcmp(ng, "ram")) throw std::runtime_error(fmt("SOLO_NGRAM=%s: must be ram or ssd", ng));
+    im->ngram_ssd = ng && !strcmp(ng, "ssd");
     // all kernels are loaded with the context, not at their first use (that would allocate VRAM during a request)
     setenv("CUDA_MODULE_LOADING", "EAGER", 0);
     int ndev = 0;
@@ -492,7 +500,16 @@ Model::Model(const std::string& path, const ModelOptions& o) : opt(o), im(new Im
     im->use_graphs = env_int("SOLO_GRAPHS", 0) != 0;  // off by default since 2026-12-09: plain launches measured faster (fresh +3.6%, edits +2%)
     im->prof = env_int("SOLO_PROF", 0) != 0;
     im->prof_T = env_int("SOLO_PROF_T", 1);
-    if (env_int("SOLO_NGRAM_WARM", 1)) {
+    im->embd = tok_embd->data;
+    if (im->ngram_ssd) {
+        im->embd_copy.assign(tok_embd->data, tok_embd->data + tok_embd->nbytes);
+        im->embd = im->embd_copy.data();
+        const uintptr_t a0 = (uintptr_t)tok_embd->data & ~(uintptr_t)4095, e0 = (uintptr_t)tok_embd->data + tok_embd->nbytes;
+        madvise((void*)a0, e0 - a0, MADV_DONTNEED);
+        const uintptr_t t = (uintptr_t)ple_table->data & ~(uintptr_t)4095;
+        madvise((void*)t, ple_table->nbytes + ((uintptr_t)ple_table->data - t), MADV_RANDOM);  // no read-around: one page per row
+        fprintf(stderr, "solo: n-gram table stays on disk (SOLO_NGRAM=ssd), token embedding copied to RAM (%.1f GB)\n", tok_embd->nbytes / 1e9);
+    } else if (env_int("SOLO_NGRAM_WARM", 1)) {
         // page the n-gram table (and the token embedding) into the page cache in the background, so the first
         // requests after another program evicted it do not read rows from the disk one by one
         const uint8_t* p0 = ple_table->data;
@@ -781,6 +798,46 @@ void Model::warm_up() {
     fprintf(stderr, "solo: ready: all VRAM reserved, %.0f MiB of %.0f MiB left free\n", vram_free_ready / 1048576.0, tot / 1048576.0);
 }
 
+namespace {
+struct StatePart {
+    void* p;
+    size_t n;
+};
+}  // namespace
+static std::vector<StatePart> state_parts(const Model& m) {
+    const HParams& hp = m.hp;
+    Model::Impl& I = *m.im;
+    const int C = 2 * hp.ssm_kh * hp.ssm_state + hp.ssm_vh * hp.ssm_state;
+    size_t n_recr = 0, n_attn = 0;
+    for (auto& L : m.layers) (L.recr ? n_recr : n_attn)++;
+    return {{I.conv_state, n_recr * 3 * C * 4},
+            {I.ssm_state, n_recr * hp.ssm_vh * hp.ssm_state * hp.ssm_state * 4},
+            {I.ple_hist, (size_t)(hp.ple_kernel - 1) * hp.ple_ngram * hp.hc * hp.n_embd * 4},
+            {I.ring, n_attn * 8 * hp.idx_dim * 4},
+            {I.mtp_pending, (size_t)hp.hc * hp.n_embd * 4},
+            {I.logits, (size_t)hp.n_vocab * 4}};
+}
+size_t Model::state_bytes() const {
+    size_t n = 0;
+    for (auto& p : state_parts(*this)) n += p.n;
+    return n;
+}
+void Model::save_state(uint8_t* h) {
+    for (auto& p : state_parts(*this)) {
+        CK(cudaMemcpyAsync(h, p.p, p.n, cudaMemcpyDeviceToHost, im->st));
+        h += p.n;
+    }
+}
+void Model::load_state(const uint8_t* h) {
+    for (auto& p : state_parts(*this)) {
+        CK(cudaMemcpyAsync(p.p, h, p.n, cudaMemcpyHostToDevice, im->st));
+        h += p.n;
+    }
+    im->last_V = hp.n_vocab;
+    im->last_draft = false;
+    CK(cudaStreamSynchronize(im->st));
+}
+
 void Model::reset() {
     const int C = 2 * hp.ssm_kh * hp.ssm_state + hp.ssm_vh * hp.ssm_state;
     int n_recr = 0;
@@ -817,6 +874,39 @@ void mm(const DW& w, const float* x, float* y, int T, int ldy, cudaStream_t st, 
 
 }  // namespace
 
+void Model::ngram_rows(const int* seq, int p, size_t* rows) const {
+    int64_t ctx[8];
+    ctx[0] = seq[p];
+    bool cut = false;
+    for (int s = 1; s < hp.ple_ngram; ++s) {
+        const int q = p - s;
+        const int64_t tk = cut || q < 0 ? -1 : seq[q];
+        cut = cut || tk < 0 || tk == hp.ple_eos;
+        ctx[s] = cut ? hp.ple_eos : tk;
+    }
+    for (int n = 2; n <= hp.ple_ngram; ++n) {
+        uint64_t mixed = (uint64_t)ctx[0] * hp.ple_mult[0];
+        for (int j = 1; j < n; ++j) mixed ^= (uint64_t)ctx[j] * hp.ple_mult[j];
+        for (int gq = 0; gq < hp.ple_heads_per; ++gq) {
+            const int h = (n - 2) * hp.ple_heads_per + gq;
+            rows[h] = mixed % hp.ple_vocab[h] + hp.ple_off[h];
+        }
+    }
+}
+
+void Model::prefetch_rows(const int* seq, int pos, int T) {
+    if (!im->ngram_ssd) return;
+    size_t rows[64];
+    const size_t rb = (size_t)hp.ple_dim * 2;
+    for (int t = 0; t < T; ++t) {
+        ngram_rows(seq, pos + t, rows);
+        for (int h = 0; h < hp.ple_heads; ++h) {
+            const uintptr_t a = (uintptr_t)ple_table->data + rows[h] * rb, p = a & ~(uintptr_t)4095;
+            madvise((void*)p, a + rb - p, MADV_WILLNEED);  // starts the read and returns
+        }
+    }
+}
+
 void Model::forward(const int* tokens, int T, int pos0, float* logits_host, bool all_logits, bool deferred) {
     Impl& I = *im;
     cudaStream_t st = I.st;
@@ -838,27 +928,12 @@ void Model::forward(const int* tokens, int T, int pos0, float* logits_host, bool
     CK(cudaStreamSynchronize(st));  // the pinned staging buffer is reused
     uint16_t* he = I.h_rows;
     uint16_t* hpl = I.h_rows + (size_t)I.max_T * E;
+    if (I.ngram_ssd) prefetch_rows(I.history.data(), pos0, T);  // all pages at once, so the copies below wait for one parallel read
+    size_t rows[64];
     for (int t = 0; t < T; ++t) {
-        memcpy(he + (size_t)t * E, tok_embd->data + (size_t)tokens[t] * E * 2, E * 2);
-        const int p = pos0 + t;
-        int64_t ctx[8];
-        ctx[0] = I.history[p];
-        bool cut = false;
-        for (int s = 1; s < hp.ple_ngram; ++s) {
-            const int q = p - s;
-            const int64_t tk = cut || q < 0 ? -1 : I.history[q];
-            cut = cut || tk < 0 || tk == hp.ple_eos;
-            ctx[s] = cut ? hp.ple_eos : tk;
-        }
-        for (int n = 2; n <= hp.ple_ngram; ++n) {
-            uint64_t mixed = (uint64_t)ctx[0] * hp.ple_mult[0];
-            for (int j = 1; j < n; ++j) mixed ^= (uint64_t)ctx[j] * hp.ple_mult[j];
-            for (int gq = 0; gq < hp.ple_heads_per; ++gq) {
-                const int h = (n - 2) * hp.ple_heads_per + gq;
-                const uint64_t row = mixed % hp.ple_vocab[h] + hp.ple_off[h];
-                memcpy(hpl + ((size_t)t * NH + h) * D, ple_table->data + row * D * 2, D * 2);
-            }
-        }
+        memcpy(he + (size_t)t * E, I.embd + (size_t)tokens[t] * E * 2, E * 2);
+        ngram_rows(I.history.data(), pos0 + t, rows);
+        for (int h = 0; h < NH; ++h) memcpy(hpl + ((size_t)t * NH + h) * D, ple_table->data + rows[h] * D * 2, D * 2);
     }
     *I.h_pos = pos0;
     // two copies of the rows in use: one copy over both areas would move max_batch embedding rows (4 MB at batch 1024, 8 MB
@@ -1249,7 +1324,7 @@ void Model::mtp_forward(const int* tokens, int T, int pos0, const float* h_dev, 
     const int E = hp.n_embd, HC = hp.hc * E;
     CK(cudaStreamSynchronize(st));
     for (int t = 0; t < T; ++t)
-        memcpy(I.h_rows + (size_t)t * E, tok_embd->data + (size_t)tokens[t] * E * 2, E * 2);
+        memcpy(I.h_rows + (size_t)t * E, I.embd + (size_t)tokens[t] * E * 2, E * 2);
     *I.h_pos = pos0;
     CK(cudaMemcpyAsync(I.d_rows, I.h_rows, (size_t)T * E * 2, cudaMemcpyHostToDevice, st));
     CK(cudaMemcpyAsync(I.d_pos, I.h_pos, sizeof(int), cudaMemcpyHostToDevice, st));

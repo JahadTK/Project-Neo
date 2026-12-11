@@ -36,7 +36,7 @@ void* solo_open(const char* path, int ctx, int batch, int mtp, int lookup) {
         go.lookup = lookup != 0;
         go.mtp_max = env_int("SOLO_MTP_MAX", 3);
         if (const char* v = getenv("SOLO_MTP_GATE")) go.mtp_gate = (float)atof(v);
-        c->g.reset(new Generator(*c->m, go));
+        c->g.reset(new Generator(*c->m, go, env_int("SOLO_SNAPSHOTS", 3)));  // state snapshots, 67 MB of pinned memory each
         if (env_int("SOLO_CALIBRATE", 1)) c->g->calibrate();  // =0: prior costs (repeatable drafting, for A/B of outputs)
         c->m->warm_up();  // no GPU allocation after this point
         return c.release();
@@ -49,6 +49,21 @@ void* solo_open(const char* path, int ctx, int batch, int mtp, int lookup) {
 int solo_n_vocab(void* h) { return ((SoloCtx*)h)->m->hp.n_vocab; }
 int solo_n_ctx(void* h) { return ((SoloCtx*)h)->m->opt.max_ctx; }
 int solo_n_batch(void* h) { return ((SoloCtx*)h)->m->opt.max_batch; }
+// 1: stop a running solo_prefill after its current chunk (from another thread); 0: before each request
+void solo_cancel(void* h, int on) { ((SoloCtx*)h)->g->cancel = on != 0; }
+// progress of solo_prefill, readable from another thread: prompt tokens read so far (reused ones included), the prompt's total
+void solo_progress(void* h, long* s) {
+    s[0] = ((SoloCtx*)h)->g->read_pos;
+    s[1] = ((SoloCtx*)h)->g->read_total;
+}
+// before a request: its stop tokens, how many tokens it may write (< 0: no limit) and the tokens that start a reply (see gen.h)
+void solo_request(void* h, const int* stop, int n_stop, int budget, const int* mark, int n_mark) {
+    auto* g = ((SoloCtx*)h)->g.get();
+    static const int cut = env_int("SOLO_STOP_CUT", 1);  // 0 = as before: a drafted step may commit tokens past the end of the answer
+    g->stop_toks.assign(stop, stop + (cut ? n_stop : 0));
+    g->budget = budget < 0 || !cut ? -1 : std::max(0, budget - 1);  // the first token comes from solo_prefill
+    g->turn_mark.assign(mark, mark + n_mark);
+}
 // VRAM in bytes: free now, free when the engine became ready (equal unless something allocated since)
 void solo_vram(void* h, long* s) {
     size_t f, t;
@@ -57,7 +72,7 @@ void solo_vram(void* h, long* s) {
     s[1] = (long)((SoloCtx*)h)->m->vram_free_ready;
 }
 
-// returns the first sampled token, or -1 on error; *computed: prompt tokens actually run (prefix reuse)
+// returns the first sampled token, -1 on error, -3 when cancelled (solo_cancel); *computed: prompt tokens actually run (prefix reuse)
 int solo_prefill(void* h, const int* toks, int n, float temp, int top_k, float top_p, float min_p,
                  unsigned long long seed, int* computed) {
     auto* c = (SoloCtx*)h;
@@ -69,6 +84,7 @@ int solo_prefill(void* h, const int* toks, int n, float temp, int top_k, float t
         sp.min_p = min_p;
         std::vector<int> p(toks, toks + n);
         const int k = c->g->prefill(p, sp, seed);
+        if (k < 0) return -3;
         if (computed) *computed = k;
         return c->g->last();
     } catch (const std::exception& e) {

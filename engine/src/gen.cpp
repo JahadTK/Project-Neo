@@ -20,19 +20,40 @@ inline uint64_t h3(int a, int b, int c) {
 }
 }  // namespace
 
+Generator::Generator(Model& m, const GenOptions& o, int snapshots) : m_(m), opt_(o) {
+    snaps_.resize(std::max(0, snapshots));
+    for (Snap& s : snaps_)
+        if (cudaMallocHost((void**)&s.host, m.state_bytes()) != cudaSuccess) {
+            fprintf(stderr, "solo: cannot pin memory for state snapshots; edited or shortened conversations are read from the start\n");
+            s.host = nullptr;
+            break;
+        }
+    while (!snaps_.empty() && !snaps_.back().host) snaps_.pop_back();
+}
+Generator::~Generator() {
+    for (Snap& s : snaps_) cudaFreeHost(s.host);
+}
+
+void Generator::snapshot(int pos) {
+    if (snaps_.empty()) return;
+    Snap* o = &snaps_[0];
+    for (Snap& s : snaps_) {
+        if (s.pos == pos) return;
+        if (s.pos < o->pos) o = &s;
+    }
+    if (o->pos > pos) return;
+    o->pos = pos;
+    m_.save_state(o->host);
+}
+
 void Generator::reset() {
+    for (Snap& s : snaps_) s.pos = -1;
     seq_.clear();
     last_ = -1;
     idx3_.clear();
     indexed_ = 0;
     m_.reset();
     if (opt_.mtp && m_.opt.load_mtp) m_.mtp_reset();
-    // per-request acceptance priors (SOLO_ACC_RESET=0 keeps them across requests): acceptance learned on one task
-    // (fresh reasoning) cut the next task's lookup drafts (bench.py edits after fresh: 124/130 -> 102/101 tok/s)
-    static const bool acc_reset = !getenv("SOLO_ACC_RESET") || atoi(getenv("SOLO_ACC_RESET"));
-    if (acc_reset) {
-        acc_s_[0] = 6; acc_s_[1] = 5; acc_t_[0] = 10; acc_t_[1] = 10;
-    }
 }
 
 void Generator::index_upto(int n) {
@@ -155,19 +176,87 @@ int Generator::prefill(const std::vector<int>& prompt, const SampleParams& sp, u
     sp_ = sp;
     seed_ = seed;
     ncall_ = 0;
+    // per-request acceptance priors (SOLO_ACC_RESET=0 keeps them across requests), also when a conversation goes on: the draft
+    // lengths, and with them the last bits of the logits, must not depend on what the server did before: acceptance learned on one task
+    // (fresh reasoning) cut the next task's lookup drafts (bench.py edits after fresh: 124/130 -> 102/101 tok/s)
+    static const bool acc_reset = !getenv("SOLO_ACC_RESET") || atoi(getenv("SOLO_ACC_RESET"));
+    if (acc_reset) {
+        acc_s_[0] = 6; acc_s_[1] = 5; acc_t_[0] = 10; acc_t_[1] = 10;
+    }
     // continue only if the prompt extends seq_ + last_
     size_t keep = 0;
     if (last_ >= 0 && prompt.size() > seq_.size() && std::equal(seq_.begin(), seq_.end(), prompt.begin()) &&
         prompt[seq_.size()] == last_)
         keep = seq_.size();
+    restored = -1;
+    const size_t had = seq_.size();
+    size_t lcp = had;
+    int differ[2] = {-1, -1};  // the first token that differs: in the stored sequence, in the prompt
+    if (keep == 0) {
+        // the latest snapshot inside the common prefix
+        lcp = 0;
+        auto have = [&](size_t i) { return i < seq_.size() ? seq_[i] : last_; };  // the stored sequence ends with last_
+        const size_t len = last_ >= 0 ? seq_.size() + 1 : 0;
+        while (lcp < len && lcp < prompt.size() && have(lcp) == prompt[lcp]) ++lcp;
+        if (lcp < len) differ[0] = have(lcp);
+        if (lcp < prompt.size()) differ[1] = prompt[lcp];
+        lcp = std::min(lcp, seq_.size());
+        Snap* best = nullptr;
+        for (Snap& s : snaps_)
+            if (s.pos > 0 && (size_t)s.pos <= lcp && (!best || s.pos > best->pos)) best = &s;
+        if (best) {
+            m_.load_state(best->host);
+            keep = restored = best->pos;
+            for (Snap& s : snaps_)
+                if (s.pos > best->pos) s.pos = -1;  // their K/V rows are about to be overwritten
+            // the lookup index knows only the kept tokens
+            seq_.resize(keep);
+            idx3_.clear();
+            indexed_ = 0;
+        }
+    }
     if (keep == 0) reset();
+    reused = (int)keep;
+    if (had > 0 && restored < 0 && keep > 0) {
+    } else if (had > 0 && (lcp > 64 || restored >= 0))  // a conversation that was changed, not just another one
+        fprintf(stderr, "solo: the prompt shares %zu tokens with the last sequence (%zu tokens; then token %d there, %d here): %s%d of %zu tokens kept%c",
+                lcp, had, differ[0], differ[1], restored >= 0 ? "continuing from a snapshot, " : "", (int)keep, prompt.size(), 10);
+    read_total = (long)prompt.size();
+    read_pos = (long)keep;
+    // chunk ends: every max_batch tokens from the last turn mark or the start of the read, and at the turn marks themselves
+    const int nm = (int)turn_mark.size();
+    auto mark_at = [&](size_t e) {  // a turn mark ends at token e
+        return nm > 0 && !snaps_.empty() && e >= (size_t)nm && std::equal(turn_mark.begin(), turn_mark.end(), prompt.begin() + (e - nm));
+    };
+    // SOLO_SNAP_SPLIT: 0 (default) = a read ends its chunks nowhere else than without snapshots, only the end of the prompt is saved;
+    // 1 = chunks end at every turn mark, so a conversation is read in the same chunks whether or not earlier turns are still held (the
+    // last bits of the logits then never depend on that), at ~0.15 s per earlier turn when it is read from scratch; 2 = at the
+    // last marks only, those that get a snapshot
+    static const int split = env_int("SOLO_SNAP_SPLIT", 0);
+    std::vector<size_t> marks;
+    for (size_t e = keep + 1; split && e < prompt.size(); ++e)
+        if (mark_at(e)) marks.push_back(e);
+    if (split == 2 && marks.size() + 1 > snaps_.size()) marks.erase(marks.begin(), marks.end() - (snaps_.size() - 1));
     const int B = m_.opt.max_batch;
     int computed = 0;
-    for (size_t c = keep; c < prompt.size(); c += B) {
-        const int n = (int)std::min<size_t>(B, prompt.size() - c);
+    size_t im = 0;
+    for (size_t c = keep; c < prompt.size();) {
+        while (im < marks.size() && marks[im] <= c) ++im;
+        const size_t stop = im < marks.size() ? marks[im] : prompt.size();
+        const int n = (int)std::min<size_t>(B, stop - c);
+        if (c + n < prompt.size()) m_.prefetch_rows(prompt.data(), (int)c + n, (int)std::min<size_t>(B, prompt.size() - c - n));
         m_.forward(prompt.data() + c, n, (int)c, nullptr, false);
         if (opt_.mtp && m_.opt.load_mtp) m_.mtp_catchup(prompt.data() + c, n, (int)c);
         computed += n;
+        c += n;
+        read_pos = (long)c;
+        // the last turns' starts, and the end of the prompt (its logits too, for the same request again)
+        if (c == prompt.size() || (c == stop && marks.size() - im < snaps_.size())) snapshot((int)c);
+        if (cancel && c < prompt.size()) {
+            seq_.assign(prompt.begin(), prompt.begin() + c);
+            last_ = prompt[c];
+            return -1;
+        }
     }
     seq_.assign(prompt.begin(), prompt.end());
     gen0_ = (int)prompt.size();
@@ -281,6 +370,13 @@ int Generator::step(std::vector<int>& out) {
     lap(2);
     int i = 0;
     while (i < K && s[i] == d[i]) ++i;
+    const int accepted = i;
+    for (int k = 0; k < i; ++k)
+        if (std::find(stop_toks.begin(), stop_toks.end(), d[k]) != stop_toks.end()) i = k;  // s[k] = d[k] is the last token
+    if (budget >= 0) {
+        i = std::min(i, std::max(0, budget - 1));
+        budget -= i + 1;
+    }
     const int n = i + 1;  // tokens consumed: last_ and the accepted drafts
     if (K > 0) m_.commit(n);
     lap(3);
@@ -296,16 +392,16 @@ int Generator::step(std::vector<int>& out) {
     last_ = s[i];
     stats.steps++;
     stats.drafted += K;
-    stats.accepted += i;
+    stats.accepted += accepted;
     stats.emitted += n;
     if (K) {
-        learn(from_lookup, K, i);
+        learn(from_lookup, K, accepted);
         if (from_lookup) {
             stats.lookup_steps++;
-            stats.lookup_acc += i;
+            stats.lookup_acc += accepted;
         } else {
             stats.mtp_steps++;
-            stats.mtp_acc += i;
+            stats.mtp_acc += accepted;
         }
     }
     return n;

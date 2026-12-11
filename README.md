@@ -5,7 +5,9 @@
 Project Neo is a CUDA inference engine for one model on one card: Qwen4-35B-A3B on a single Tesla P100 16 GB. It
 was written from scratch for sm_60 and for this model's GGUF; it does not link ggml or llama.cpp (one ggml header
 is borrowed for the quantized block layouts). Every weight the GPU multiplies sits in VRAM (14.03 GB, plus 0.49 GB for the MTP draft block). It serves one conversation
-at a time through an OpenAI-compatible server.
+at a time through an OpenAI-compatible server, with tool calls for agents.
+
+To install it: [Getting started](#getting-started).
 
 The model file is ISTA-DASLab's GSQ-RCO **IQ3_XXS** build
 ([ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF),
@@ -17,6 +19,193 @@ too.
 
 The environment switches and binaries (`SOLO_*`, `solo_cli`, `solo_server.py`) still carry the project's early name;
 renaming them is a later change.
+
+## Getting started
+
+You need a Linux computer with a Tesla P100 16 GB and about 58 GB of free space, on an SSD if possible.
+
+```bash
+git clone https://github.com/JahadTK/Project-Neo.git
+cd Project-Neo
+./neo setup
+```
+
+Setup asks a few questions (which card, where the models are or should go, 64K or 96K context, port, this computer only
+or the whole network) and does the rest: it downloads the ready-made engine (26 MB), the server's Python packages and the
+model (56.5 GB, or whatever part of it you do not have yet), checks everything, starts the server and tests it. No
+compiler and no CUDA toolkit are needed. It never uses `sudo` and installs nothing outside this folder, except the models
+if you choose another place for them. If it is interrupted, run it again and it continues.
+
+Then:
+
+```bash
+./neo chat                       # a small chat in the terminal
+```
+
+or point any OpenAI-compatible program at `http://127.0.0.1:8094/v1`.
+
+If something does not work, run `./neo doctor`. It checks the computer without changing anything and says what to do. Its
+report holds no names or paths, so you can paste it into a GitHub issue.
+
+### What you need
+
+| | |
+| --- | --- |
+| card | Tesla P100 16 GB, with nothing else on it: Project Neo uses nearly all of its memory. Other cards do not work, and neither does the 12 GB P100. |
+| system | 64-bit Linux with glibc (Ubuntu, Debian, Fedora, Rocky and others) and Python 3.9 or newer. Windows, WSL, macOS and Alpine are not supported. Setup was tested in clean images of Ubuntu 22.04 and 24.04, Debian 12, Fedora 45 and Rocky Linux 9. |
+| driver | NVIDIA driver 525 to 580, with the proprietary kernel module. 580 is the last branch that supports the P100; newer ones do not, and neither do the packages ending in `-open`. |
+| memory | 8 GB at least. With about 46 GB free (a 64 GB computer), the 41 GB n-gram table is kept in memory, which is fastest; with less, it is read from an SSD, which is nearly as fast. See [Memory](#memory). |
+| drive | an SSD. A hard disk is not suitable, unless the n-gram table fits into memory. |
+| processor | any 64-bit Intel or AMD processor; AVX2 is not needed. |
+
+A P100 that the computer does not show at all usually needs "Above 4G Decoding" turned on in the BIOS, and its power
+cable, which is the processor (EPS) type.
+
+### Options for scripts
+
+Every question has an option: `./neo setup --yes --gpu 0 --models /data/models --context 64K --port 8094 --local`.
+`--ngram DIR` keeps the 41 GB n-gram table in another folder or on another drive, `--find` searches all drives for the
+model files, `--no-download` stops if a model file is missing, `--network --api-key KEY` opens the server to the network.
+`./neo setup --help` lists them all.
+
+### Building the engine yourself
+
+`./neo setup --build` builds the engine from the source in this folder instead of downloading it. It first asks, then
+downloads a compiler, CMake and CUDA 12.6 (about 250 MB, pinned by SHA-256 in `setup/toolchain-linux-64.lock`) into
+`.neo/toolchain`; the system and the driver stay as they are. The ready-made file is made the same way
+(`release/pack.sh`), and its SHA-256 is pinned in `setup/engine.json`.
+
+With your own CUDA 12.x and a host compiler it accepts (gcc 13 or older for 12.6), `engine/build.sh` still works:
+
+```bash
+CUDA_HOME=/usr/local/cuda-12.6 CUDAHOSTCXX=g++-13 engine/build.sh     # into engine/build
+```
+
+## Memory
+
+The model's 41 GB n-gram table never goes to the card. `ngram` in the settings says where it is read from:
+
+- `auto` (default): `ram` if it fits with room to spare (about 46 GB free), else `drive`. Each start says which and why.
+- `ram`: the whole table is kept in memory.
+- `drive`: only the rows in use are read from the drive, about 4 KB each.
+
+The answers are the same either way. Change it with `./neo config ngram drive`, or in setup with `--ngram-in drive`.
+
+Measured with a limit on the server's memory, the model files on a SATA SSD (Crucial MX500) and not in memory beforehand,
+tokens per second:
+
+| | table in memory | from the SSD, limit 8 or 16 GB |
+| --- | ---: | ---: |
+| reading a 36.6K-token prompt | 933 | 830 |
+| time until its answer starts | 39 s | 44 s |
+| writing, fresh text, three prompts | 96, 104, 126 | 91, 97, 119 |
+| loading the model | 15 s (files already in memory) | 45 - 47 s |
+
+8 and 16 GB gave the same figures. The server also ran at the same speed with limits of 4 and 3 GB; the system needs its
+own memory on top, so 8 GB is a sensible minimum for the computer. Larger computers that cannot hold the table (32 or
+48 GB) were not measured separately, and neither were NVMe drives. Forcing `ram` where the table does not fit is the slowest
+choice: 270 tokens per second for the same prompt at 16 GB.
+
+That prompt took about 174,000 small reads from the SSD, and each written token takes about 20 until its rows have been used
+before. A hard disk manages one or two hundred such reads per second, so it would need many minutes for a prompt like this
+one: it is not suitable for `drive`.
+
+## Everyday use
+
+| command | |
+| --- | --- |
+| `./neo start` | starts the server in the background and returns when it answers |
+| `./neo stop` | stops it; an answer in progress gets a few seconds to finish |
+| `./neo restart` | both |
+| `./neo status` | is it running, at which address, with which models |
+| `./neo test` | a quick test of the running server, with a tool call |
+| `./neo logs` | the server's log (`-f` follows it) |
+| `./neo config` | shows the settings; `./neo config context 96K` changes one; `./neo restart` applies it |
+| `./neo setup` | asks the questions again, for example to change the card or the models folder |
+| `./neo service on` | starts the server automatically (a systemd user service; off by default) |
+| `./neo uninstall` | removes what setup made; the models only if you say so separately |
+
+The settings are in `neo.conf`, a small text file. After a restart of the computer, run `./neo start` again, or turn the
+service on.
+
+## Updating
+
+```bash
+./neo update
+```
+
+shows what is new and asks. The new version is downloaded, checked and tested on your card before anything is replaced; if
+it fails, the installed version stays and is started again. Models and settings are kept. `./neo update --rollback` goes
+back to the version before. Project Neo never looks for updates by itself.
+
+**From a version without `./neo`** (before 0.3.0), run these two once, in your Project-Neo folder:
+
+```bash
+git stash && git pull
+./neo setup
+```
+
+(`git stash` puts aside files you may have changed; `git stash pop` brings them back.) Setup finds the models you already
+have and asks before it uses or downloads anything. Starting the server by hand with `server/run.sh` still works.
+
+## Agents and programs
+
+The server speaks the OpenAI chat completions API at `http://127.0.0.1:8094/v1`. The model name can be anything; the API
+key only matters if you set one. One request runs at a time; others wait their turn, and a client that disconnects gives up
+its place.
+
+- **Tool calls** work as with OpenAI: `tools` in, `tool_calls` out, streamed or not, several in one answer, arguments in
+  the types the tool's schema asks for. In a stream, each call arrives in one piece when it is complete. `tool_choice`:
+  `auto`, `none`, `required` or a named function; `parallel_tool_calls: false` gives one call at a time. Text that is not
+  a complete, well-formed call to one of your tools comes back as text.
+- **Reasoning** comes back as `reasoning_content`. Clients that send it back with the history keep the model's reasoning in
+  the conversation, as the model expects, and later turns have less to read again.
+- **Long prompts:** a stream answers at once and sends a comment line every 10 seconds while the prompt is read, so
+  clients do not time out. Without `stream`, set a long timeout: 60K tokens take about a minute to read.
+- **Network access:** the server listens on this computer only, unless you choose otherwise in setup. It needs an API key
+  for that (`Authorization: Bearer KEY`). The connection is not encrypted; use it in networks you trust, or behind a proxy
+  with TLS.
+- **Text stays text:** control tokens such as `<|im_end|>` inside a message, a file or a tool result are read as ordinary
+  characters, so they cannot end a message or pose as another one. `/v1/completions` takes raw prompts, control tokens
+  included.
+- Not supported: images, `n` above 1, `logprobs`, `response_format` (ignored).
+
+Endpoints:
+
+- `POST /v1/chat/completions`: see above.
+- `POST /v1/completions` and `POST /completion` (llama.cpp style, with llama.cpp-style `timings`).
+- `GET /v1/models`, `GET /health` (also whether a request is running and how many wait), `GET /stats` (cumulative decode
+  steps, drafted, accepted and emitted tokens; the context size, the batch, and the free VRAM now and when the server
+  became ready).
+
+Request fields: `max_tokens` (or `max_completion_tokens`, `n_predict`), `temperature`, `top_p`, `top_k`, `min_p`,
+`seed`, `stop`, `stream`, `stream_options.include_usage`, and:
+
+- `reasoning_effort`: `off`, `low`, `high` or `xhigh` (also `none`, `minimal`, `medium`, `max` as aliases), or
+  `chat_template_kwargs: {"enable_thinking": false}`. The server default is `xhigh` (`./neo config reasoning low`).
+- `loop_guard`: see [Loop guard](#loop-guard).
+- `return_progress: true` with `stream`: chunks with `prompt_progress` (`total`, `cache`, `processed`, `time_ms`) while the
+  prompt is read, as llama-server has them.
+
+Sampling defaults come from the GGUF's `general.sampling.*` keys when present (otherwise temperature 1.0, top-p 1.0,
+top-k off). `usage.prompt_tokens_details.cached_tokens` says how much of the prompt did not have to be read again.
+
+## Running by hand
+
+`server/run.sh [CTX] [GPU] [PORT] [server args]` runs the server in the foreground. It uses the models, engine and Python
+packages of `./neo setup` if there are any, or `NEO_MODEL` (split 1; split 2 must be next to it), `engine/build` and
+`PYTHON` (with `jinja2` and `tokenizers`).
+
+The model files are
+[`Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf`](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/blob/main/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf)
+(15.5 GB) and
+[`ngram/Qwen4-35B-A3B-ngram-BF16.gguf`](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/blob/main/ngram/Qwen4-35B-A3B-ngram-BF16.gguf)
+(41 GB). The IQ3_XXS file is split 1 of 2 and the n-gram file is its split 2; by hand, link it next to split 1:
+
+```bash
+cd /path/to/models
+ln -s ngram/Qwen4-35B-A3B-ngram-BF16.gguf Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf
+```
 
 ## Results
 
@@ -78,70 +267,9 @@ load IQ3_XXS. So this is not a like-for-like comparison of engines: it shows wha
 - Machine: Core i9-7900X, 92 GB DDR4, P100 at PCIe x16. The 2-card engines were measured one at a time on the same
   machine, the day before.
 
-## Requirements
+## Environment switches
 
-- A Tesla P100 (sm_60). The kernels target sm_60 only.
-- CUDA 12.x. CUDA 13 dropped sm_60.
-- A host compiler that CUDA 12.6 accepts (gcc 13 or older), CMake 3.24 or newer.
-- An x86-64 CPU with AVX2 (AVX-512 optional).
-- About 64 GB of RAM recommended, so the 41 GB n-gram table stays in the page cache. With less, its rows are read from
-  the SSD, which works but is slower.
-- Python 3 with `jinja2` and `tokenizers` for the server (`numpy` for some bench scripts).
-- The model files from
-  [ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF):
-  - [`Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf`](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/blob/main/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf) (15.5 GB),
-  - [`ngram/Qwen4-35B-A3B-ngram-BF16.gguf`](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/blob/main/ngram/Qwen4-35B-A3B-ngram-BF16.gguf) (41 GB).
-
-  The IQ3_XXS file is split 1 of 2; the BF16 n-gram file is its split 2. Put it next to split 1 under the split-2
-  name (a link is enough):
-
-  ```bash
-  cd /path/to/models
-  ln -s ngram/Qwen4-35B-A3B-ngram-BF16.gguf Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf
-  ```
-
-## Build
-
-```bash
-CUDA_HOME=/usr/local/cuda-12.6 CUDAHOSTCXX=g++-13 engine/build.sh     # into engine/build
-```
-
-`engine/build.sh` takes `CUDA_HOME` (default `/usr/local/cuda-12.6`), `CUDAHOSTCXX` (default `g++-13`), `CMAKE`, and
-optionally `LLAMA_DIR`, a llama.cpp source and build tree for the reference tools (`test_quant`, `ref_llama`). The
-engine itself does not link llama.cpp.
-
-## Run
-
-```bash
-pip install jinja2 tokenizers
-NEO_MODEL=/path/to/models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf server/run.sh 65536 0 8094
-#                                                                             context  GPU  port
-```
-
-`server/run.sh [CTX] [GPU] [PORT] [server args]` uses `NEO_MODEL` (split 1; split 2 must be next to it) and `PYTHON`
-(default `python3`). The server answers once the weights are on the card and all its GPU memory is reserved; the n-gram
-table is paged into memory by a background thread.
-
-Endpoints (OpenAI-compatible, one request at a time):
-
-- `POST /v1/chat/completions`: messages, streaming or not; the reasoning comes back as `reasoning_content`. Tools are
-  passed to the model's chat template.
-- `POST /v1/completions` and `POST /completion` (llama.cpp style, with llama.cpp-style `timings`).
-- `GET /v1/models`, `GET /health`, `GET /stats` (cumulative decode steps, drafted, accepted and emitted tokens; the
-  context size, the batch, and the free VRAM now and when the server became ready).
-
-Request fields: `max_tokens` (or `max_completion_tokens`, `n_predict`), `temperature`, `top_p`, `top_k`, `min_p`,
-`seed`, `stop`, `stream`, and:
-
-- `reasoning_effort`: `off`, `low`, `high` or `xhigh` (also `none`, `minimal`, `medium`, `max` as aliases), or
-  `chat_template_kwargs: {"enable_thinking": false}`. The server default is set with `--reasoning-effort` (`run.sh`
-  uses `xhigh`).
-- `loop_guard`: see [Loop guard](#loop-guard).
-
-Sampling defaults come from the GGUF's `general.sampling.*` keys when present (otherwise temperature 1.0, top-p 1.0,
-top-k off).
-
-Environment switches that matter:
+For tests and comparisons; normal use needs none of them.
 
 | switch | default | what |
 | --- | --- | --- |
@@ -149,7 +277,8 @@ Environment switches that matter:
 | `SOLO_LOOP_GUARD` | `nudge` | server default for the loop guard (`off`, `report`, `nudge`, `end_reasoning`, `stop`) |
 | `SOLO_LOOP_ESCALATE` | `8192` | with `nudge`: end the reasoning if a loop goes on this many tokens after detection (0: never) |
 | `SOLO_DRAFT_SET` | `engine/data/draft_set_qwen4.txt` | the MTP draft vocabulary: the 64K tokens the model generates most (`bench/draft_corpus.py`, `bench/draft_set.py`); empty means token ids 0..65535 |
-| `SOLO_NGRAM_WARM` | `1` | page the n-gram table and token embedding into the page cache in the background at load |
+| `SOLO_NGRAM` | `ram` | `ssd`: the n-gram table stays on the drive and its rows are read as needed (see [Memory](#memory)); `./neo` sets it |
+| `SOLO_NGRAM_WARM` | `1` | with `SOLO_NGRAM=ram`: page the n-gram table and token embedding into the page cache in the background at load |
 | `SOLO_CALIBRATE` | `1` | measure draft costs at load; `0` uses fixed costs, for repeatable drafting in A/B tests of outputs |
 | `SOLO_GEMM_H2` | `1` | half2 prompt GEMM (see [Numerics](#numerics)); `0` restores the fp32 GEMM |
 | `SOLO_GEMM_N` | `1` | the k_gemmN family of prompt GEMMs; `0` restores the earlier half2 kernel |
@@ -176,7 +305,7 @@ more is allocated after that, so a running server cannot run out of VRAM. On a P
 
 - The batch is chosen at startup: 2,048 if it fits, else 1,024, else 512, with a line in the log saying why. Prompts
   read about 5% slower at 1,024 and about 20% slower at 512; writing speed is about the same.
-- `--ctx 98304` (or `server/run.sh 98304 0 8094`) gives a 96K context. It runs at batch 1,024, because 2,048 does not
+- `--ctx 98304` (`./neo config context 96K`) gives a 96K context. It runs at batch 1,024, because 2,048 does not
   fit. Tested with prompts of 94K tokens: a code hidden at four depths was found 4 out of 4 times, and the prompts were
   read at 826-841 tok/s (`bench/needle_long.py`).
 - `--batch N` or `SOLO_BATCH=N` is taken as given. If it does not fit, the server stops with a message that names a
@@ -297,7 +426,9 @@ Server and sampler side, on the request's generated tokens only (the prompt neve
 | `engine/tests/`, `engine/tools/` | kernel tests and microbenchmarks; `solo_cli`; `ref_llama` and `cmp_logits.py` for comparing with llama.cpp |
 | `engine/third_party/ggml/` | ggml's `ggml-common.h` (block layouts and grid tables), MIT |
 | `engine/data/` | the MTP draft vocabulary |
-| `server/` | the OpenAI-compatible server and `run.sh` |
+| `neo`, `setup/` | the `./neo` command: setup, start and stop, doctor, update |
+| `server/` | the OpenAI-compatible server, its tests, and `run.sh` |
+| `release/` | how the ready-made engine is built and packed, and its notice |
 | `bench/` | speed, perplexity and quality scripts (settings in `bench/env.sh`), texts, the draft corpus and raw results |
 | `bench/charts/` | the scripts that draw the images in `docs/images/` |
 
@@ -323,4 +454,4 @@ and the Windows fonts Georgia and Consolas; set `BENCH_FONTS` to the folder hold
 
 ## Licence
 
-MIT, see `LICENSE`. Third-party material is listed in `THIRD_PARTY.md`.
+MIT, see `LICENSE`. The ready-made engine contains NVIDIA's CUDA runtime, which stays under NVIDIA's terms (`release/NOTICE.txt`). Third-party material is listed in `THIRD_PARTY.md`.

@@ -1,0 +1,419 @@
+#!/usr/bin/env python3
+"""The ./neo command. Standard library only, Python 3.9 or newer."""
+import argparse
+import glob
+import json
+import os
+import secrets
+import shutil
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from neolib import conf, engine, models, proc, system as S, ui, update  # noqa: E402
+from neolib.doctor import doctor  # noqa: E402
+from neolib.ui import Stop  # noqa: E402
+
+HELP = """Project Neo: Qwen4-35B-A3B on one Tesla P100.
+
+  ./neo setup              set up, or change the setup later; safe to run again at any time
+  ./neo start              start the server in the background (--foreground to stay)
+  ./neo stop               stop it
+  ./neo restart            stop and start
+  ./neo status             is it running, where, and what is free on the card
+  ./neo test               a quick test of the running server
+  ./neo chat               a small chat in the terminal
+  ./neo logs [-f]          the server's log
+  ./neo doctor             check this computer (changes nothing)
+  ./neo config             show the settings;  ./neo config context 96K  changes one
+  ./neo update             get the newest version;  --rollback goes back to the one before
+  ./neo service on|off     start automatically with the computer (off by default)
+  ./neo uninstall          remove what setup made
+
+./neo setup --help lists its options for scripts."""
+
+
+def pick_card(a, c):
+    cards, _ = S.smi()
+    p = [x for x in cards if x["p100"] and not x["small"]]
+    if not p:
+        doctor()
+        raise Stop("Project Neo cannot run here yet.", "Fix the problems marked FAIL above, then run ./neo setup again.")
+    drv = int(p[0]["driver"].split(".")[0])
+    if drv < S.DRIVER_MIN:
+        raise Stop(f"NVIDIA driver {p[0]['driver']} is too old; {S.DRIVER_MIN} or newer is needed.", S.driver_hint())
+    ids = [x["index"] for x in p]
+    ui.head("Card")
+    mine = proc.ours()
+    for x in p:
+        use = [f"{name}, {mib} MiB" for pid, name, mib in S.users(x) if pid not in mine]
+        ui.info(f"card {x['index']}: {x['name']}, PCIe x{x['width']}, " + (f"in use ({'; '.join(use)})" if use else "free"))
+    if a.gpu is not None:
+        want = conf.check("gpus", a.gpu)
+    elif len(ids) == 1:
+        want = str(ids[0])
+        ui.say(f"  Using card {want}.")
+    else:
+        d = c["gpus"] if c["set"] and c["gpus"].isdigit() and int(c["gpus"]) in ids else str(max(p, key=lambda x: x["free"])["index"])
+
+        def chk(v):
+            v = conf.check("gpus", v)
+            if not v.isdigit():
+                raise ValueError("several cards in one server are not supported yet; choose one")
+            if int(v) not in ids:
+                raise ValueError("choose one of " + ", ".join(map(str, ids)))
+            return v
+        want = ui.ask("Which card?", d, chk)
+    conf.validate(dict(c, gpus=want, host="127.0.0.1"))  # a list of cards gives its "not yet" message here
+    if int(want) not in ids:
+        raise Stop(f"Card {want} is not a 16 GB Tesla P100.", "The P100s here: " + ", ".join(map(str, ids)))
+    return want
+
+
+def setup(a):
+    c = conf.load()
+    c = dict(c or {k: v[0] for k, v in conf.KEYS.items()}, set=c is not None)
+    ui.say(f"Project Neo {conf.version()} setup. Press Enter to take the suggestion in [brackets].")
+    if conf.state("update"):
+        ui.say("(An update was interrupted earlier; nothing had been replaced. ./neo update starts it again.)")
+    if os.geteuid() == 0 and not os.environ.get("NEO_ROOT_OK"):
+        ui.warn("You are running this as root. It is not needed; a normal user is better.")
+    c["gpus"] = pick_card(a, c)
+
+    models.NO_DOWNLOAD = a.no_download
+    plan = models.choose(c, a.models, a.ngram, a.find)
+
+    ui.head("Settings")
+    if a.context is not None:
+        c["context"] = arg("context", a.context)
+    else:
+        c["context"] = ui.ask("Context, the longest conversation it can hold: 64K, or 96K (reads prompts about 5% slower)",
+                              {"65536": "64K", "98304": "96K"}.get(c["context"], c["context"]), lambda v: conf.check("context", v))
+    running = proc.workers()
+
+    def port_ok(v):
+        v = conf.check("port", v)
+        if not any(str(w["port"]) == v for w in running) and not S.port_free("127.0.0.1", v)[0]:
+            who = S.port_holder(v)
+            raise ValueError(f"port {v} is in use" + (f" by {who[0]} ({who[1]})" if who else "") + "; choose another")
+        return v
+    if a.port is not None:
+        c["port"] = arg("port", a.port)
+    else:
+        d = int(c["port"])
+        if not c["set"]:
+            while not S.port_free("127.0.0.1", d)[0] and d < 8194:
+                d += 1
+        c["port"] = ui.ask("Port", d, port_ok)
+    if a.network or a.local:
+        c["host"] = "0.0.0.0" if a.network else "127.0.0.1"
+    else:
+        net = ui.yes("Should other computers on your network be able to use it? (needs an API key)", not conf.is_local(c["host"]))
+        c["host"] = ("0.0.0.0" if conf.is_local(c["host"]) else c["host"]) if net else "127.0.0.1"
+    if a.api_key is not None:
+        c["api_key"] = arg("api_key", a.api_key)
+    elif not conf.is_local(c["host"]) and not c["api_key"]:
+        c["api_key"] = ui.ask("API key (Enter takes this random one)", "neo-" + secrets.token_urlsafe(24),
+                              lambda v: conf.check("api_key", v) or no_key())
+    if a.ngram_in is not None:
+        c["ngram"] = arg("ngram", a.ngram_in)
+    was = c.pop("set")
+    f = {**plan["have"], **plan["get"]}
+    c["model"], c["ngram_file"] = f[models.SPLIT1], f[models.NGRAM]
+    if os.path.dirname(c["ngram_file"]) in (os.path.dirname(c["model"]), os.path.join(os.path.dirname(c["model"]), "ngram")):
+        c["ngram_file"] = ""
+    conf.validate(c)
+    conf.save(c)
+    ui.head("Summary")
+    ui.say(f"  card {c['gpus']}, context {int(c['context']) // 1024}K, port {c['port']}, "
+           + ("this computer only" if conf.is_local(c["host"]) else "open to the network, with an API key"))
+    ui.say(f"  models: {models.where(c)}")
+    ui.say(f"  {models.table_line(c)}")
+    if c["ngram"] == "auto":
+        ui.say("  (that is decided at each start; ./neo config ngram ram or drive fixes it)")
+    ui.ok(f"saved in neo.conf{' (updated)' if was else ''}; if setup is interrupted, run it again and it continues")
+
+    prepare(a.build)
+
+    ui.head("Model files")
+    models.carry_out(plan, check=not a.skip_verify)
+    ui.ok("both files are complete" + ("" if a.skip_verify else " and their SHA-256 is right"))
+
+    if a.service:
+        proc.service(True)
+    ui.head("Done")
+    if running:
+        if ui.yes("The server is running with the old settings. Restart it now?", True, scripted=a.start):
+            proc.stop()
+            proc.start()
+        return 0
+    if ui.yes("Start the server now?", True, scripted=a.start):
+        proc.start()
+        ui.say()
+        proc.quick_test()
+    usage(c)
+    return 0
+
+
+def usage(c):
+    u = proc.url({"host": c["host"], "port": c["port"]})
+    ui.say()
+    ui.say("How to use it:")
+    ui.say("  ./neo chat                      talk to it here")
+    ui.say(f"  {u + '/v1':<30}  the address for programs and agents (OpenAI-compatible)")
+    if c["api_key"]:
+        ui.say("                                  with the API key from neo.conf")
+    ui.say("  ./neo start, stop, status, update, help")
+
+
+def no_key():
+    raise ValueError("a key is needed for network access")
+
+
+def arg(k, v):
+    try:
+        return conf.check(k, v)
+    except ValueError as e:
+        raise Stop(f"--{k.replace('_', '-')} {v}: {e}")
+
+
+def prepare(build=False):
+    """The Python packages and the engine that belong to this code."""
+    ui.head("Engine")
+    engine.packages()
+    ui.ok("Python packages")
+    e = engine.find()
+    if e and not (build and e["kind"].startswith("ready-made")):
+        ui.ok(f"engine: {e['kind']}")
+        return
+    old = engine.earlier_build()
+    if old and old[1] == "current" and not build:
+        e = engine.install(old[0], "your own build from engine/build")
+        ui.ok(f"engine: {e['kind']}")
+        return
+    if old and old[1] == "old":
+        ui.info("The library in engine/build belongs to an older version, so it is not used (and not touched).")
+    if not build:
+        why = engine.ready_made()
+        if not why:
+            ui.ok(f"engine: {engine.find()['kind']}")
+            return
+        ui.warn(f"No ready-made engine: {why}.")
+    ui.say("  Building it here downloads a compiler, CMake and CUDA 12.6 (about 250 MB) into .neo/toolchain. Nothing is")
+    ui.say("  installed into the system, and the driver is not touched. They fall under the licences of NVIDIA (CUDA EULA) and GNU.")
+    if not ui.yes("Build the engine on this computer?", True, scripted=build):
+        raise Stop("There is no engine for this version yet.", "Run ./neo setup --build to build it.")
+    ui.ok(f"engine: {engine.build()['kind']}")
+
+
+def config(a):
+    c = conf.load()
+    if c is None:
+        raise Stop("Project Neo is not set up yet.", "Run ./neo setup")
+    if not a.name:
+        for k in conf.KEYS:
+            v = c[k]
+            if k == "api_key" and v:
+                v = v[:4] + "... (in neo.conf)"
+            ui.say(f"  {k:<11}= {conf.tilde(v)}")
+        ui.say("\nChange one:  ./neo config NAME VALUE     The file: neo.conf")
+        return 0
+    k = conf.RENAMED.get(a.name, a.name)
+    if k not in conf.KEYS:
+        raise Stop(f"There is no setting called '{a.name}'.", "The settings: " + ", ".join(conf.KEYS))
+    if a.value is None:
+        ui.say(c[k])
+        return 0
+    if k in ("model", "ngram_file") and a.value:  # a folder or a file; nothing is moved
+        n = models.SPLIT1 if k == "model" else models.NGRAM
+        p = models.clean(a.value)
+        got = p if models.good(p, n) else models.from_folder(p)["files"].get(n)
+        if not got:
+            raise Stop(f"{models.NAME[n].capitalize()} is not in {p}.", "To find or download it:  ./neo setup --models DIR")
+        a.value = got
+        if k == "model" and not c["ngram_file"]:  # the table stays where it is, unless the new folder has one too
+            old = models.files(c).get(models.NGRAM)
+            if models.status(dict(c, model=got))["missing"] and old and models.good(old, models.NGRAM):
+                c["ngram_file"] = old
+    try:
+        c[k] = conf.check(k, a.value)
+    except ValueError as e:
+        raise Stop(f"{k}: {e}")
+    conf.validate(c)
+    conf.save(c)
+    ui.ok(f"{k} = {conf.tilde(c[k]) if k != 'api_key' else '(saved)'}")
+    if proc.workers():
+        ui.say("It takes effect with:  ./neo restart")
+    return 0
+
+
+def uninstall():
+    c = conf.load(quiet=True) or {}
+    mine = [p for p in conf.state("downloaded", []) if os.path.exists(p)]
+    parts = [p + ".part" for p in (models.files(c).values() if c else ()) if os.path.exists(p + ".part")]
+    ui.say("This stops the server and deletes:")
+    for p, what in ((conf.STATE, "engine, Python packages, build tools, log"), (conf.CONF, "the settings")):
+        if os.path.exists(p):
+            ui.say(f"  {conf.tilde(p)}   ({what})")
+    if not ui.yes("Go on?", False, scripted=ui.ASSUME_YES):
+        return 0
+    if proc.service_enabled():
+        proc.service(False)
+    proc.stop(quiet=True)
+    if mine or parts:
+        ui.say("The models that setup downloaded:")
+        for p in mine + parts:
+            ui.say(f"  {conf.tilde(p)}   ({ui.size(os.path.getsize(p))})")
+        if ui.yes("Delete them too? You would have to download them again.", False, scripted=False):
+            for p in mine + parts:
+                s2 = os.path.join(os.path.dirname(p), models.SPLIT2)
+                os.remove(p)
+                if os.path.islink(s2) and not os.path.exists(s2):
+                    os.remove(s2)
+        else:
+            ui.say("  Kept.")
+    elif c.get("model"):
+        ui.say(f"The models were there before setup and stay: {models.where(c)}")
+    shutil.rmtree(conf.STATE, ignore_errors=True)
+    if os.path.exists(conf.CONF):
+        os.remove(conf.CONF)
+    ui.say(f"Removed. What is left is this folder with the code: {conf.tilde(conf.HOME)}")
+    return 0
+
+
+def chat():
+    """A small terminal chat."""
+    import http.client
+    c, ws = conf.load(), proc.workers()
+    if not ws:
+        raise Stop("The server is not running.", "Start it:  ./neo start")
+    ui.say("Type a message; an empty line ends the chat. Reasoning is shown dimmed.")
+    msgs = []
+    while True:
+        try:
+            q = input("\n> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            q = ""
+        if not q:
+            return 0
+        msgs.append({"role": "user", "content": q})
+        h = {"Content-Type": "application/json", **({"Authorization": "Bearer " + c["api_key"]} if c["api_key"] else {})}
+        con = http.client.HTTPConnection(proc.url(ws[0])[7:], timeout=600)
+        got = {"reasoning_content": "", "content": ""}
+        try:
+            con.request("POST", "/v1/chat/completions", json.dumps({"messages": msgs, "stream": True}), h)
+            r = con.getresponse()
+            for line in r:
+                if r.status != 200:
+                    raise Stop(f"The server answered {r.status}: {line.decode()}")
+                if not line.startswith(b"data: {"):
+                    continue
+                d = json.loads(line[6:])
+                if d.get("error"):
+                    raise Stop(d["error"]["message"])
+                for k, v in (d["choices"][0]["delta"] if d.get("choices") else {}).items():
+                    if k in got and v:
+                        if k == "content" and not got[k] and got["reasoning_content"]:
+                            print("\n")
+                        got[k] += v
+                        print(ui.paint("2", v) if k == "reasoning_content" else v, end="", flush=True)
+        except KeyboardInterrupt:
+            print("  (stopped)", end="")
+        except (OSError, http.client.HTTPException) as e:
+            raise Stop(f"The connection to the server broke: {e}", "See ./neo status and ./neo logs")
+        finally:
+            con.close()
+        print()
+        msgs.append({"role": "assistant", **got})
+
+
+def prepare_update():
+    if conf.load(quiet=True) is not None:
+        conf.validate(conf.load())
+        prepare()
+    return 0
+
+
+def paths():
+    """For server/run.sh: the model, the Python and the engine library of this installation, one per line."""
+    c, e = conf.load(quiet=True), engine.find()
+    print(models.engine_path(c) if c and not models.status(c)["missing"] else "", engine.python() if engine.venv_ok() else "", e["path"] if e else "",
+          {"ram": "ram", "drive": "ssd"}[models.table_place(c)[0]] if c else "", sep="\n")
+
+
+def try_version():
+    """Used by update: start this version's server, test it, stop it."""
+    try:
+        proc.start(service=False)
+        return 0 if proc.quick_test() else 1
+    finally:
+        proc.stop()
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="./neo", add_help=False)
+    sub = ap.add_subparsers(dest="cmd")
+    p = {n: sub.add_parser(n, prog=f"./neo {n}") for n in ("setup", "start", "stop", "restart", "status", "test", "chat", "logs", "doctor",
+                                                         "config", "update", "service", "uninstall", "help", "_prepare", "_try", "_paths")}
+    s = p["setup"]
+    s.add_argument("--models", "--models-dir", metavar="DIR", help="where the models are, or where to download them")
+    s.add_argument("--ngram", metavar="FILE_OR_DIR", help="the n-gram table (41 GB), if it is or should go somewhere else")
+    s.add_argument("--ngram-in", metavar="auto|ram|drive", help="keep the n-gram table in memory, or read it from the drive (default auto: "
+                   "in memory if it fits)")
+    s.add_argument("--find", action="store_true", help="search all mounted drives for the model files first (can take minutes)")
+    s.add_argument("--gpu", metavar="N", help="which card (nvidia-smi's number)")
+    s.add_argument("--context", metavar="64K|96K")
+    s.add_argument("--port", metavar="PORT")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--local", action="store_true", help="only this computer can use the server")
+    g.add_argument("--network", action="store_true", help="the whole network can, with an API key")
+    s.add_argument("--api-key", metavar="KEY")
+    s.add_argument("--build", action="store_true", help="build the engine from source instead of downloading it")
+    s.add_argument("--no-download", action="store_true", help="stop with a message if a model file is missing")
+    s.add_argument("--skip-verify", action="store_true", help="do not check the SHA-256 of model files that are already here")
+    s.add_argument("--service", action="store_true", help="also start the server automatically (systemd user service)")
+    s.add_argument("--start", action="store_true", help="with --yes: start the server at the end")
+    for n in ("setup", "update", "uninstall"):
+        p[n].add_argument("-y", "--yes", action="store_true", help="ask nothing; take the options given and the suggestions")
+    for n in ("start", "restart"):
+        p[n].add_argument("--foreground", action="store_true", help="stay in the foreground")
+    p["logs"].add_argument("-f", dest="follow", action="store_true", help="follow the log")
+    p["logs"].add_argument("-n", type=int, default=60, help="lines (default 60)")
+    p["config"].add_argument("name", nargs="?")
+    p["config"].add_argument("value", nargs="?")
+    p["update"].add_argument("--rollback", action="store_true", help="go back to the version before the last update")
+    p["service"].add_argument("what", choices=["on", "off"])
+    if len(sys.argv) < 2 or sys.argv[1] in ("help", "-h", "--help"):
+        ui.say(HELP)
+        return 0
+    if sys.argv[1] == "--version":
+        ui.say(conf.version())
+        return 0
+    if sys.argv[1] not in p:
+        ui.say(f"There is no command '{sys.argv[1]}'.\n\n{HELP}")
+        return 2
+    a = ap.parse_args()
+    ui.ASSUME_YES = getattr(a, "yes", False)
+    f = {"setup": lambda: setup(a), "start": lambda: proc.start(a.foreground) and 0, "stop": lambda: proc.stop() and 0,
+         "restart": lambda: (proc.stop(), proc.start(a.foreground)) and 0, "status": proc.status,
+         "test": lambda: 0 if proc.quick_test() else 1, "chat": chat, "logs": lambda: proc.logs(a.follow, a.n), "doctor": doctor,
+         "config": lambda: config(a), "update": update.rollback if getattr(a, "rollback", False) else update.update,
+         "service": lambda: proc.service(a.what == "on"), "uninstall": uninstall, "_prepare": prepare_update, "_try": try_version, "_paths": paths}
+    return int(f[a.cmd]() or 0)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Stop as e:
+        ui.say()
+        ui.say(ui.paint("31", "Stopped: ") + str(e))
+        for t in e.todo:
+            ui.say("  " + t)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        ui.say("\nInterrupted. Run the same command again to continue.")
+        sys.exit(130)
+    except BrokenPipeError:  # for example ./neo logs | head
+        os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+        sys.exit(1)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Project Neo OpenAI-compatible server: /v1/chat/completions (streaming and not), /v1/completions, /v1/models,
+"""Solo-P100 OpenAI-compatible server: /v1/chat/completions (streaming and not), /v1/completions, /v1/models,
 /health. One request at a time on one P100.
 
 The tokenizer and the chat template come from the GGUF itself: GPT-2 byte-level BPE built from the file's vocab and
@@ -12,6 +12,8 @@ import argparse
 import ctypes
 import json
 import os
+import signal
+import socket
 import struct
 import sys
 import threading
@@ -22,6 +24,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import jinja2
 import jinja2.ext
 import jinja2.nodes
+import serving
+import tool_calls
 from tokenizers import AddedToken, Regex, Tokenizer, decoders, models, pre_tokenizers
 
 QWEN35_SPLIT = (r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}|"
@@ -58,7 +62,8 @@ def read_gguf_kv(path):
         return kv
 
 
-def build_tokenizer(kv):
+def build_tokenizer(kv, control=True):
+    """control=False: the same tokenizer without its control tokens; text that spells one is then only text."""
     toks = kv["tokenizer.ggml.tokens"]
     types = kv["tokenizer.ggml.token_type"]
     vocab = {t: i for i, t in enumerate(toks)}
@@ -70,14 +75,19 @@ def build_tokenizer(kv):
     ])
     tk.decoder = decoders.ByteLevel()
     # control (3) and user-defined (4) tokens are matched whole in text, as llama.cpp does with parse_special
-    special = [AddedToken(toks[i], special=True, normalized=False) for i, t in enumerate(types) if t in (3, 4)]
-    tk.add_special_tokens(special)
+    if control:
+        tk.add_special_tokens([AddedToken(toks[i], special=True, normalized=False) for i, t in enumerate(types) if t in (3, 4)])
     eog = set()
     for name in ("<|im_end|>", "<|endoftext|>", "<|end_of_text|>"):
         if name in vocab:
             eog.add(vocab[name])
     eog.add(kv.get("tokenizer.ggml.eos_token_id", -1))
     return tk, toks, eog
+
+
+def prompt_encoder(kv):
+    toks, types = kv["tokenizer.ggml.tokens"], kv["tokenizer.ggml.token_type"]
+    return tool_calls.PromptEncoder({toks[i]: i for i, t in enumerate(types) if t in (3, 4)}, build_tokenizer(kv, control=False)[0])
 
 
 class GenerationTag(jinja2.ext.Extension):
@@ -131,6 +141,8 @@ class Engine:
         L.solo_n_batch.argtypes = [ctypes.c_void_p]
         L.solo_open_error.restype = ctypes.c_char_p
         L.solo_vram.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_long)]
+        L.solo_request.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int,
+                                   ctypes.POINTER(ctypes.c_int), ctypes.c_int]
         L.solo_loop_config.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
                                        ctypes.c_float, ctypes.c_float, ctypes.c_int, ctypes.c_int]
         L.solo_loop_status.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_long)]
@@ -142,13 +154,37 @@ class Engine:
         self.n_ctx = L.solo_n_ctx(self.h)
         self.n_batch = L.solo_n_batch(self.h)
         self.out = (ctypes.c_int * 64)()
-        self.lock = threading.Lock()
+        # only in newer libraries: stop a prompt read from another thread, and see how far it is
+        self.can_cancel = hasattr(L, "solo_cancel")
+        self.can_progress = hasattr(L, "solo_progress")
+        if self.can_cancel:
+            L.solo_cancel.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        if self.can_progress:
+            L.solo_progress.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_long)]
+
+    def request(self, stop, budget, mark):
+        """Before prefill: where the answer will stop, and the tokens that start a reply."""
+        s = sorted(t for t in stop if t >= 0)
+        self.L.solo_request(self.h, (ctypes.c_int * max(1, len(s)))(*s), len(s), budget, (ctypes.c_int * max(1, len(mark)))(*mark),
+                            len(mark))
 
     def prefill(self, ids, temp, top_k, top_p, min_p, seed):
         arr = (ctypes.c_int * len(ids))(*ids)
         comp = ctypes.c_int(0)
         t = self.L.solo_prefill(self.h, arr, len(ids), temp, top_k, top_p, min_p, seed, ctypes.byref(comp))
         return t, comp.value
+
+    def cancel(self, on):
+        if self.can_cancel:
+            self.L.solo_cancel(self.h, 1 if on else 0)
+
+    def progress(self):
+        """(prompt tokens read so far, prompt tokens) of the running read, or None."""
+        if not self.can_progress:
+            return None
+        v = (ctypes.c_long * 2)()
+        self.L.solo_progress(self.h, v)
+        return v[0], v[1]
 
     def step(self):
         """The next tokens, or None when the context is full."""
@@ -182,6 +218,9 @@ class Engine:
 
 ARGS = None
 ENGINE = None
+QUEUE = serving.Queue()
+ENCODE = None  # rendered template text to ids (tool_calls.PromptEncoder)
+MARKS = {}  # the ids of <tool_call> and </tool_call>: how the tool parser sees them
 TOK = None
 THINK_END = None
 VOCAB = None
@@ -231,8 +270,24 @@ def check_length(prompt_ids):
     return room
 
 
-def generate(prompt_ids, p, on_text=None):
-    """Runs one request. on_text(kind, text) streams 'reasoning'/'content' pieces. Returns the result dict."""
+def detok(ids, marks):
+    """The text of ids; with marks, the tool-call tokens become the parser's marks instead of text."""
+    if not marks or not any(t in marks for t in ids):
+        return TOK.decode(ids, skip_special_tokens=False)
+    out, run = [], []
+    for t in ids:
+        if t in marks:
+            out += [TOK.decode(run, skip_special_tokens=False) if run else "", marks[t]]
+            run = []
+        else:
+            run.append(t)
+    return "".join(out) + (TOK.decode(run, skip_special_tokens=False) if run else "")
+
+
+def generate(prompt_ids, p, on_text=None, client=None):
+    """Runs one request. on_text(kind, text) takes the 'reasoning'/'content' pieces and may return True to stop. client: a
+    serving.Client; when it leaves, the request ends with serving.Gone. Returns the result dict."""
+    client = client or NOBODY
     max_tokens = int(p.get("max_tokens") or p.get("max_completion_tokens") or p.get("n_predict") or 1 << 30)
     temp = float(p["temperature"]) if p.get("temperature") is not None else DEFAULTS["temp"]
     top_p = float(p["top_p"]) if p.get("top_p") is not None else DEFAULTS["top_p"]
@@ -244,15 +299,30 @@ def generate(prompt_ids, p, on_text=None):
         stops = [stops]
     in_think = p.get("_in_think", False)
     eog = set() if p.get("ignore_eos") else EOG
+    ends = p.get("_ends") or ()  # ids that end this part of the answer with finish "mark"
+    # the reasoning ends at the token </think>, not at text that spells it
+    marks = {**(p.get("_marks") or {}), **({THINK_END: tool_calls.THINK} if in_think else {})}
+    for t, m in tool_calls.MARKED.items():
+        stops = stops + [s.replace(t, m) for s in stops if t in s]
     max_tokens = min(max_tokens, check_length(prompt_ids))
     lg = loop_settings(p)
     lmode = lg["mode"]
     loop_info = {"mode": lmode, "action": None, "action_token": None}
-    with ENGINE.lock:
+    with QUEUE.turn(client):
+        ENGINE.cancel(False)
+        ENGINE.request(set(eog) | set(ends), max_tokens, p.get("_mark") or [])
+        client.on_gone = lambda: ENGINE.cancel(True)
         ENGINE.loop_config(LOOP_MODES[lmode], lg)
         s0 = ENGINE.stats()
         t0 = time.time()
+        if p.get("_progress"):
+            client.progress = p["_progress"](t0)
         first, computed = ENGINE.prefill(prompt_ids, temp, top_k, top_p, min_p, seed)
+        client.progress = None
+        while first == -3:
+            client.check()
+            ENGINE.cancel(False)  # meant for an earlier request; what was read is kept
+            first, computed = ENGINE.prefill(prompt_ids, temp, top_k, top_p, min_p, seed)
         if first < 0:
             raise EngineError("reading the prompt failed (see the server log)")
         t1 = time.time()
@@ -264,20 +334,23 @@ def generate(prompt_ids, p, on_text=None):
         finish = "length"
         pending = [first]
         while True:
+            client.check()
             stop_now = False
             for t in pending:
                 if t in eog:
                     finish = "stop"
                     stop_now = True
                     break
+                if t in ends:
+                    finish = "mark"
+                    stop_now = True
+                    break
                 ids.append(t)
                 if len(ids) >= max_tokens:
                     stop_now = True
                     break
-            if not stop_now:
-                pass
             # new text: decode only the tokens not yet emitted; the cut advances at whole characters only
-            tail = TOK.decode(ids[done:], skip_special_tokens=False) if done < len(ids) else ""
+            tail = detok(ids[done:], marks) if done < len(ids) else ""
             if tail.endswith("�") and not stop_now:
                 new = ""
             else:
@@ -300,7 +373,7 @@ def generate(prompt_ids, p, on_text=None):
                 # split reasoning / content at </think>
                 while new:
                     if in_think:
-                        k = new.find("</think>")
+                        k = new.find(tool_calls.THINK)
                         if k < 0:
                             reasoning += new
                             if on_text:
@@ -311,11 +384,13 @@ def generate(prompt_ids, p, on_text=None):
                                 on_text("reasoning", new[:k])
                             reasoning += new[:k]
                             in_think = False
-                            new = new[k + len("</think>"):].lstrip("\n") if not content else new[k + 8:]
+                            new = new[k + 1:].lstrip("\n")
                     else:
+                        new = new.replace(tool_calls.THINK, tool_calls.T_THINK)
                         content += new
-                        if on_text:
-                            on_text("content", new)
+                        if on_text and on_text("content", new) and not stop_now:
+                            finish = "stop"
+                            stop_now = True
                         new = ""
             if stop_now:
                 break
@@ -342,6 +417,7 @@ def generate(prompt_ids, p, on_text=None):
             if pending is None:
                 finish = "length"
                 break
+        client.on_gone = None
         t2 = time.time()
         s1 = ENGINE.stats()
         if lmode != "off":
@@ -365,6 +441,7 @@ def generate(prompt_ids, p, on_text=None):
 
 
 def chat_prompt(p):
+    """(prompt ids, whether the answer starts inside the reasoning, tools or None, tool choice)"""
     effort = p.get("reasoning_effort")
     ctk = p.get("chat_template_kwargs") or {}
     if effort is None:
@@ -374,13 +451,111 @@ def chat_prompt(p):
     if effort is None:
         effort = ARGS.reasoning_effort
     effort = {"none": "off", "minimal": "low", "medium": "high", "max": "xhigh"}.get(effort, effort)
-    text = render(p["messages"], effort, p.get("tools"))
-    ids = TOK.encode(text, add_special_tokens=False).ids
-    return ids, text.endswith("<think>")
+    if effort not in ("off", "low", "high", "xhigh"):
+        raise RequestError(f"reasoning_effort: '{effort}' is not one of off, low, high, xhigh")
+    try:
+        tools, choice = tool_calls.read_request(p)
+        messages = tool_calls.history(p.get("messages"))
+        if choice == "none":
+            tools = None  # the model does not see the tools, so it cannot call them
+        text = render(messages, effort, tool_calls.guard(tools))
+    except tool_calls.ToolError as e:
+        raise RequestError(str(e))
+    except jinja2.TemplateError as e:
+        raise RequestError(f"messages: {e}")
+    ids = ENCODE(text)
+    # how this prompt asks for a reply: the same tokens end every earlier prompt of the conversation
+    k = text.rfind("<|im_start|>")
+    p["_mark"] = ENCODE(text[k:]) if k >= 0 else []
+    return ids, text.endswith("<think>"), tools, choice
+
+
+def check_fields(p):
+    """Clear errors for values that cannot work, before anything is queued."""
+    for k, lo, hi in (("temperature", 0, 100), ("top_p", 0, 1), ("min_p", 0, 1), ("top_k", -1, 1 << 30), ("seed", -(1 << 63), (1 << 64) - 1),
+                      ("max_tokens", -1, 1 << 30), ("max_completion_tokens", -1, 1 << 30), ("n_predict", -1, 1 << 30)):
+        v = p.get(k)
+        if v is None:
+            continue
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v or not lo <= v <= hi:
+            raise RequestError(f"{k}: must be a number from {lo} to {hi}")
+        if k in ("max_tokens", "max_completion_tokens", "n_predict") and v < 0:
+            p[k] = None  # llama.cpp's -1: no limit
+        elif k == "seed":
+            p[k] = int(v) % (1 << 64)
+        elif k == "top_k":
+            p[k] = max(0, int(v))
+    v = p.get("stop")
+    if v is not None and not isinstance(v, str) and not (isinstance(v, list) and all(isinstance(x, str) for x in v)):
+        raise RequestError("stop: must be a string or a list of strings")
+    if p.get("n") not in (None, 1):
+        raise RequestError("n: only one answer per request is supported")
+    if p.get("logprobs"):
+        raise RequestError("logprobs are not supported")
+
+
+def merge(a, b, prompt_n):
+    """The result of an answer that was generated in two parts."""
+    t, u = a["timings"], b["timings"]
+    for k in ("prompt_ms", "predicted_n", "predicted_ms", "draft_n", "draft_n_accepted", "steps"):
+        u[k] += t[k]
+    u["reread_n"] = u["prompt_n"]
+    u["prompt_n"], u["prompt_per_second"] = t["prompt_n"], t["prompt_per_second"]
+    u["predicted_per_second"] = max(u["predicted_n"] - 1, 0) / max(u["predicted_ms"] / 1e3, 1e-9)
+    b.update(ids=a["ids"] + b["ids"], n_gen=a["n_gen"] + b["n_gen"], n_prompt=prompt_n)
+    if a["loop"].get("detected"):
+        b["loop"] = a["loop"]
+    return b
+
+
+def pick_tool(ids, p, names, client):
+    """tool_choice 'required' with several tools: the model starts to write a tool's name, and the tool is the one whose name
+    shares the longest beginning with it (the model nearly always writes a name that exists)."""
+    got = [""]
+
+    def text(kind, t):
+        got[0] += t
+        return ">" in got[0] or "\n" in got[0] or not any(n.startswith(got[0]) for n in names)
+    r = generate(ids, dict(p, _in_think=False, _marks=None, _progress=None, max_tokens=48), text, client)
+    wrote = got[0].split(">")[0].strip()
+    return (wrote if wrote in names else max(names, key=lambda n: len(os.path.commonprefix([n, wrote])))), r
+
+
+def forced_call(ids, p, reply, client, names):
+    """tool_choice 'required' or a named tool: the model thinks as it likes, and its answer then starts with the opening of a
+    call to one of the named tools, written by the server. The model fills in the rest."""
+    n, parts = len(ids), []
+    if p["_in_think"]:
+        a = generate(ids, dict(p, _ends={THINK_END}), reply.text, client)
+        if a["finish"] != "mark":
+            return a
+        parts.append(a)
+        ids = ids + a["ids"] + [THINK_END]
+    opening = [t for t, m in MARKS.items() if m == tool_calls.OPEN]
+    name = names[0]
+    if len(names) > 1:
+        name, r = pick_tool(ids + opening + TOK.encode("\n<function=", add_special_tokens=False).ids, p, names, client)
+        parts.append(r)
+    start = f"\n<function={name}>\n"
+    reply.text("content", tool_calls.OPEN + start)
+    q = dict(p, _in_think=False)
+    limit = p.get("max_tokens") or p.get("max_completion_tokens") or p.get("n_predict")
+    if limit:
+        q.update(max_tokens=max(1, int(limit) - (parts[0]["n_gen"] if p["_in_think"] else 0)))
+    r = generate(ids + opening + TOK.encode(start, add_special_tokens=False).ids, q, reply.text, client)
+    for a in reversed(parts):
+        r = merge(a, r, n)
+    return dict(r, n_prompt=n)
 
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+
+    timeout = 300  # a client that neither sends nor reads for this long is dropped
+
+    def log_request(self, code="-", size="-"):
+        if not self.path.startswith("/health"):  # asked every second while neo start waits
+            super().log_request(code, size)
 
     def log_message(self, fmt, *a):
         sys.stderr.write("%s %s\n" % (time.strftime("%H:%M:%S"), fmt % a))
@@ -390,132 +565,216 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(b)))
+        if code == 401:
+            self.send_header("WWW-Authenticate", "Bearer")
+        if code == 503:
+            self.send_header("Retry-After", "5")
         self.end_headers()
         self.wfile.write(b)
 
+    def _fail(self, code, msg, kind="invalid_request_error", what=None):
+        self.log_message("%d: %s", code, msg)
+        return self._json(code, serving.error(msg, kind, what))
+
+    def _allowed(self):
+        if serving.allowed(self.headers, ARGS.api_key):
+            return True
+        self.close_connection = True  # the body, if any, is not read
+        self._fail(401, "This server needs an API key: send the header 'Authorization: Bearer KEY'.", what="invalid_api_key")
+        return False
+
     def do_GET(self):
-        if self.path.startswith("/stats"):  # cumulative decode steps, drafted, accepted, emitted tokens
+        path = self.path.split("?")[0].rstrip("/")
+        if path == "/health":
+            if ENGINE is None:
+                return self._json(503, {"status": "loading", "loaded": False})
+            return self._json(200, {"status": "ok", "loaded": True, "busy": QUEUE.busy, "waiting": QUEUE.waiting()})
+        if not self._allowed():
+            return None
+        if path in ("/v1/models", "/models"):
+            return self._json(200, {"object": "list", "data": [{"id": ARGS.alias, "object": "model", "created": 0,
+                                                                 "owned_by": "solo-p100"}]})
+        if path == "/stats":  # cumulative decode steps, drafted, accepted, emitted tokens
+            if ENGINE is None:
+                return self._fail(503, "The model is still loading.", "server_error", "model_loading")
             s = ENGINE.stats()
             v = ENGINE.vram()
             return self._json(200, {"steps": s[0], "drafted": s[1], "accepted": s[2], "emitted": s[3],
                                     "n_ctx": ENGINE.n_ctx, "batch": ENGINE.n_batch,
                                     "vram_free": v[0], "vram_free_at_start": v[1]})
-        if self.path.startswith("/health"):
-            return self._json(200, {"status": "ok", "loaded": True})
-        if self.path.startswith("/v1/models") or self.path.startswith("/models"):
-            return self._json(200, {"object": "list", "data": [{"id": ARGS.alias, "object": "model",
-                                                                 "owned_by": "solo-p100"}]})
-        return self._json(404, {"error": "not found"})
+        return self._fail(404, f"There is nothing at {path or '/'}.", what="not_found")
 
     def do_POST(self):
-        n = int(self.headers.get("Content-Length", 0))
+        if not self._allowed():
+            return None
         try:
-            p = json.loads(self.rfile.read(n) or b"{}")
-        except Exception:
-            return self._json(400, {"error": "bad json"})
+            n = int(self.headers["Content-Length"])
+            if not 0 <= n <= 1 << 28:
+                raise ValueError
+        except (TypeError, ValueError):
+            self.close_connection = True
+            return self._fail(411, "The request needs a valid Content-Length header.")
         try:
-            if self.path.startswith("/v1/chat/completions") or self.path.startswith("/chat/completions"):
-                ids, in_think = chat_prompt(p)
-                p["_in_think"] = in_think
-                return self.respond(p, ids, chat=True)
-            if self.path.startswith("/v1/completions") or self.path.startswith("/completion"):
-                prompt = p.get("prompt", "")
-                ids = TOK.encode(prompt, add_special_tokens=False).ids
-                return self.respond(p, ids, chat=False)
+            body = self.rfile.read(n)
+            try:
+                p = json.loads(body or b"{}")
+            except (ValueError, RecursionError) as e:
+                return self._fail(400, f"The request body is not valid JSON: {e}", what="invalid_json")
+            if not isinstance(p, dict):
+                return self._fail(400, "The request body must be a JSON object.", what="invalid_json")
+            p = {k: v for k, v in p.items() if not k.startswith("_")}
+            path = self.path.split("?")[0].rstrip("/")
+            chat = path in ("/v1/chat/completions", "/chat/completions")
+            if not chat and path not in ("/v1/completions", "/completions", "/completion"):
+                return self._fail(404, f"There is nothing at {path or '/'}.", what="not_found")
+            if ENGINE is None:
+                return self._fail(503, "The model is still loading; try again in a moment.", "server_error", "model_loading")
+            if QUEUE.closed:
+                return self._fail(503, "The server is stopping.", "server_error", "stopping")
+            check_fields(p)
+            if chat:
+                ids, p["_in_think"], tools, choice = chat_prompt(p)
+                return self.respond(p, ids, True, tools, choice)
+            if not isinstance(p.get("prompt", ""), str):
+                raise RequestError("prompt: must be a string")
+            return self.respond(p, TOK.encode(p.get("prompt", ""), add_special_tokens=False).ids, False)
         except RequestError as e:
-            self.log_message("400: %s", e)
-            return self._json(400, {"error": {"message": str(e), "type": "invalid_request_error", "code": e.code}})
-        except (BrokenPipeError, ConnectionResetError):
+            return self._fail(400, str(e), what=e.code)
+        except (serving.Gone, BrokenPipeError, ConnectionResetError, TimeoutError):
             self.close_connection = True
             return self.log_message("the client closed the connection")
         except Exception as e:  # noqa
             import traceback
             traceback.print_exc()
-            return self._json(500, {"error": {"message": str(e), "type": "server_error"}})
-        return self._json(404, {"error": "not found"})
+            return self._json(500, serving.error(str(e), "server_error"))
 
-    def respond(self, p, ids, chat):
+    def respond(self, p, ids, chat, tools=None, choice="auto"):
         rid = ("chatcmpl-" if chat else "cmpl-") + uuid.uuid4().hex[:24]
         created = int(time.time())
         check_length(ids)  # before any byte of a stream is sent
         loop_settings(p)
-        if p.get("stream"):
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("Transfer-Encoding", "chunked")
-            self.end_headers()
+        stream = bool(p.get("stream"))
+        base = {"id": rid, "object": ("chat.completion.chunk" if chat else "text_completion") if stream else
+                ("chat.completion" if chat else "text_completion"), "created": created, "model": ARGS.alias}
+        client = serving.Client(self, stream)
 
-            def send(obj):
-                data = ("data: " + json.dumps(obj) + "\n\n").encode()
-                self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
-                self.wfile.flush()
+        def chunk(delta, finish=None):
+            return dict(base, choices=[{"index": 0, "delta": delta, "finish_reason": finish} if chat else
+                                       {"index": 0, "text": delta, "finish_reason": finish}])
 
-            def on_text(kind, txt):
-                if chat:
-                    delta = {"reasoning_content": txt} if kind == "reasoning" else {"content": txt}
-                    send({"id": rid, "object": "chat.completion.chunk", "created": created, "model": ARGS.alias,
-                          "choices": [{"index": 0, "delta": delta, "finish_reason": None}]})
-                else:
-                    send({"id": rid, "object": "text_completion", "created": created, "model": ARGS.alias,
-                          "choices": [{"index": 0, "text": txt, "finish_reason": None}]})
+        def emit(kind, *v):
+            if kind == "call":
+                client.send(chunk({"tool_calls": [dict(v[1], index=v[0])]}))
+            elif v[0]:
+                client.send(chunk({"reasoning_content" if kind == "reasoning" else "content": v[0]} if chat else v[0]))
 
-            if chat:
-                send({"id": rid, "object": "chat.completion.chunk", "created": created, "model": ARGS.alias,
-                      "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}]})
+        def progress(t0):
+            """return_progress, as llama-server has it: chunks with prompt_progress while the prompt is read."""
+            state = {"last": -1, "cache": None, "t": 0.0}
+
+            def get():
+                v = ENGINE.progress()
+                if v is None or v[1] != len(ids) or v[0] == state["last"] or time.time() - state["t"] < 0.9:
+                    return None
+                if state["cache"] is None:
+                    state["cache"] = v[0] if v[0] < v[1] else 0
+                state.update(last=v[0], t=time.time())
+                return dict(chunk({} if chat else ""), prompt_progress={"total": v[1], "cache": state["cache"], "processed": v[0],
+                                                                       "time_ms": round((time.time() - t0) * 1e3)})
+            return get
+
+        one = p.get("parallel_tool_calls") is False
+        forced = chat and (choice == "required" or isinstance(choice, dict))
+        names = [t["function"]["name"] for t in tools] if forced else []
+        if isinstance(choice, dict):
+            names = [choice["name"]]
+            one = one or not choice.get("more")
+        reply = tool_calls.Reply(tools, emit if stream else None, one)
+        if tools:
+            p["_marks"] = MARKS
+        if stream and p.get("return_progress"):
+            p["_progress"] = progress
+        with client:
+            if stream and chat:
+                client.send(chunk({"role": "assistant", "content": ""}))
             try:
-                r = generate(ids, p, on_text)
-            except (BrokenPipeError, ConnectionResetError):
+                r = forced_call(ids, p, reply, client, names) if forced else generate(ids, p, reply.text, client)
+                finish = reply.finish(r["finish"])
+                if forced and not reply.calls and finish != "length":
+                    raise EngineError("tool_choice asked for a tool call, but the model did not write a valid one")
+            except serving.Gone:
                 raise
-            except Exception as e:  # noqa: the headers are out, so the error goes into the stream
+            except Exception as e:  # noqa
+                if not stream:
+                    raise
                 import traceback
-                traceback.print_exc()
-                send({"error": {"message": str(e), "type": "server_error"}})
-                self.wfile.write(b"0\r\n\r\n")
-                self.wfile.flush()
-                return
-            last = {"id": rid, "object": "chat.completion.chunk" if chat else "text_completion", "created": created,
-                    "model": ARGS.alias, "choices": [{"index": 0, "delta": {}, "finish_reason": r["finish"]}]
-                    if chat else [{"index": 0, "text": "", "finish_reason": r["finish"]}],
-                    "usage": {"prompt_tokens": r["n_prompt"], "completion_tokens": r["n_gen"],
-                              "total_tokens": r["n_prompt"] + r["n_gen"]},
-                    "timings": r["timings"]}
+                traceback.print_exc()  # the headers are out, so the error goes into the stream
+                client.send(serving.error(str(e), "server_error"))
+                return client.end()
+            usage = {"prompt_tokens": r["n_prompt"], "completion_tokens": r["n_gen"], "total_tokens": r["n_prompt"] + r["n_gen"],
+                     "prompt_tokens_details": {"cached_tokens": max(0, r["n_prompt"] - r["timings"]["prompt_n"])}}
+            more = {"usage": usage, "timings": r["timings"]}
             if r["loop"]["mode"] != "off":
-                last["loop_detected"] = bool(r["loop"].get("detected"))
-                last["loop_stats"] = r["loop"]
-            send(last)
-            data = b"data: [DONE]\n\n"
-            self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
-            self.wfile.write(b"0\r\n\r\n")
-            self.wfile.flush()
-            return
-        r = generate(ids, p)
-        usage = {"prompt_tokens": r["n_prompt"], "completion_tokens": r["n_gen"],
-                 "total_tokens": r["n_prompt"] + r["n_gen"]}
+                more["loop_detected"] = bool(r["loop"].get("detected"))
+                more["loop_stats"] = r["loop"]
+            if p.get("return_token_ids"):  # generated token ids (draft-vocabulary building)
+                more["token_ids"] = r["ids"]
+            if stream:
+                client.send(dict(chunk({} if chat else "", finish), **more))
+                if (p.get("stream_options") or {}).get("include_usage"):
+                    client.send(dict(base, choices=[], usage=usage))
+                return client.end()
         if chat:
-            msg = {"role": "assistant", "content": r["content"]}
-            if r["reasoning"]:
-                msg["reasoning_content"] = r["reasoning"]
-            body = {"id": rid, "object": "chat.completion", "created": created, "model": ARGS.alias,
-                    "choices": [{"index": 0, "message": msg, "finish_reason": r["finish"]}], "usage": usage,
-                    "timings": r["timings"]}
+            choice = {"index": 0, "message": reply.message(), "finish_reason": finish}
         else:
-            body = {"id": rid, "object": "text_completion", "created": created, "model": ARGS.alias,
-                    "choices": [{"index": 0, "text": r["reasoning"] + r["content"], "finish_reason": r["finish"]}],
-                    "usage": usage, "timings": r["timings"]}
-        if r["loop"]["mode"] != "off":
-            body["loop_detected"] = bool(r["loop"].get("detected"))
-            body["loop_stats"] = r["loop"]
-        if p.get("return_token_ids"):  # generated token ids (draft-vocabulary building)
-            body["token_ids"] = r["ids"]
-        return self._json(200, body)
+            choice = {"index": 0, "text": reply.reasoning + reply.content, "finish_reason": finish}
+        return self._json(200, dict(base, choices=[choice], **more))
+
+
+class Nobody:
+    """The client of a request that comes from no connection."""
+    on_gone = progress = None
+
+    def check(self):
+        pass
+
+    def gone(self):
+        return False
+
+
+NOBODY = Nobody()
+
+
+def stopper(grace):
+    """SIGTERM: new requests are refused, the current answer gets `grace` seconds, then the process ends."""
+    def run():
+        QUEUE.drain(grace)
+        os._exit(0)
+
+    def handle(sig, frame):
+        if QUEUE.closed or ENGINE is None:
+            os._exit(0)
+        threading.Thread(target=run, daemon=True).start()
+    signal.signal(signal.SIGTERM, handle)
+    signal.signal(signal.SIGINT, handle)
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 64
+    address_family = socket.AF_INET
+
+    def __init__(self, addr, handler):
+        if ":" in addr[0]:
+            self.address_family = socket.AF_INET6
+        super().__init__(addr, handler)
 
 
 def main():
     global ARGS, ENGINE, TOK, VOCAB, EOG, TEMPLATE
     ap = argparse.ArgumentParser()
     ap.add_argument("model")
-    ap.add_argument("--host", default="localhost")
+    ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8094)
     ap.add_argument("--ctx", type=int, default=65536, help="context size in tokens (default 65536; 98304 fits too)")
     ap.add_argument("--batch", type=int, default=int(os.environ.get("SOLO_BATCH") or 0),
@@ -528,26 +787,57 @@ def main():
                     help="nudge: end reasoning if the loop persists this many tokens after detection (0: never)")
     ap.add_argument("--no-mtp", action="store_true")
     ap.add_argument("--no-lookup", action="store_true")
+    ap.add_argument("--api-key", default=os.environ.get("NEO_API_KEY", ""),
+                    help="clients must send 'Authorization: Bearer KEY' (better: env NEO_API_KEY, which ps does not show)")
+    ap.add_argument("--no-key-on-network", action="store_true",
+                    help="allow --host with a network address without an API key: anyone who reaches the port can use the server")
+    ap.add_argument("--stop-grace", type=float, default=8, help="seconds the current answer gets when the server is stopped")
     ap.add_argument("--lib", default=os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                                   "../engine/build/libsolo_api.so"))
     ARGS = ap.parse_args()
+    if not serving.is_local(ARGS.host) and not ARGS.api_key and not ARGS.no_key_on_network:
+        sys.exit(f"solo: cannot start: --host {ARGS.host} opens the server to the network, and there is no API key. Set NEO_API_KEY "
+                 "(or --api-key), or add --no-key-on-network if that is really what you want.")
+    stopper(ARGS.stop_grace)
+    try:  # first, so that a taken port shows before the model is loaded; requests get 503 until it is
+        srv = Server((ARGS.host, ARGS.port), Handler)
+    except OSError as e:
+        sys.exit(f"solo: cannot start: cannot listen on {ARGS.host}:{ARGS.port}: {e.strerror}")
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
     kv = read_gguf_kv(ARGS.model)
     TOK, VOCAB, EOG = build_tokenizer(kv)
-    global THINK_END
+    global THINK_END, ENCODE
     THINK_END = TOK.token_to_id("</think>")
+    ENCODE = prompt_encoder(kv)
+    MARKS.update({TOK.token_to_id(t): m for t, m in ((tool_calls.T_OPEN, tool_calls.OPEN), (tool_calls.T_CLOSE, tool_calls.CLOSE))
+                  if TOK.token_to_id(t) is not None})
     TEMPLATE = make_template(kv)
     DEFAULTS["temp"] = float(kv.get("general.sampling.temp", 1.0))
     DEFAULTS["top_p"] = float(kv.get("general.sampling.top_p", 1.0))
     DEFAULTS["top_k"] = int(kv.get("general.sampling.top_k", 0))
-    try:
-        ENGINE = Engine(ARGS.lib, ARGS.model, ARGS.ctx, ARGS.batch, not ARGS.no_mtp, not ARGS.no_lookup)
-    except EngineError as e:
-        sys.exit(f"solo: cannot start: {e}")
-    srv = ThreadingHTTPServer((ARGS.host, ARGS.port), Handler)
-    print(f"Project Neo server on {ARGS.host}:{ARGS.port} (ctx {ENGINE.n_ctx}, batch {ENGINE.n_batch}, "
-          f"effort {ARGS.reasoning_effort})",
+    got = []
+
+    def load():  # not in the main thread, which has to stay free for signals
+        try:
+            got.append(Engine(ARGS.lib, ARGS.model, ARGS.ctx, ARGS.batch, not ARGS.no_mtp, not ARGS.no_lookup))
+        except AttributeError as e:  # a function is missing
+            got.append(f"the engine library belongs to another version ({str(e).split(':')[-1].strip()} is missing). Run ./neo setup, or build "
+                       "it again with engine/build.sh")
+        except (EngineError, OSError) as e:
+            got.append(e)
+    loader = threading.Thread(target=load, daemon=True)
+    loader.start()
+    while loader.is_alive():
+        loader.join(0.5)
+    if not isinstance(got[0], Engine):
+        print(f"solo: cannot start: {got[0]}", file=sys.stderr, flush=True)
+        os._exit(1)
+    ENGINE = got[0]
+    print(f"solo-p100 server on {ARGS.host}:{ARGS.port} (ctx {ENGINE.n_ctx}, batch {ENGINE.n_batch}, effort {ARGS.reasoning_effort})",
           flush=True)
-    srv.serve_forever()
+    while True:
+        th.join(3600)
 
 
 if __name__ == "__main__":
