@@ -10,6 +10,7 @@ usage: solo_server.py MODEL.gguf [--port 8094] [--ctx 65536] [--reasoning-effort
 """
 import argparse
 import ctypes
+import hashlib
 import json
 import os
 import signal
@@ -24,6 +25,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import jinja2
 import jinja2.ext
 import jinja2.nodes
+import pool
 import serving
 import tool_calls
 from tokenizers import AddedToken, Regex, Tokenizer, decoders, models, pre_tokenizers
@@ -129,11 +131,17 @@ CTX_RESERVE = 20  # positions kept free at the end of the context (a draft windo
 
 
 class Engine:
-    def __init__(self, lib, model, ctx, batch, mtp, lookup):
+    def __init__(self, lib, model, ctx, batch, mtp, lookup, device=0, store=None):
         self.L = ctypes.CDLL(lib)
         L = self.L
         L.solo_open.restype = ctypes.c_void_p
         L.solo_open.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        # several cards: a card of its own, and the store every card shares (docs/UNITY-PLAN.md)
+        self.can_share = hasattr(L, "solo_open_dev")
+        if self.can_share:
+            L.solo_open_dev.restype = ctypes.c_void_p
+            L.solo_open_dev.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                        ctypes.c_int, ctypes.c_void_p]
         L.solo_prefill.restype = ctypes.c_int
         L.solo_prefill.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_float,
                                    ctypes.c_int, ctypes.c_float, ctypes.c_float, ctypes.c_ulonglong,
@@ -160,7 +168,19 @@ class Engine:
         L.solo_loop_status.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_long)]
         L.solo_force.restype = ctypes.c_int
         L.solo_force.argtypes = [ctypes.c_void_p, ctypes.c_int]
-        self.h = L.solo_open(model.encode(), ctx, batch, 1 if mtp else 0, 1 if lookup else 0)
+        # several cards (docs/UNITY-PLAN.md); absent in an engine from before 0.5.0
+        self.can_handover = hasattr(L, "solo_conv_export")
+        if self.can_handover:
+            L.solo_set_device.argtypes = [ctypes.c_void_p]
+            L.solo_conv_export.restype = ctypes.c_void_p
+            L.solo_conv_export.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int]
+            L.solo_conv_import.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            L.solo_conv_tokens.argtypes = [ctypes.c_void_p]
+            L.solo_conv_free.argtypes = [ctypes.c_void_p]
+        if self.can_share and (device or store):
+            self.h = L.solo_open_dev(model.encode(), ctx, batch, 1 if mtp else 0, 1 if lookup else 0, device, store)
+        else:
+            self.h = L.solo_open(model.encode(), ctx, batch, 1 if mtp else 0, 1 if lookup else 0)
         if not self.h:
             raise EngineError(L.solo_open_error().decode("utf-8", "replace"))
         self.n_ctx = L.solo_n_ctx(self.h)
@@ -247,10 +267,33 @@ class Engine:
         self.L.solo_stats(self.h, s)
         return list(s)
 
+    # ---- several cards (docs/UNITY-PLAN.md) ---------------------------------------------------
+
+    def set_device(self):
+        """Make this context's card and scratch current for the calling thread. Every request starts with it."""
+        self.L.solo_set_device(self.h)
+
+    def conv_export(self, prompt_ids):
+        """Detach the parked conversation that shares the longest start with this prompt: an opaque handle, or None."""
+        ids = [int(t) for t in prompt_ids]  # the engine matches token ids, not the routing key
+        arr = (ctypes.c_int * max(1, len(ids)))(*ids)
+        return self.L.solo_conv_export(self.h, arr, len(ids)) or None
+
+    def conv_tokens(self, handle):
+        """How many tokens the exported conversation holds (for the log)."""
+        return self.L.solo_conv_tokens(handle)
+
+    def conv_import(self, handle):
+        """Take a handle from conv_export over. False: refused, and the handle is still the caller's to free."""
+        return self.L.solo_conv_import(self.h, handle) == 0
+
+    def conv_free(self, handle):
+        self.L.solo_conv_free(handle)
+
 
 ARGS = None
-ENGINE = None
-QUEUE = serving.Queue()
+POOL = None   # pool.Pool: the cards, one worker each; one card is a pool of one
+WORKER = None  # the only worker, for the paths that do not route (a single card)
 ENCODE = None  # rendered template text to ids (tool_calls.PromptEncoder)
 MARKS = {}  # the ids of <tool_call> and </tool_call>: how the tool parser sees them
 TOK = None
@@ -292,11 +335,28 @@ def loop_settings(p):
     return g
 
 
-def check_length(prompt_ids):
-    room = ENGINE.n_ctx - len(prompt_ids) - CTX_RESERVE
+def conversation_key(prompt_ids, sys_end, header=None):
+    """Which conversation a request belongs to, for routing only (docs/UNITY-PLAN.md section 7).
+
+    A harness reuses one system prompt across all its conversations, so hashing from the start would put every one of them
+    on one card. The key is the first 512 tokens after the system prompt, which is the first user turn. It is only a hint:
+    the engine still matches conversations by their longest common token prefix, so a wrong key costs one handover, never a
+    wrong answer. A client that knows its own id can send X-Conversation-Id and that is used instead.
+    """
+    if header:
+        return "id:" + header[:128]
+    start = min(sys_end, len(prompt_ids))
+    part = prompt_ids[start:start + 512]
+    if not part:
+        part = prompt_ids[:512]
+    return hashlib.blake2b(b"".join(t.to_bytes(4, "little") for t in part), digest_size=8).hexdigest()
+
+
+def check_length(prompt_ids, n_ctx):
+    room = n_ctx - len(prompt_ids) - CTX_RESERVE
     if room <= 0:
-        raise RequestError(f"the prompt has {len(prompt_ids)} tokens; the context of {ENGINE.n_ctx} tokens takes at most "
-                           f"{ENGINE.n_ctx - CTX_RESERVE - 1}", "context_length_exceeded")
+        raise RequestError(f"the prompt has {len(prompt_ids)} tokens; the context of {n_ctx} tokens takes at most "
+                           f"{n_ctx - CTX_RESERVE - 1}", "context_length_exceeded")
     if not prompt_ids:
         raise RequestError("the prompt is empty")
     return room
@@ -316,10 +376,12 @@ def detok(ids, marks):
     return "".join(out) + (TOK.decode(run, skip_special_tokens=False) if run else "")
 
 
-def generate(prompt_ids, p, on_text=None, client=None):
-    """Runs one request. on_text(kind, text) takes the 'reasoning'/'content' pieces and may return True to stop. client: a
-    serving.Client; when it leaves, the request ends with serving.Gone. Returns the result dict."""
+def generate(prompt_ids, p, on_text=None, client=None, worker=None):
+    """Runs one request on `worker`'s card (the pool's choice; None: the only card). on_text(kind, text) takes the
+    'reasoning'/'content' pieces and may return True to stop. client: a serving.Client; when it leaves, the request ends
+    with serving.Gone. Returns the result dict."""
     client = client or NOBODY
+    ENGINE = (worker.engine if worker is not None else WORKER.engine)
     max_tokens = int(p.get("max_tokens") or p.get("max_completion_tokens") or p.get("n_predict") or 1 << 30)
     temp = float(p["temperature"]) if p.get("temperature") is not None else DEFAULTS["temp"]
     top_p = float(p["top_p"]) if p.get("top_p") is not None else DEFAULTS["top_p"]
@@ -336,11 +398,12 @@ def generate(prompt_ids, p, on_text=None, client=None):
     marks = {**(p.get("_marks") or {}), **({THINK_END: tool_calls.THINK} if in_think else {})}
     for t, m in tool_calls.MARKED.items():
         stops = stops + [s.replace(t, m) for s in stops if t in s]
-    max_tokens = min(max_tokens, check_length(prompt_ids))
+    max_tokens = min(max_tokens, check_length(prompt_ids, ENGINE.n_ctx))
     lg = loop_settings(p)
     lmode = lg["mode"]
     loop_info = {"mode": lmode, "action": None, "action_token": None}
-    with QUEUE.turn(client):
+    with (worker.queue if worker is not None else WORKER.queue).turn(client):
+        ENGINE.set_device()
         ENGINE.cancel(False)
         ENGINE.L.solo_draft(ENGINE.h, 0 if p.get("draft") is False else 1)  # "draft": false: one token per step
         ENGINE.L.solo_sys_end(ENGINE.h, int(p.get("_sys_end") or 0))
@@ -545,7 +608,7 @@ def merge(a, b, prompt_n):
     return b
 
 
-def pick_tool(ids, p, names, client):
+def pick_tool(ids, p, names, client, worker=None):
     """tool_choice 'required' with several tools: the model starts to write a tool's name, and the tool is the one whose name
     shares the longest beginning with it (the model nearly always writes a name that exists)."""
     got = [""]
@@ -553,17 +616,17 @@ def pick_tool(ids, p, names, client):
     def text(kind, t):
         got[0] += t
         return ">" in got[0] or "\n" in got[0] or not any(n.startswith(got[0]) for n in names)
-    r = generate(ids, dict(p, _in_think=False, _marks=None, _progress=None, max_tokens=48), text, client)
+    r = generate(ids, dict(p, _in_think=False, _marks=None, _progress=None, max_tokens=48), text, client, worker)
     wrote = got[0].split(">")[0].strip()
     return (wrote if wrote in names else max(names, key=lambda n: len(os.path.commonprefix([n, wrote])))), r
 
 
-def forced_call(ids, p, reply, client, names):
+def forced_call(ids, p, reply, client, names, worker=None):
     """tool_choice 'required' or a named tool: the model thinks as it likes, and its answer then starts with the opening of a
     call to one of the named tools, written by the server. The model fills in the rest."""
     n, parts = len(ids), []
     if p["_in_think"]:
-        a = generate(ids, dict(p, _ends={THINK_END}), reply.text, client)
+        a = generate(ids, dict(p, _ends={THINK_END}), reply.text, client, worker)
         if a["finish"] != "mark":
             return a
         parts.append(a)
@@ -579,7 +642,7 @@ def forced_call(ids, p, reply, client, names):
     limit = p.get("max_tokens") or p.get("max_completion_tokens") or p.get("n_predict")
     if limit:
         q.update(max_tokens=max(1, int(limit) - (parts[0]["n_gen"] if p["_in_think"] else 0)))
-    r = generate(ids + opening + TOK.encode(start, add_special_tokens=False).ids, q, reply.text, client)
+    r = generate(ids + opening + TOK.encode(start, add_special_tokens=False).ids, q, reply.text, client, worker)
     for a in reversed(parts):
         r = merge(a, r, n)
     return dict(r, n_prompt=n)
@@ -631,23 +694,27 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split("?")[0].rstrip("/")
         if path == "/health":
-            if ENGINE is None:
+            if not ready():
                 return self._json(503, {"status": "loading", "loaded": False})
-            return self._json(200, {"status": "ok", "loaded": True, "busy": QUEUE.busy, "waiting": QUEUE.waiting()})
+            return self._json(200, {"status": "ok", "loaded": True, "busy": POOL.busy, "waiting": POOL.waiting()})
         if not self._allowed():
             return None
         if path in ("/v1/models", "/models"):
             return self._json(200, {"object": "list", "data": [{"id": ARGS.alias, "object": "model", "created": 0,
                                                                  "owned_by": "solo-p100"}]})
         if path == "/stats":  # cumulative decode steps, drafted, accepted, emitted tokens
-            if ENGINE is None:
+            if not ready():
                 return self._fail(503, "The model is still loading.", "server_error", "model_loading")
-            s = ENGINE.stats()
-            v = ENGINE.vram()
+            # the first card's counters, as before, plus every card's own line (docs/UNITY-PLAN.md)
+            w = POOL.workers[0]
+            e = w.engine
+            s = e.stats()
+            v = e.vram()
             return self._json(200, {"steps": s[0], "drafted": s[1], "accepted": s[2], "emitted": s[3],
-                                    "n_ctx": ENGINE.n_ctx, "batch": ENGINE.n_batch,
-                                    "vram_free": v[0], "vram_free_at_start": v[1], "kv_stream": ENGINE.kv(),
-                                    "conversations": ENGINE.parked(), "storage": ENGINE.stored()})
+                                    "n_ctx": e.n_ctx, "batch": e.n_batch,
+                                    "vram_free": v[0], "vram_free_at_start": v[1], "kv_stream": e.kv(),
+                                    "conversations": e.parked(), "storage": e.stored(),
+                                    "cards": POOL.stats()})
         return self._fail(404, f"There is nothing at {path or '/'}.", what="not_found")
 
     def do_POST(self):
@@ -673,17 +740,21 @@ class Handler(BaseHTTPRequestHandler):
             chat = path in ("/v1/chat/completions", "/chat/completions")
             if not chat and path not in ("/v1/completions", "/completions", "/completion"):
                 return self._fail(404, f"There is nothing at {path or '/'}.", what="not_found")
-            if ENGINE is None:
+            if not ready():
                 return self._fail(503, "The model is still loading; try again in a moment.", "server_error", "model_loading")
-            if QUEUE.closed:
+            if POOL.closed:
                 return self._fail(503, "The server is stopping.", "server_error", "stopping")
             check_fields(p)
+            key = None
             if chat:
                 ids, p["_in_think"], tools, choice = chat_prompt(p)
-                return self.respond(p, ids, True, tools, choice)
+                key = conversation_key(ids, p.get("_sys_end") or 0, self.headers.get("X-Conversation-Id"))
+                return self.respond(p, ids, True, tools, choice, key)
             if not isinstance(p.get("prompt", ""), str):
                 raise RequestError("prompt: must be a string")
-            return self.respond(p, TOK.encode(p.get("prompt", ""), add_special_tokens=False).ids, False)
+            ids = TOK.encode(p.get("prompt", ""), add_special_tokens=False).ids
+            key = conversation_key(ids, 0, self.headers.get("X-Conversation-Id"))
+            return self.respond(p, ids, False, key=key)
         except RequestError as e:
             return self._fail(400, str(e), what=e.code)
         except (serving.Gone, BrokenPipeError, ConnectionResetError, TimeoutError):
@@ -694,10 +765,10 @@ class Handler(BaseHTTPRequestHandler):
             traceback.print_exc()
             return self._json(500, serving.error(str(e), "server_error"))
 
-    def respond(self, p, ids, chat, tools=None, choice="auto"):
+    def respond(self, p, ids, chat, tools=None, choice="auto", key=None):
         rid = ("chatcmpl-" if chat else "cmpl-") + uuid.uuid4().hex[:24]
         created = int(time.time())
-        check_length(ids)  # before any byte of a stream is sent
+        check_length(ids, POOL.workers[0].engine.n_ctx)  # before any byte of a stream is sent
         loop_settings(p)
         stream = bool(p.get("stream"))
         base = {"id": rid, "object": ("chat.completion.chunk" if chat else "text_completion") if stream else
@@ -719,7 +790,7 @@ class Handler(BaseHTTPRequestHandler):
             state = {"last": -1, "cache": None, "t": 0.0}
 
             def get():
-                v = ENGINE.progress()
+                v = (worker.engine if worker is not None else WORKER.engine).progress()
                 if v is None or v[1] != len(ids) or v[0] == state["last"] or time.time() - state["t"] < 0.9:
                     return None
                 if state["cache"] is None:
@@ -740,11 +811,11 @@ class Handler(BaseHTTPRequestHandler):
             p["_marks"] = MARKS
         if stream and p.get("return_progress"):
             p["_progress"] = progress
-        with client:
+        with client, POOL.turn(key or "", client, ids) as worker:
             if stream and chat:
                 client.send(chunk({"role": "assistant", "content": ""}))
             try:
-                r = forced_call(ids, p, reply, client, names) if forced else generate(ids, p, reply.text, client)
+                r = forced_call(ids, p, reply, client, names, worker) if forced else generate(ids, p, reply.text, client, worker)
                 finish = reply.finish(r["finish"])
                 if forced and not reply.calls and finish != "length":
                     raise EngineError("tool_choice asked for a tool call, but the model did not write a valid one")
@@ -794,15 +865,16 @@ NOBODY = Nobody()
 def stopper(grace):
     """SIGTERM: new requests are refused, the current answer gets `grace` seconds, then the process ends."""
     def run():
-        QUEUE.drain(grace)
+        POOL.drain(grace)
         try:
-            if ENGINE.stored():  # parked conversations survive a restart when storage is on
-                ENGINE.close()
+            for w in POOL.workers:
+                if w.engine is not None and w.engine.stored():  # parked conversations survive a restart when storage is on
+                    w.engine.close()
         finally:
             os._exit(0)
 
     def handle(sig, frame):
-        if QUEUE.closed or ENGINE is None:
+        if POOL is None or POOL.closed:
             os._exit(0)
         threading.Thread(target=run, daemon=True).start()
     signal.signal(signal.SIGTERM, handle)
@@ -820,8 +892,74 @@ class Server(ThreadingHTTPServer):
         super().__init__(addr, handler)
 
 
-def main():
-    global ARGS, ENGINE, TOK, VOCAB, EOG, TEMPLATE
+def ready():
+    """Whether every card has its model (before that, requests get 503)."""
+    return POOL is not None and POOL.loaded()
+
+
+def conf_gpu():
+    """The card this process was given, as nvidia-smi numbers it (CUDA_VISIBLE_DEVICES is set by the launcher)."""
+    v = os.environ.get("CUDA_VISIBLE_DEVICES", "0").split(",")[0].strip()
+    return int(v) if v.isdigit() else 0
+
+
+def make_store(cards, args):
+    """The one conversation store every card shares, or None for one card (which makes its own).
+
+    The slab sizes come from the model file, not from a loaded model: the store has to exist before the first card loads
+    (engine/src/model.h, Model::store_sizes). The model checks them again when it attaches, so a disagreement fails at load.
+    """
+    if len(cards) < 2:
+        return None
+    L = ctypes.CDLL(args.lib)
+    if not hasattr(L, "solo_store_sizes"):
+        raise EngineError("this engine library cannot share a conversation store between cards (it is older than 0.5.0); "
+                          "run ./neo setup, or build it again with engine/build.sh")
+    L.solo_store_sizes.restype = ctypes.c_int
+    L.solo_store_sizes.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.POINTER(ctypes.c_long)]
+    L.solo_store_new.restype = ctypes.c_void_p
+    L.solo_store_new.argtypes = [ctypes.c_long, ctypes.c_long]
+    L.solo_store_budget.argtypes = [ctypes.c_void_p, ctypes.c_long]
+    L.solo_open_error.restype = ctypes.c_char_p
+    s = (ctypes.c_long * 3)()
+    if L.solo_store_sizes(args.model.encode(), 0 if args.no_mtp else 1, s) != 0:
+        raise EngineError(L.solo_open_error().decode("utf-8", "replace"))
+    store = L.solo_store_new(s[0], s[1])
+    if not store:
+        raise EngineError("cannot make the shared conversation store")
+    budget = park_budget()
+    L.solo_store_budget(store, budget)
+    print(f"solo: one conversation store for {len(cards)} cards: pages of {s[0] / 1048576:.1f} MiB, snapshots of "
+          f"{s[1] / 1048576:.1f} MiB, up to {budget / 1e9:.1f} GB", flush=True)
+    return store
+
+
+def park_budget():
+    """System memory for parked conversations, one budget for all cards (the same rule as one card, engine/src/api.cpp).
+    SOLO_PARK_GB overrides it; 0 turns parking off, and with it handover between cards."""
+    GB = 1e9
+    v = os.environ.get("SOLO_PARK_GB")
+    if v:
+        return max(0, int(float(v) * GB))
+    table = 2 if os.environ.get("SOLO_NGRAM") == "ssd" else 43
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    free = int(line.split()[1]) * 1024
+                    break
+            else:
+                return 0
+    except OSError:
+        return 0
+    b = max(0.0, (free / GB - table - 8) / 2)
+    return int(b * GB) if b >= 2 else 0
+
+
+def main(gpus=None):
+    """Serve. gpus: the cards to use (None: the one this process was given, as 0.4.0 did). Several cards share one
+    conversation store and one port (docs/UNITY-PLAN.md); multi_gpu_server.py passes the list."""
+    global ARGS, POOL, WORKER, TOK, VOCAB, EOG, TEMPLATE
     ap = argparse.ArgumentParser()
     ap.add_argument("model")
     ap.add_argument("--host", default="127.0.0.1")
@@ -869,26 +1007,33 @@ def main():
     DEFAULTS["temp"] = float(kv.get("general.sampling.temp", 1.0))
     DEFAULTS["top_p"] = float(kv.get("general.sampling.top_p", 1.0))
     DEFAULTS["top_k"] = int(kv.get("general.sampling.top_k", 0))
-    got = []
+    cards = list(gpus) if gpus else [conf_gpu()]
+    store = make_store(cards, ARGS)  # one store for every card, so a conversation can move between them
+    got = [None] * len(cards)
 
-    def load():  # not in the main thread, which has to stay free for signals
+    def load(i):  # not in the main thread, which has to stay free for signals
         try:
-            got.append(Engine(ARGS.lib, ARGS.model, ARGS.ctx, ARGS.batch, not ARGS.no_mtp, not ARGS.no_lookup))
+            got[i] = Engine(ARGS.lib, ARGS.model, ARGS.ctx, ARGS.batch, not ARGS.no_mtp, not ARGS.no_lookup,
+                            device=cards[i], store=store)
         except AttributeError as e:  # a function is missing
-            got.append(f"the engine library belongs to another version ({str(e).split(':')[-1].strip()} is missing). Run ./neo setup, or build "
-                       "it again with engine/build.sh")
+            got[i] = f"the engine library belongs to another version ({str(e).split(':')[-1].strip()} is missing). Run ./neo setup, or build "                      "it again with engine/build.sh"
         except (EngineError, OSError) as e:
-            got.append(e)
-    loader = threading.Thread(target=load, daemon=True)
-    loader.start()
-    while loader.is_alive():
-        loader.join(0.5)
-    if not isinstance(got[0], Engine):
-        print(f"solo: cannot start: {got[0]}", file=sys.stderr, flush=True)
-        os._exit(1)
-    ENGINE = got[0]
-    print(f"solo-p100 server on {ARGS.host}:{ARGS.port} (ctx {ENGINE.n_ctx}, batch {ENGINE.n_batch}, effort {ARGS.reasoning_effort})",
-          flush=True)
+            got[i] = e
+    # one card after another: the engine loads one model at a time (api.cpp), and the log stays readable
+    for i in range(len(cards)):
+        loader = threading.Thread(target=load, args=(i,), daemon=True)
+        loader.start()
+        while loader.is_alive():
+            loader.join(0.5)
+        if not isinstance(got[i], Engine):
+            # a half-working pool would silently halve the throughput: name the card and stop
+            print(f"solo: cannot start: card {cards[i]}: {got[i]}", file=sys.stderr, flush=True)
+            os._exit(1)
+    workers = [pool.Worker(i, cards[i], got[i]) for i in range(len(cards))]
+    POOL = pool.Pool(workers, store)
+    WORKER = workers[0]  # the paths that do not route (one card)
+    print(f"solo-p100 server on {ARGS.host}:{ARGS.port} (ctx {WORKER.engine.n_ctx}, batch {WORKER.engine.n_batch}, "
+          f"effort {ARGS.reasoning_effort})", flush=True)
     while True:
         th.join(3600)
 

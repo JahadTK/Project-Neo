@@ -36,6 +36,7 @@ class LocalStore : public SlabStore {
     std::vector<Slab> slabs_;
     mutable std::mutex mu_;  // the storage writer gives slabs back from its own thread
     std::vector<int> free_[2];
+    std::function<bool(size_t)> reclaim_;  // see pages.h: makes room when this worker's own evictions are not enough
 
 public:
     LocalStore(size_t page_bytes, size_t snap_bytes, size_t budget) : budget_(budget) {
@@ -116,6 +117,19 @@ public:
     size_t budget() const override { return budget_; }
     void set_budget(size_t b) override { budget_ = b; }
     double pin_seconds() const override { return pin_s_; }
+    void set_reclaim(std::function<bool(size_t)> f) override {
+        std::lock_guard<std::mutex> l(mu_);
+        reclaim_ = std::move(f);
+    }
+    bool reclaim(size_t target) override {
+        std::function<bool(size_t)> f;
+        {
+            std::lock_guard<std::mutex> l(mu_);
+            f = reclaim_;
+        }
+        // called without the store's lock: the hook evicts conversations, which give slabs back through unref()
+        return f && f(target);
+    }
 };
 
 }  // namespace

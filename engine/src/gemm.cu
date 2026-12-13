@@ -3,6 +3,7 @@
 // every thread accumulates a 4x4 sub-tile in fp32.
 #include "gemm.h"
 #include "mem.h"
+#include "scratch.h"
 #include "dequant.cuh"
 #include "dot.cuh"
 #include "util.h"
@@ -614,31 +615,33 @@ __global__ void k_gh_check(const uint8_t* __restrict__ W, size_t rb, long nrows,
     }
 }
 
-// half2 test path: scratch for the prepared activations, sized at gemm_init (max_T tokens)
-__half* g_xh = nullptr;
-float *g_xsinv = nullptr, *g_xs16 = nullptr;
-size_t g_xh_cap = 0;  // values
+// half2 test path: scratch for the prepared activations, sized at gemm_init (max_T tokens). In the model's Scratch (scratch.h).
+#define g_xh (scratch().xh)
+#define g_xsinv (scratch().xsinv)
+#define g_xs16 (scratch().xs16)
+#define g_xh_cap (scratch().xh_cap)
 int g_h2 = -1;
 int g_gn = env_int("SOLO_GEMM_N", 1);  // k-paired half2 GEMM (gemmn.cuh); 0 = k_gemmH
 
 template <int T>
 void launchH(const DW& W, const int* xrow, float* Y, int ldy, const int* yrow, const GTile* tiles, const int* ntiles,
              int max_tiles, int mode, int bt, cudaStream_t st, int ks, float* part, size_t pstride) {
+    Scratch& S = scratch();  // one thread-local lookup per call, not per use
     if constexpr (gh_type<T>()) {
         dim3 grid((unsigned)((W.M + 127) / 128), (unsigned)max_tiles, (unsigned)ks);
         if (g_gn) {
-            launchN<T>(W, g_xh, g_xsinv, g_xs16, xrow, Y, ldy, yrow, tiles, ntiles, max_tiles, mode, bt, st, ks, part, pstride);
+            launchN<T>(W, S.xh, S.xsinv, S.xs16, xrow, Y, ldy, yrow, tiles, ntiles, max_tiles, mode, bt, st, ks, part, pstride);
             return;
         }
         if (bt == 32)
-            k_gemmH<T, 128, 32, 4, 4><<<grid, 256, 0, st>>>(W.d, W.row_bytes, W.expert_bytes(), (int)W.K, (int)W.M, g_xh,
-                                                           g_xsinv, g_xs16, xrow, Y, ldy, yrow, tiles, ntiles, mode, part, pstride);
+            k_gemmH<T, 128, 32, 4, 4><<<grid, 256, 0, st>>>(W.d, W.row_bytes, W.expert_bytes(), (int)W.K, (int)W.M, S.xh,
+                                                           S.xsinv, S.xs16, xrow, Y, ldy, yrow, tiles, ntiles, mode, part, pstride);
         else if (bt == 16)
-            k_gemmH<T, 128, 16, 4, 2><<<grid, 256, 0, st>>>(W.d, W.row_bytes, W.expert_bytes(), (int)W.K, (int)W.M, g_xh,
-                                                           g_xsinv, g_xs16, xrow, Y, ldy, yrow, tiles, ntiles, mode, part, pstride);
+            k_gemmH<T, 128, 16, 4, 2><<<grid, 256, 0, st>>>(W.d, W.row_bytes, W.expert_bytes(), (int)W.K, (int)W.M, S.xh,
+                                                           S.xsinv, S.xs16, xrow, Y, ldy, yrow, tiles, ntiles, mode, part, pstride);
         else
-            k_gemmH<T, 128, 64, 8, 4><<<grid, 256, 0, st>>>(W.d, W.row_bytes, W.expert_bytes(), (int)W.K, (int)W.M, g_xh,
-                                                           g_xsinv, g_xs16, xrow, Y, ldy, yrow, tiles, ntiles, mode, part, pstride);
+            k_gemmH<T, 128, 64, 8, 4><<<grid, 256, 0, st>>>(W.d, W.row_bytes, W.expert_bytes(), (int)W.K, (int)W.M, S.xh,
+                                                           S.xsinv, S.xs16, xrow, Y, ldy, yrow, tiles, ntiles, mode, part, pstride);
     }
 }
 template <int T> void gh_ok(bool& ok) { ok = gh_type<T>(); }
@@ -814,13 +817,6 @@ __global__ void k_moe_combine(const float* __restrict__ yp, const float* __restr
     moe[(size_t)t * n_embd + i] = acc;
 }
 
-struct DenseTiles {
-    GTile* tiles = nullptr;
-    int* n = nullptr;
-    int cap = 0;
-};
-DenseTiles g_dense;
-
 }  // namespace
 
 #define SOLO_TYPE_SWITCH(t, F, ...)                                                              \
@@ -856,19 +852,20 @@ DenseTiles g_dense;
 void gemm_tiles(const DW& W, const float* X, int ldx, const int* xrow, float* Y, int ldy, const int* yrow,
                 const GTile* tiles, const int* ntiles_dev, int max_tiles, int mode, cudaStream_t st, int bt, int ks,
                 float* part, size_t pstride, int xrows, bool prep) {
+    Scratch& S = scratch();
     if (W.K % 64) throw std::runtime_error("gemm: K must be a multiple of 64");
     if (max_tiles <= 0) return;
     static const int v = env_int("SOLO_GEMM_V", 2);
     if (g_h2 < 0) g_h2 = env_int("SOLO_GEMM_H2", 1);
     bool hok = false;
-    if (g_h2 && v != 1 && xrows > 0 && W.K % 256 == 0 && g_xh && (size_t)xrows * W.K <= g_xh_cap) {
+    if (g_h2 && v != 1 && xrows > 0 && W.K % 256 == 0 && S.xh && (size_t)xrows * W.K <= S.xh_cap) {
         SOLO_TYPE_SWITCH(W.type, gh_ok, hok);
     }
     if (hok) {
         const long warps = (long)xrows * (W.K / 256);
-        if (prep) k_xprep<<<(unsigned)((warps + 7) / 8), 256, 0, st>>>(X, ldx, xrows, (int)W.K, g_xh, g_xsinv, g_xs16);
+        if (prep) k_xprep<<<(unsigned)((warps + 7) / 8), 256, 0, st>>>(X, ldx, xrows, (int)W.K, S.xh, S.xsinv, S.xs16);
         if (bt == 8 && gemm_small_ok(W) && xrow && yrow && !mode && ks == 1) {
-            gemm_small_launch(W, g_xh, g_xsinv, xrow, Y, ldy, yrow, tiles, ntiles_dev, max_tiles, st);
+            gemm_small_launch(W, S.xh, S.xsinv, xrow, Y, ldy, yrow, tiles, ntiles_dev, max_tiles, st);
             CK(cudaGetLastError());
             return;
         }
@@ -892,16 +889,21 @@ __global__ void k_ksum(const float* __restrict__ part, size_t pstride, int ks, f
     float* d = Y + (size_t)t * ldy + m;
     *d = mode ? *d + s : s;
 }
-float* g_kpart = nullptr;
 constexpr size_t KPART_N = (size_t)8 << 20;
 }  // namespace
 
+// the split-K sums of the prompt GEMM, in the model's Scratch. The model may lend its own buffer (pend_x) instead, which
+// it owns and frees itself, so the destructor must not free that one.
+#define g_kpart (scratch().kpart_borrowed ? scratch().kpart_borrowed : scratch().kpart)
+
 // most rows of X one half2 GEMM call can prepare (a multiple of 64)
 int gemm_row_cap(const DW& W) {
-    return g_xh_cap ? std::max<int>(64, (int)(g_xh_cap / W.K) / 64 * 64) : 1 << 30;
+    const size_t cap = scratch().xh_cap;
+    return cap ? std::max<int>(64, (int)(cap / W.K) / 64 * 64) : 1 << 30;
 }
 
 void gemm(const DW& W, const float* X, float* Y, int T, int ldy, int mode, cudaStream_t st) {
+    Scratch& S = scratch();
     // matrices of few rows get 16-token tiles, and K split in parts of 1024 (deterministic partial sums)
     static const int gn_sm = env_int("SOLO_GN_SM", 32);  // tile width of the matrices with few rows (shared expert)
     int bt = (W.M < 1024 && W.K < 4096) ? (g_gn && g_h2 ? gn_sm : 16) : 64;
@@ -929,20 +931,20 @@ void gemm(const DW& W, const float* X, float* Y, int T, int ldy, int mode, cudaS
     }
     const size_t pstride = (size_t)T * ldy;
     if (ks > 1) {
-        if (!g_kpart) g_kpart = (float*)gpu_alloc(KPART_N * 4, "split-K sums");
+        if (!S.kpart) S.kpart = (float*)gpu_alloc(KPART_N * 4, "split-K sums");
         if ((size_t)ks * pstride > KPART_N) ks = std::max<int>(1, (int)(KPART_N / pstride));
     }
     const int n = (T + bt - 1) / bt;
-    if (n > g_dense.cap) {
-        if (g_dense.tiles) gpu_free(g_dense.tiles);
-        if (g_dense.n) gpu_free(g_dense.n);
-        g_dense.cap = std::max(n, 64);
-        g_dense.tiles = (GTile*)gpu_alloc(g_dense.cap * sizeof(GTile), "dense tiles");
-        g_dense.n = (int*)gpu_alloc(sizeof(int), "dense tiles");
+    if (n > scratch().dense_cap) {
+        if (scratch().dense_tiles) gpu_free(scratch().dense_tiles);
+        if (scratch().dense_n) gpu_free(scratch().dense_n);
+        scratch().dense_cap = std::max(n, 64);
+        scratch().dense_tiles = (GTile*)gpu_alloc(scratch().dense_cap * sizeof(GTile), "dense tiles");
+        scratch().dense_n = (int*)gpu_alloc(sizeof(int), "dense tiles");
     }
-    k_dense_tiles<<<(n + 63) / 64, 64, 0, st>>>(g_dense.tiles, g_dense.n, T, bt);
-    gemm_tiles(W, X, (int)W.K, nullptr, Y, ldy, nullptr, g_dense.tiles, g_dense.n, n, mode, st, bt, ks, g_kpart, pstride, T);
-    if (ks > 1) k_ksum<<<dim3((unsigned)((W.M + 255) / 256), (unsigned)T), 256, 0, st>>>(g_kpart, pstride, ks, Y, ldy, (int)W.M, mode);
+    k_dense_tiles<<<(n + 63) / 64, 64, 0, st>>>(scratch().dense_tiles, scratch().dense_n, T, bt);
+    gemm_tiles(W, X, (int)W.K, nullptr, Y, ldy, nullptr, scratch().dense_tiles, scratch().dense_n, n, mode, st, bt, ks, S.kpart, pstride, T);
+    if (ks > 1) k_ksum<<<dim3((unsigned)((W.M + 255) / 256), (unsigned)T), 256, 0, st>>>(S.kpart, pstride, ks, Y, ldy, (int)W.M, mode);
 }
 
 int moe_max_tiles(int T, int n_used, int n_expert, int bt) { return T * n_used / bt + n_expert; }
@@ -983,21 +985,22 @@ size_t gemm_vram(int max_T) {
 // allocate the GEMM's tile list and split-K scratch up front (nothing is allocated later, see mem.h)
 size_t gemm_kpart_bytes() { return KPART_N * 4; }
 void gemm_init(int max_T, void* kpart) {
-    if (kpart) g_kpart = (float*)kpart;
-    if (env_int("SOLO_GEMM_H2", 1) && !g_xh) {
+    Scratch& s = scratch();
+    if (kpart) s.kpart_borrowed = (float*)kpart;
+    if (env_int("SOLO_GEMM_H2", 1) && !s.xh) {
         // largest X: max_T rows of K = 8192 (hc down_inject), or max_T * 8 rows of 512 (expert down)
-        g_xh_cap = (size_t)max_T * 8192;
-        g_xh = (__half*)gpu_alloc(g_xh_cap * sizeof(__half), "fp16 activations");
-        g_xsinv = (float*)gpu_alloc(g_xh_cap / 256 * sizeof(float), "fp16 activations");
-        g_xs16 = (float*)gpu_alloc(g_xh_cap / 16 * sizeof(float), "fp16 activations");
+        s.xh_cap = (size_t)max_T * 8192;
+        s.xh = (__half*)gpu_alloc(s.xh_cap * sizeof(__half), "fp16 activations");
+        s.xsinv = (float*)gpu_alloc(s.xh_cap / 256 * sizeof(float), "fp16 activations");
+        s.xs16 = (float*)gpu_alloc(s.xh_cap / 16 * sizeof(float), "fp16 activations");
         fprintf(stderr, "solo: half2 prompt GEMM on (SOLO_GEMM_H2=0 for fp32): fp16 weights q and activations, 16-term partials\n");
     }
-    if (!g_dense.tiles) {
-        g_dense.cap = 1024;
-        g_dense.tiles = (GTile*)gpu_alloc(g_dense.cap * sizeof(GTile), "dense tiles");
-        g_dense.n = (int*)gpu_alloc(sizeof(int), "dense tiles");
+    if (!s.dense_tiles) {
+        s.dense_cap = 1024;
+        s.dense_tiles = (GTile*)gpu_alloc(s.dense_cap * sizeof(GTile), "dense tiles");
+        s.dense_n = (int*)gpu_alloc(sizeof(int), "dense tiles");
     }
-    if (!g_kpart) g_kpart = (float*)gpu_alloc(KPART_N * 4, "split-K sums");
+    if (!s.kpart && !s.kpart_borrowed) s.kpart = (float*)gpu_alloc(KPART_N * 4, "split-K sums");
 }
 
 // tests: 0 = fp32 GEMM, 1 = half2 GEMM (whichever SOLO_GEMM_N selects)

@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstdint>
 #include <list>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -53,16 +54,42 @@ public:
     Generator(Model& m, const GenOptions& o, int snapshots = 0);
     // Parked conversations: a prompt that does not continue the running sequence parks it, and goes on from the parked conversation that
     // shares the longest start with it, if any. Needs K/V streaming. 0 = off
-    void set_parking(size_t budget_bytes);
+    // set_store_budget false: several cards share one store and the pool sets its one budget (solo_store_budget)
+    void set_parking(size_t budget_bytes, bool set_store_budget = true);
     struct ParkStats { long hits = 0, partial = 0, misses = 0, parked = 0, evicted = 0; double park_ms = 0, resume_ms = 0; };
     ParkStats park_stats;
     struct ConvInfo { int tokens; size_t bytes; double age_s; int snaps; };
     std::vector<ConvInfo> parked_info() const;
     void drop_parked();  // forget all parked conversations, stored ones too
+    // One conversation as the store holds it: its tokens, its pages and snapshots (numbers of the store), its last decided
+    // token. Public because the C API hands it between cards (api.cpp); nothing else outside this class touches it.
+    struct Snap {
+        int pos = -1;   // tokens before it (seq_[0, pos))
+        int slab = -1;  // of the model's store
+        bool turn = false;  // the end of a prompt (the last n_turn_ are kept), else a point of the 32K grid or the system prompt's end
+    };
+    struct Conv {
+        std::vector<int> seq, pages;
+        int last = -1;
+        std::vector<Snap> snaps;
+        double used = 0;
+        std::shared_ptr<DiskConv> file;  // its stored copy, whose first file_pages pages are still right
+        int file_pages = 0;
+    };
+    // Several cards share one store: when it is over budget and this worker has nothing left to evict, the store asks the
+    // pool to make room (pages.h). Returns false when nothing could be given back.
+    bool reclaim(size_t target);
+    // Handover between cards: the parked conversation that shares the longest start with `prompt`, moved out of this list
+    // with its references (the engine's own matching rule, the same one prefill uses). A default Conv when none is parked.
+    Conv export_conv(const std::vector<int>& prompt);
+    void import_conv(Conv& c);  // takes it over; the caller must not use it afterwards
     // conversations that the memory budget pushes out go to files in dir, up to limit bytes (disk.h); fingerprint: everything their bits depend on
     void set_storage(const std::string& dir, size_t limit, const std::string& fingerprint);
+    void set_storage(std::shared_ptr<DiskStore> d);  // one store for several cards (the pool makes it)
     void store_all();    // everything in RAM, the running conversation included, to storage (before the engine ends)
-    std::unique_ptr<DiskStore> disk;
+    // One store for several cards: the pool makes it and gives every worker the same one, so a conversation that spilled to
+    // the drive can be picked up by any card. Empty: this worker makes its own (set_storage below).
+    std::shared_ptr<DiskStore> disk;
     ~Generator();
 
     // Prompt: continues the current sequence if prompt extends it, else starts over. Samples the first token.
@@ -100,25 +127,17 @@ public:
     int reused = 0, restored = -1;  // the last prefill: tokens not read again; the snapshot's position if one was used
 
 private:
-    struct Snap {
-        int pos = -1;   // tokens before it (seq_[0, pos))
-        int slab = -1;  // of the model's store
-        bool turn = false;  // the end of a prompt (the last n_turn_ are kept), else a point of the 32K grid or the system prompt's end
-    };
-    struct Conv {
-        std::vector<int> seq, pages;
-        int last = -1;
-        std::vector<Snap> snaps;
-        double used = 0;
-        std::shared_ptr<DiskConv> file;  // its stored copy, whose first file_pages pages are still right
-        int file_pages = 0;
-    };
     std::shared_ptr<DiskConv> file_;  // of the running sequence
     int file_pages_ = 0;
     std::vector<Snap> snaps_;  // of the running sequence, by position
     int n_turn_ = 0;
     bool parking_ = false;
+    bool set_store_budget_ = true;  // false: the pool owns the one budget of a shared store
     std::list<Conv> parked_;  // least recently used first
+    // Handover between cards reads and moves parked conversations from another thread while this one is mid-prefill on a
+    // different conversation, and prefill mutates the list (park, resume, evict). Held only around list operations, never
+    // around a request. Slabs are refcounted, so a Conv moved out under it stays valid.
+    mutable std::mutex parked_mu_;
     void snapshot(int pos, bool turn);
     void thin(std::vector<Snap>& v, int end);
     void drop_snaps(std::vector<Snap>& v, int above);  // those with pos > above

@@ -3,6 +3,7 @@
 #include "ops.h"
 #include "mem.h"
 #include "gemm.h"
+#include "scratch.h"
 #include "dequant.cuh"
 #include "dot.cuh"
 #include "util.h"
@@ -2827,18 +2828,20 @@ void gdn_fused(const float* qkv, const float* x, const uint16_t* wba, const floa
 }  // namespace solo
 
 namespace solo {
-namespace {
-float* g_hct_part = nullptr;
-unsigned long long* g_hct_bar = nullptr;
-int g_hct_nsm = 0;
-}  // namespace
+// hc tail scratch of the model this thread serves (scratch.h)
+#define g_hct_part (scratch().hct_part)
+#define g_hct_bar (scratch().hct_bar)
+#define g_hct_nsm (scratch().hct_nsm)
 size_t hc_tail_vram() { return gpu_round((size_t)hct::P * 8 * 260 * 4) + gpu_round(8); }
 void hc_tail_init() {
     if (g_hct_part) return;
     g_hct_part = (float*)gpu_alloc((size_t)hct::P * 8 * 260 * 4, "hc scratch");
     g_hct_bar = (unsigned long long*)gpu_alloc(8, "hc scratch");
     CK(cudaMemset(g_hct_bar, 0, 8));
-    CK(cudaDeviceGetAttribute(&g_hct_nsm, cudaDevAttrMultiProcessorCount, 0));
+    // the SM count of this model's card, not of card 0
+    int dev = 0;
+    CK(cudaGetDevice(&dev));
+    CK(cudaDeviceGetAttribute(&g_hct_nsm, cudaDevAttrMultiProcessorCount, dev));
 }
 bool hc_tail(const DW& di, const DW& up, float* res, const float* out, const float* inject_in, const float* nw,
              float* xn, float* mixed, float* inject_out, int mode, int T, int n_embd, float eps, cudaStream_t st) {
@@ -2846,8 +2849,9 @@ bool hc_tail(const DW& di, const DW& up, float* res, const float* out, const flo
         (di.M != 256 && di.M != 260) || up.K != 256 || up.M != 4 * n_embd)
         return false;
     if (!g_hct_part) hc_tail_init();
-    hc_tail_launch(di.d, di.row_bytes, up.d, up.row_bytes, res, out, inject_in, nw, xn, g_hct_part, mixed, inject_out, mode,
-                   (int)di.M, eps, g_hct_bar, T, g_hct_nsm, st);
+    Scratch& S = scratch();  // one thread-local lookup per call, not per use
+    hc_tail_launch(di.d, di.row_bytes, up.d, up.row_bytes, res, out, inject_in, nw, xn, S.hct_part, mixed, inject_out, mode,
+                   (int)di.M, eps, S.hct_bar, T, S.hct_nsm, st);
     CK(cudaGetLastError());
     return true;
 }

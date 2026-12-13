@@ -44,6 +44,7 @@ void Generator::free_conv(Conv& c) {
 }
 
 void Generator::drop_parked() {
+    std::lock_guard<std::mutex> l(parked_mu_);
     for (Conv& c : parked_) free_conv(c);
     parked_.clear();
     if (disk) disk->clear();
@@ -51,10 +52,44 @@ void Generator::drop_parked() {
     file_pages_ = 0;
 }
 
+// Handover between cards: the parked conversation that shares the longest start with `prompt`, moved out of this list with its
+// references. The same matching rule prefill uses, so a conversation that moved is the one the engine would have continued.
+// A start of 64 tokens or less is not that conversation (prefill's own threshold): a handover would cost more than the
+// re-read it saves, and could move the wrong one.
+Generator::Conv Generator::export_conv(const std::vector<int>& prompt) {
+    std::lock_guard<std::mutex> l(parked_mu_);
+    auto common = [&](const std::vector<int>& q) {
+        size_t n = 0;
+        while (n < q.size() && n < prompt.size() && q[n] == prompt[n]) ++n;
+        return n;
+    };
+    auto best = parked_.end();
+    size_t bl = 0;
+    for (auto it = parked_.begin(); it != parked_.end(); ++it) {
+        const size_t l = common(it->seq);
+        if (best == parked_.end() || l > bl) best = it, bl = l;
+    }
+    if (best == parked_.end() || bl <= 64) return {};
+    Conv c = std::move(*best);
+    parked_.erase(best);
+    return c;
+}
+
+void Generator::import_conv(Conv& c) {
+    if (!parking_) throw std::runtime_error("this context cannot park conversations");
+    std::lock_guard<std::mutex> l(parked_mu_);
+    c.used = now_s();
+    parked_.push_back(std::move(c));
+    park_stats.parked++;
+}
+
 void Generator::set_storage(const std::string& dir, size_t limit, const std::string& fp) {
     if (parking_ && limit > 0)
         disk.reset(new DiskStore(*m_.store, dir, limit, fp, m_.store->slab_bytes(SlabStore::PAGE), m_.store->slab_bytes(SlabStore::SNAP)));
 }
+
+// several cards: one store, made once by the pool
+void Generator::set_storage(std::shared_ptr<DiskStore> d) { disk = std::move(d); }
 
 void Generator::evict(Conv& c) {
     park_stats.evicted++;
@@ -80,8 +115,11 @@ void Generator::evict(Conv& c) {
 void Generator::store_all() {
     if (!disk) return;
     park();
-    for (Conv& c : parked_) evict(c);
-    parked_.clear();
+    {
+        std::lock_guard<std::mutex> l(parked_mu_);
+        for (Conv& c : parked_) evict(c);
+        parked_.clear();
+    }
     disk->drain();
 }
 
@@ -90,24 +128,45 @@ size_t Generator::conv_bytes(const Conv& c) const {
 }
 
 std::vector<Generator::ConvInfo> Generator::parked_info() const {
+    std::lock_guard<std::mutex> l(parked_mu_);
     std::vector<ConvInfo> r;
     for (const Conv& c : parked_) r.push_back({(int)c.seq.size(), conv_bytes(c), now_s() - c.used, (int)c.snaps.size()});
     return r;
 }
 
-void Generator::set_parking(size_t budget) {
+void Generator::set_parking(size_t budget, bool set_store_budget) {
     parking_ = budget > 0 && m_.can_park() && n_turn_ > 0;
-    if (parking_) m_.store->set_budget(budget);
+    set_store_budget_ = set_store_budget;
+    if (parking_ && set_store_budget_) m_.store->set_budget(budget);
+}
+
+// The store is over budget and this worker's own parked conversations are gone: the pool evicts from the other workers.
+bool Generator::reclaim(size_t target) {
+    SlabStore& st = *m_.store;
+    while (st.used() > target) {
+        std::lock_guard<std::mutex> l(parked_mu_);
+        if (parked_.empty()) return false;
+        evict(parked_.front());
+        parked_.pop_front();
+    }
+    return true;
 }
 
 int Generator::slab_for(SlabStore::Kind k, bool must) {
     SlabStore& st = *m_.store;
     const size_t n = st.slab_bytes(k);
     auto used = [&] { return st.used() - (disk ? std::min(st.used(), disk->pending_bytes()) : 0); };  // what is being stored is as good as free
-    while (used() + n > st.budget() && !parked_.empty()) {
-        evict(parked_.front());
-        parked_.pop_front();
-    }
+    // several cards share the store: first this worker's own parked conversations, then the pool's hook (pages.h)
+    auto make_room = [&] {
+        while (used() + n > st.budget()) {
+            std::lock_guard<std::mutex> l(parked_mu_);
+            if (parked_.empty()) return;
+            evict(parked_.front());
+            parked_.pop_front();
+        }
+    };
+    make_room();
+    if (used() + n > st.budget() && st.reclaim(st.budget() - n)) make_room();
     if (used() + n > st.budget() && !must) return -1;
     int id = st.get(k, true);
     if (disk && (id < 0 || disk->pending_bytes() > ((size_t)4 << 30))) {  // memory is really short, or the drive does not keep up: wait for it
@@ -188,13 +247,17 @@ bool Generator::park() {
     c.file.swap(file_);
     c.file_pages = file_pages_;
     file_pages_ = 0;
-    parked_.push_back(std::move(c));
-    park_stats.parked++;
-    park_stats.park_ms = (now_s() - t0) * 1e3;
-    // over the budget (the running conversation may exceed it): the least recently used ones go
-    while (parked_.size() > 1 && m_.store->used() - std::min(m_.store->used(), disk ? disk->pending_bytes() : 0) > m_.store->budget()) {
-        evict(parked_.front());
-        parked_.pop_front();
+    {
+        std::lock_guard<std::mutex> l(parked_mu_);
+        parked_.push_back(std::move(c));
+        park_stats.parked++;
+        park_stats.park_ms = (now_s() - t0) * 1e3;
+        // over the budget (the running conversation may exceed it): the least recently used ones go
+        while (parked_.size() > 1 &&
+               m_.store->used() - std::min(m_.store->used(), disk ? disk->pending_bytes() : 0) > m_.store->budget()) {
+            evict(parked_.front());
+            parked_.pop_front();
+        }
     }
     return true;
 }
@@ -365,14 +428,28 @@ int Generator::prefill(const std::vector<int>& prompt, const SampleParams& sp, u
         else if (to_end) differ[0] = last_;
         if (lcp < prompt.size()) differ[1] = prompt[lcp];
         int pos = best_of(snaps_, lcp);
-        // a parked conversation that shares more; switching costs ~20-50 ms, reading 64 tokens about as much
-        std::list<Conv>::iterator from = parked_.end();
+        // A parked conversation that shares more; switching costs ~20-50 ms, reading 64 tokens about as much. It is moved
+        // out of the list while it is used: parking below cannot evict it then, and another thread handing a conversation
+        // over sees a consistent list. Its slabs stay referenced, so it is valid either way.
+        Conv from_conv;
+        bool have_from = false;
         size_t from_lcp = 0;
-        for (auto it = parked_.begin(); it != parked_.end(); ++it) {
-            const size_t l = common(it->seq);
-            const int p = best_of(it->snaps, l);
-            if (p > pos + 64) pos = p, from = it, from_lcp = l;
-        }
+        auto pick = [&] {
+            std::lock_guard<std::mutex> l(parked_mu_);
+            auto best = parked_.end();
+            size_t bl = 0;
+            for (auto it = parked_.begin(); it != parked_.end(); ++it) {
+                const size_t l = common(it->seq);
+                const int p = best_of(it->snaps, l);
+                if (p > pos + 64) pos = p, best = it, bl = l;
+            }
+            if (best == parked_.end()) return;
+            from_lcp = bl;
+            from_conv = std::move(*best);
+            parked_.erase(best);
+            have_from = true;
+        };
+        pick();
         // stored conversations: reading one back takes ~0.5 to 3 s, so it must save more than that
         for (int tries = 0; disk && tries < 4; ++tries) {  // again only after a damaged copy
             if (disk->pending_match(prompt) > (size_t)pos + 2048) disk->drain();
@@ -421,28 +498,33 @@ int Generator::prefill(const std::vector<int>& prompt, const SampleParams& sp, u
                         c.file = dc;
                         c.file_pages = dp / PAGE_TOKENS;
                     }
-                    parked_.push_back(std::move(c));
-                    from = std::prev(parked_.end());
+                    if (have_from) {
+                        std::lock_guard<std::mutex> l(parked_mu_);
+                        parked_.push_back(std::move(from_conv));
+                    }
+                    from_conv = std::move(c);
+                    have_from = true;
                     from_lcp = dl;
                     pos = dp;
                     break;
                 } else {
                     free_conv(c);
                     // slab_for may have pushed the earlier choice out: choose again
-                    from = parked_.end(), from_lcp = 0, pos = best_of(snaps_, lcp);
-                    for (auto it = parked_.begin(); it != parked_.end(); ++it) {
-                        const size_t l = common(it->seq);
-                        const int p = best_of(it->snaps, l);
-                        if (p > pos + 64) pos = p, from = it, from_lcp = l;
+                    if (have_from) {
+                        std::lock_guard<std::mutex> l(parked_mu_);
+                        parked_.push_back(std::move(from_conv));
+                        have_from = false;
                     }
+                    from_lcp = 0, pos = best_of(snaps_, lcp);
+                    pick();
                 }
             }
         }
-        const size_t shared = from == parked_.end() ? lcp : from_lcp;
+        const size_t shared = have_from ? from_lcp : lcp;
         if (pos > 0) (shared - pos <= 4096 ? park_stats.hits : park_stats.partial)++;
         else park_stats.misses++;
         constexpr int KEEP_TAIL = 4096;  // what a conversation holds past the point where the prompt leaves it is worth a place of its own
-        if (from == parked_.end()) {
+        if (!have_from) {
             const int tail = (int)seq_.size() - pos;
             if (pos > 0 && (!parking_ || tail < KEEP_TAIL)) {  // go back in place
                 for (Snap& s : snaps_)
@@ -453,20 +535,14 @@ int Generator::prefill(const std::vector<int>& prompt, const SampleParams& sp, u
                 file_pages_ = std::min(file_pages_, pos / PAGE_TOKENS);
                 keep = pos;
             } else {
-                if (park() && pos > 0) from = std::prev(parked_.end());  // and branch off from it
+                if (park() && pos > 0) pick();  // and branch off from it
             }
         } else {
-            // keep `from` safe from the eviction that parking may cause: it is used now
-            parked_.splice(parked_.end(), parked_, from);
-            Conv c = std::move(*from);
-            parked_.erase(from);
-            park();
-            parked_.push_back(std::move(c));
-            from = std::prev(parked_.end());
+            park();  // it is out of the list, so this cannot evict it
         }
-        if (keep == 0 && pos > 0 && from != parked_.end()) {
+        if (keep == 0 && pos > 0 && have_from) {
             const double t0 = now_s();
-            Conv& c = *from;
+            Conv& c = from_conv;
             const bool take = (int)c.seq.size() - pos < KEEP_TAIL;
             reset();
             m_.resume_seq(c.pages, pos, c.seq.data(), take);
@@ -482,11 +558,15 @@ int Generator::prefill(const std::vector<int>& prompt, const SampleParams& sp, u
                 file_ = c.file;
                 file_pages_ = std::min(c.file_pages, pos / PAGE_TOKENS);
                 free_conv(c);
-                parked_.erase(from);
+                have_from = false;
             }
             keep = pos;
             park_stats.resume_ms = (now_s() - t0) * 1e3;
             fprintf(stderr, "solo: back to a parked conversation at token %d of %zu (%.0f ms)%c", pos, prompt.size(), park_stats.resume_ms, 10);
+        }
+        if (have_from) {  // it stays parked, most recently used
+            std::lock_guard<std::mutex> l(parked_mu_);
+            parked_.push_back(std::move(from_conv));
         }
         if (keep > 0) {
             restored = (int)keep;

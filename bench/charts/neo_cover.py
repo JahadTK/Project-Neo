@@ -54,6 +54,43 @@ def preview(d, W, H):
     d.text((70, H - 50), msg, font=f, fill=(200, 30, 30))
 
 
+# ---- Unity: several cards, one port. The three cards are the scaling story, not the single-card speed.
+def cover_unity(scale, move, link=LINK):
+    """scale: rows with cards, conv, together, per, tok. The three cards are the scaling story, but the comparison has to
+    be like for like: three conversations on three cards against three on one, not against a single conversation."""
+    W, H = 1600, 780
+    im, d = canvas(W, H)
+    d.text((100, 58), "Project Neo Unity", font=F(SB, 72), fill=INK)
+    d.text((104, 154), "Qwen4-35B-A3B on the Tesla P100s you have: one port, one model, and conversations that move",
+           font=F(S, 25), fill=GREY)
+    three = next(s for s in scale if s["cards"] == 3 and s["conv"] == 3)
+    one3 = next(s for s in scale if s["cards"] == 1 and s["conv"] == 3)
+    one1 = next(s for s in scale if s["cards"] == 1 and s["conv"] == 1)
+    stats = [(f"{three['cards']} cards", f"{three['together']:.0f}", "tokens/s, three conversations at once",
+              f"three on one card: {one3['together']:.0f} - {three['together'] / one3['together']:.1f}x"),
+             ("Per answer", f"{three['tok']:.0f}", "tokens/s on every card",
+              f"the same as one card alone ({one1['tok']:.0f})"),
+             ("A conversation moves", f"{move[-1]['ms']:.0f}", "ms to hand 250,000 tokens over",
+              "nothing read again, same answer")]
+    x0, gap = 70, 30
+    cw = (W - 70 - 36 - 2 * gap) // 3
+    for i, (name, v, unit, ref) in enumerate(stats):
+        x = x0 + i * (cw + gap)
+        card(d, (x, 246, x + cw, 566))
+        d.text((x + 34, 276), name, font=F(SB, 30), fill=HEAD)
+        d.text((x + 30, 326), v, font=F(MB, 96), fill=RED)
+        d.text((x + 34, 444), unit, font=F(S, 21), fill=GREY)
+        d.text((x + 34, 490), ref, font=F(M, 21), fill=INK)
+    d.text((100, 602), "3.25-bit GGUF (ISTA GSQ-RCO IQ3_XXS), every weight in VRAM on each card - 16 GB each, up to 768K context",
+           font=F(S, 21), fill=GREY)
+    d.text((100, 636), "One copy of the model per card, so a request never spans cards; the 41 GB n-gram table is shared, counted once",
+           font=F(S, 21), fill=GREY)
+    link_card(d, W, 690)
+    preview(d, W, H)
+    os.makedirs(OUT, exist_ok=True)
+    im.save(os.path.join(OUT, "cover-unity.png"))
+
+
 # ---- A: hero with three big stat cards
 def cover_a():
     W, H = 1600, 760

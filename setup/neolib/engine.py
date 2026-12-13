@@ -35,7 +35,9 @@ def source_id(root=conf.ROOT):
     for d in ("engine/src", "engine/third_party"):
         files += [p for p in glob.glob(os.path.join(root, d, "**/*"), recursive=True) if os.path.isfile(p)]
     for p in sorted(files):
-        h.update(os.path.relpath(p, root).encode() + b"\0")
+        # "/" always: os.path.relpath gives backslashes on Windows, so the same tree would hash differently there and a
+        # valid engine would look like one from another version
+        h.update(os.path.relpath(p, root).replace(os.sep, "/").encode() + b"\0")
         with open(p, "rb") as f:
             h.update(hashlib.sha256(f.read().replace(b"\r\n", b"\n")).digest())
     return h.hexdigest()

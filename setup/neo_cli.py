@@ -33,7 +33,8 @@ HELP = """Project Neo: Qwen4-35B-A3B on one Tesla P100.
 ./neo setup --help lists its options for scripts."""
 
 
-def pick_card(a, c):
+def pick_cards(a, c):
+    """Which cards the server uses: one, or several that share one port (docs/UNITY-PLAN.md)."""
     cards, _ = S.smi()
     p = [x for x in cards if x["p100"] and not x["small"]]
     if not p:
@@ -43,30 +44,32 @@ def pick_card(a, c):
     if drv < S.DRIVER_MIN:
         raise Stop(f"NVIDIA driver {p[0]['driver']} is too old; {S.DRIVER_MIN} or newer is needed.", S.driver_hint())
     ids = [x["index"] for x in p]
-    ui.head("Card")
+    ui.head("Cards")
     mine = proc.ours()
     for x in p:
         use = [f"{name}, {mib} MiB" for pid, name, mib in S.users(x) if pid not in mine]
         ui.info(f"card {x['index']}: {x['name']}, PCIe x{x['width']}, " + (f"in use ({'; '.join(use)})" if use else "free"))
-    if a.gpu is not None:
-        want = conf.check("gpus", a.gpu)
+
+    def chk(v):
+        v = conf.check("gpus", v)
+        for g in v.split(","):
+            if int(g) not in ids:
+                raise ValueError(f"card {g} is not a 16 GB Tesla P100; the ones here: " + ", ".join(map(str, ids)))
+        return v
+
+    if a.multi_gpu is not None:
+        want = chk(a.multi_gpu)
+    elif a.gpu is not None:
+        want = chk(a.gpu)
     elif len(ids) == 1:
         want = str(ids[0])
         ui.say(f"  Using card {want}.")
     else:
-        d = c["gpus"] if c["set"] and c["gpus"].isdigit() and int(c["gpus"]) in ids else str(max(p, key=lambda x: x["free"])["index"])
-
-        def chk(v):
-            v = conf.check("gpus", v)
-            if not v.isdigit():
-                raise ValueError("several cards in one server are not supported yet; choose one")
-            if int(v) not in ids:
-                raise ValueError("choose one of " + ", ".join(map(str, ids)))
-            return v
-        want = ui.ask("Which card?", d, chk)
-    conf.validate(dict(c, gpus=want, host="127.0.0.1"))  # a list of cards gives its "not yet" message here
-    if int(want) not in ids:
-        raise Stop(f"Card {want} is not a 16 GB Tesla P100.", "The P100s here: " + ", ".join(map(str, ids)))
+        d = c["gpus"] if c["set"] and chk(c["gpus"]) else str(max(p, key=lambda x: x["free"])["index"])
+        ui.say("  Several cards share one port: each keeps a complete copy of the model, so requests run at full speed on")
+        ui.say("  one card and the cards add up; a conversation can move from a busy card to a free one.")
+        want = ui.ask("Which cards? (0 for one, 0,1 for two, ...)", d, chk)
+    conf.validate(dict(c, gpus=want, host="127.0.0.1"))
     return want
 
 
@@ -78,7 +81,7 @@ def setup(a):
         ui.say("(An update was interrupted earlier; nothing had been replaced. ./neo update starts it again.)")
     if os.geteuid() == 0 and not os.environ.get("NEO_ROOT_OK"):
         ui.warn("You are running this as root. It is not needed; a normal user is better.")
-    c["gpus"] = pick_card(a, c)
+    c["gpus"] = pick_cards(a, c)
 
     models.NO_DOWNLOAD = a.no_download
     plan = models.choose(c, a.models, a.ngram, a.find)
@@ -125,7 +128,7 @@ def setup(a):
     conf.validate(c)
     conf.save(c)
     ui.head("Summary")
-    ui.say(f"  card {c['gpus']}, context {int(c['context']) // 1024}K, port {c['port']}, "
+    ui.say(f"  card{'s' if ',' in c['gpus'] else ''} {c['gpus']}, context {int(c['context']) // 1024}K, port {c['port']}, "
            + ("this computer only" if conf.is_local(c["host"]) else "open to the network, with an API key"))
     ui.say(f"  models: {models.where(c)}")
     ui.say(f"  {models.table_line(c)}")
@@ -362,6 +365,7 @@ def main():
                    "in memory if it fits)")
     s.add_argument("--find", action="store_true", help="search all mounted drives for the model files first (can take minutes)")
     s.add_argument("--gpu", metavar="N", help="which card (nvidia-smi's number)")
+    s.add_argument("--multi-gpu", metavar="N,N", help="several cards on one port, as many as the computer has, for example 0,1,2")
     s.add_argument("--context", metavar="64K..768K")
     s.add_argument("--port", metavar="PORT")
     g = s.add_mutually_exclusive_group()

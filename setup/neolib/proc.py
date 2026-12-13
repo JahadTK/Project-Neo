@@ -13,6 +13,7 @@ from . import conf, engine, models, system as S, ui
 from .ui import Stop
 
 SCRIPT = "solo_server.py"
+MULTI_SCRIPT = "multi_gpu_server.py"
 UNIT = "project-neo.service"
 
 
@@ -103,41 +104,51 @@ def need(c):
 
 
 def card(c):
-    g = conf.gpus(c)[0]
+    """Every card in the setting, checked: a P100, a new enough driver, and enough free VRAM. Returns them."""
     cards, err = S.smi()
     if not cards:
         raise Stop("The NVIDIA driver does not answer.", "See what is wrong:  ./neo doctor")
-    x = next((x for x in cards if x["index"] == g), None)
     p = [str(y["index"]) for y in cards if y["p100"] and not y["small"]]
-    if x is None or not x["p100"] or x["small"]:
-        raise Stop(f"Card {g} is " + ("not there." if x is None else f"a {x['name']}, not a 16 GB Tesla P100."),
-                   f"Choose the P100:  ./neo config gpus {p[0]}" if p else "No 16 GB P100 was found; see ./neo doctor")
-    if int(x["driver"].split(".")[0]) < S.DRIVER_MIN:
-        raise Stop(f"NVIDIA driver {x['driver']} is too old; {S.DRIVER_MIN} or newer is needed.", S.driver_hint())
-    want = S.VRAM_MIN[65536]
-    for i in range(20):  # a server that just ended gives its memory back within seconds
-        if x["free"] >= want or S.users(x):
-            break
-        time.sleep(0.5)
-        x = next((y for y in S.smi()[0] if y["index"] == g), x)
-    if x["free"] < want:
-        who = [f"{name} (process {pid}) holds {mib} MiB" for pid, name, mib in S.users(x)] or ["something the driver does not name"]
-        raise Stop(f"Card {g} has {x['free']} MiB free; a {int(c['context']) // 1024}K context needs about {want}. In use by: " + "; ".join(who) + ".",
-                   ["Close that program (neo never stops programs it did not start), then run ./neo start again.",
-                    *([f"Or use another card:  ./neo config gpus {next(i for i in p if i != str(g))}"] if len(p) > 1 else [])])
-    return x
+    out = []
+    for g in conf.gpus(c):
+        x = next((x for x in cards if x["index"] == g), None)
+        if x is None or not x["p100"] or x["small"]:
+            raise Stop(f"Card {g} is " + ("not there." if x is None else f"a {x['name']}, not a 16 GB Tesla P100."),
+                       f"Choose the P100:  ./neo config gpus {p[0]}" if p else "No 16 GB P100 was found; see ./neo doctor")
+        if int(x["driver"].split(".")[0]) < S.DRIVER_MIN:
+            raise Stop(f"NVIDIA driver {x['driver']} is too old; {S.DRIVER_MIN} or newer is needed.", S.driver_hint())
+        want = S.VRAM_MIN[65536]
+        for i in range(20):  # a server that just ended gives its memory back within seconds
+            if x["free"] >= want or S.users(x):
+                break
+            time.sleep(0.5)
+            x = next((y for y in S.smi()[0] if y["index"] == g), x)
+        if x["free"] < want:
+            who = [f"{name} (process {pid}) holds {mib} MiB" for pid, name, mib in S.users(x)] or ["something the driver does not name"]
+            others = [i for i in p if i != str(g)]
+            raise Stop(f"Card {g} has {x['free']} MiB free; a {int(c['context']) // 1024}K context needs about {want}. In use by: " + "; ".join(who) + ".",
+                       ["Close that program (neo never stops programs it did not start), then run ./neo start again.",
+                        *([f"Or use another card:  ./neo config gpus {others[0]}"] if others else [])])
+        out.append(x)
+    return out
 
 
 TABLE_ENV = {"ram": {"SOLO_NGRAM": "ram", "SOLO_NGRAM_WARM": "1"}, "drive": {"SOLO_NGRAM": "ssd", "SOLO_NGRAM_WARM": "0"}}
 
 
 def command(c, e):
-    cmd = [engine.python(), "-B", os.path.join(conf.ROOT, "server", SCRIPT), models.engine_path(c), "--host", c["host"], "--port", c["port"],
+    cards = conf.gpus(c)
+    # one card: solo_server.py, as before. Several: multi_gpu_server.py, which serves them on one port.
+    script = SCRIPT if len(cards) == 1 else MULTI_SCRIPT
+    cmd = [engine.python(), "-B", os.path.join(conf.ROOT, "server", script), models.engine_path(c), "--host", c["host"], "--port", c["port"],
            "--ctx", c["context"], "--reasoning-effort", c["reasoning"], "--lib", e["path"], *shlex.split(c["extra_args"])]
     env = dict(os.environ)
     env.pop("PYTHONPATH", None)
     env.pop("PYTHONHOME", None)
-    env.update(CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES=str(conf.gpus(c)[0]), PYTHONUNBUFFERED="1", PYTHONUTF8="1")
+    # several cards: the engine picks each card itself (solo_open_dev), so every card stays visible to the process
+    env.update(CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES=",".join(str(g) for g in cards), PYTHONUNBUFFERED="1", PYTHONUTF8="1")
+    if len(cards) > 1:
+        env["NEO_GPUS"] = ",".join(str(g) for g in cards)
     env.setdefault("SOLO_DRAFT_SET", os.path.join(conf.ROOT, "engine/data/draft_set_qwen4.txt"))
     env.setdefault("SOLO_DRAFT_VOCAB", "65536")
     env.update(TABLE_ENV[models.table_place(c)[0]])
@@ -155,7 +166,7 @@ def command(c, e):
 
 
 def record(c, pid):
-    w = {"pid": pid, "started": started_at(pid), "boot": boot(), "gpu": conf.gpus(c)[0], "host": c["host"], "port": int(c["port"]),
+    w = {"pid": pid, "started": started_at(pid), "boot": boot(), "gpu": conf.gpus(c)[0], "gpus": conf.gpus(c), "host": c["host"], "port": int(c["port"]),
          "context": int(c["context"]), "table": models.table_place(c)[0], "version": conf.version(), "root": conf.ROOT, "time": time.time()}
     conf.save_state("server", {"workers": [w]})
     return w
@@ -259,8 +270,13 @@ def wait_ready(c, w, p=None):
             now = time.time()
             if now - last > (2 if ui.TTY else 10):
                 last = now
-                got = sum(m for x in S.smi()[0] if x["index"] == w["gpu"] for pid, _, m in S.users(x)) * 2**20
-                say.line(f"  loading the model: {min(99, 100 * got / 16.3e9):.0f}%, {now - t0:.0f} s" if got < 15.9e9 else
+                gpus = w.get("gpus") or [w["gpu"]]
+                cards = S.smi()[0]
+                # several cards load one after another (the engine loads one model at a time), so the total is what counts
+                got = sum(m for x in cards if x["index"] in gpus for pid, _, m in S.users(x)) * 2**20
+                full = 16.3e9 * len(gpus)
+                say.line(f"  loading the model: {min(99, 100 * got / full):.0f}%"
+                         + (f" on {len(gpus)} cards" if len(gpus) > 1 else "") + f", {now - t0:.0f} s" if got < 0.975 * full else
                          f"  checking and warming up, {now - t0:.0f} s")
             time.sleep(0.5)
     except KeyboardInterrupt:
@@ -312,8 +328,9 @@ def stop(quiet=False):
     if any(alive(w) for w in ws):
         raise Stop(f"Process {ws[0]['pid']} does not end. The driver may be stuck.", "Restart the computer if it stays that way.")
     conf.drop_state("server")
+    gpus = {g for w in ws for g in (w.get("gpus") or [w["gpu"]])}
     for _ in range(20):  # the driver takes the memory back a moment after the process is gone
-        cards = [x for x in S.smi()[0] if x["index"] in {w["gpu"] for w in ws}]
+        cards = [x for x in S.smi()[0] if x["index"] in gpus]
         if all(x["free"] > 0.9 * x["total"] for x in cards):
             break
         time.sleep(0.5)
@@ -351,14 +368,30 @@ def status():
     for w in ws:
         st, h = call(w, "/health", timeout=5)
         st2, s = call(w, "/stats", timeout=5, key=c["api_key"])
+        gpus = w.get("gpus") or [w["gpu"]]
         ui.say(f"  address   {url(w)}/v1")
         ui.say(f"  state     {'ready' if st == 200 else 'loading' if st == 503 else 'not answering'}, up {ui.duration(time.time() - w['time'])}"
                + (f", {h['busy']} working, {h['waiting']} waiting" if st == 200 and "busy" in h else ""))
         ui.say(f"  models    {models.where(c)}; n-gram table " + ("in memory" if w.get("table") != "drive" else "read from the drive"))
         ui.say(f"  context   {w['context']} tokens" + (f", prompts read {s['batch']} at a time" if st2 == 200 else ""))
-        for x in S.smi()[0]:
-            if x["index"] == w["gpu"]:
-                ui.say(f"  card      {x['index']}: {x['name']}, {x['free']} MiB free")
+        if len(gpus) > 1:
+            # one line per card: what each is doing, and how many conversations moved between them
+            per = {x["gpu"]: x for x in (s.get("cards", {}).get("cards") or [])} if st2 == 200 else {}
+            for g in gpus:
+                x = next((y for y in S.smi()[0] if y["index"] == g), None)
+                p = per.get(g)
+                extra = f", {p['served']} requests" if p else ""
+                if p and (p["handovers_in"] or p["handovers_out"]):
+                    extra += f", {p['handovers_in']} conversations taken over, {p['handovers_out']} handed on"
+                ui.say(f"  card {g}    {x['name'] if x else 'not there'}, {x['free'] if x else '?'} MiB free{extra}")
+            if st2 == 200:
+                hc = s.get("cards", {})
+                ui.say(f"  together  {len(gpus)} cards, one port; {hc.get('conversations', 0)} conversations known"
+                       + (f", {hc.get('handover_failed', 0)} handovers fell back to reading again" if hc.get("handover_failed") else ""))
+        else:
+            for x in S.smi()[0]:
+                if x["index"] == gpus[0]:
+                    ui.say(f"  card      {x['index']}: {x['name']}, {x['free']} MiB free")
         ui.say(f"  process   {w['pid']}, version {w['version']}")
         if w["version"] != conf.version():
             ui.say("  The code has changed since it started:  ./neo restart")

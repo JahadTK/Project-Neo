@@ -376,11 +376,19 @@ class Machines(Base):
             return quiet(proc.card, dict({k: v[0] for k, v in conf.KEYS.items()}, **c))[0]
 
     def test_card_checks(self):
-        self.assertEqual(self.need({}, CARD)["index"], 0)
+        self.assertEqual(self.need({}, CARD)[0]["index"], 0)
         self.assertIn("not there", str(self.need({"gpus": "3"}, CARD)))
         r = self.need({}, CARD.replace("16270, 0", "300, 15970"), apps="GPU-aaaa, 999999, /x/python3, 15970")
         self.assertIn("python3 (process 999999) holds 15970 MiB", str(r))
         self.assertIn("No 16 GB P100", self.need({}, "0, GeForce, 8000, 7000, 1, 580.1, 16, 16, 4, 0:1, 0x250310DE, GPU-c").todo[0])
+
+    def test_several_cards_are_checked_one_by_one(self):
+        two = CARD + "\n" + CARD.replace("0, Tesla", "1, Tesla", 1).replace("aaaa", "bbbb")
+        self.assertEqual([x["index"] for x in self.need({"gpus": "0,1"}, two)], [0, 1])
+        # one of them busy: the message names that card, not the first one
+        busy = CARD + "\n" + CARD.replace("0, Tesla", "1, Tesla", 1).replace("16270, 0", "300, 15970").replace("aaaa", "bbbb")
+        r = self.need({"gpus": "0,1"}, busy, apps="GPU-bbbb, 999999, /x/python3, 15970")
+        self.assertIn("Card 1 has 300 MiB free", str(r))
 
 
 class Settings(Base):
@@ -418,8 +426,10 @@ class Settings(Base):
 
     def test_refusals(self):
         c = {k: v[0] for k, v in conf.KEYS.items()}
-        with self.assertRaisesRegex(Stop, "one card per server"):
-            conf.validate(dict(c, gpus="0,1"))
+        # several cards on one port are supported now (docs/UNITY-PLAN.md); a malformed list is still refused
+        self.assertEqual(conf.gpus(dict(c, gpus="0,1")), [0, 1])
+        with self.assertRaisesRegex(ValueError, "a card is a number"):
+            conf.check("gpus", "0,x")
         with self.assertRaisesRegex(Stop, "no API key"):
             conf.validate(dict(c, host="0.0.0.0"))
         conf.validate(dict(c, host="0.0.0.0", api_key="long-enough"))

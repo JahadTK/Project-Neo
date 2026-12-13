@@ -5,6 +5,7 @@
 #include "matvec.h"
 #include "pages.h"
 #include "sample.h"
+#include "scratch.h"
 
 #include <cuda_runtime.h>
 #include <memory>
@@ -60,6 +61,9 @@ struct ModelOptions {
     int kv_stream = -1;       // K/V streaming from system RAM (kvs.h): 1 on, 0 off, -1 when the K/V cache does not fit in VRAM
     int kv_window = 0;        // streaming: tokens of K/V per layer kept in VRAM with the context full; 0 = all that fit
     int device = 0;
+    // Several cards in one process share one store (pages.h), so that a parked conversation can move between them. Empty:
+    // this model makes its own, which is what one card does. The sizes must match the model (checked on attach).
+    std::shared_ptr<SlabStore> store;
 };
 
 class Model {
@@ -103,7 +107,9 @@ public:
     void resume_seq(const std::vector<int>& pages, int pos, const int* tokens, bool taken);
     size_t kv_host_bytes() const;  // system memory the older K/V of a full context takes (0: no streaming)
     size_t page_count() const;  // pages the running sequence holds
-    std::unique_ptr<SlabStore> store;
+    // The store this model uses. With ModelOptions::store it is the shared one; the sizes are checked here, so that a
+    // model never hands pages to a store that would hand them to another model of a different size.
+    std::shared_ptr<SlabStore> store;
     // run every kernel path once at full size (the driver sizes its own buffers then), seal the GPU memory (mem.h)
     void warm_up();
     struct KvStats { int window, ring; size_t host_bytes; long long fetched, unslotted, hits, staged; };
@@ -113,6 +119,18 @@ public:
     HParams hp;
     ModelOptions opt;
     std::unique_ptr<GGUF> gguf;
+    // The GPU scratch of this model (gemm, matvec, hc). Several cards in one process each have their own; the calling
+    // thread points at the one it serves (scratch.h). Made before the first allocation, freed with the model.
+    Scratch scratch;
+    // Make this model's scratch and card current for the calling thread. Every request does this first.
+    void activate();
+    // The sizes of the conversation store's slabs for a model file, without loading it (the pool makes one store for all
+    // cards before the first one loads). Throws if the file is not a qwen4exp model.
+    struct StoreSizes {
+        size_t page = 0, snap = 0;  // one 4,096-token page, one state snapshot
+        int n_attn = 0;             // attention layers (the rest are recurrent)
+    };
+    static StoreSizes store_sizes(const std::string& path, bool mtp);
     std::vector<Layer> layers;  // n_layer (+1 for MTP)
     DW output, head_down, head_up;
     const float* head_norm = nullptr;

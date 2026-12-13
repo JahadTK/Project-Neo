@@ -1,5 +1,6 @@
 // Project Neo: GPU memory bookkeeping (see mem.h).
 #include "mem.h"
+#include "scratch.h"
 #include "util.h"
 
 #include <map>
@@ -10,8 +11,8 @@ namespace solo {
 namespace {
 std::mutex mu;
 std::map<void*, size_t> live;
+std::map<void*, std::string> live_what;  // what each allocation was for, so a bad free names it
 size_t total = 0;
-bool sealed = false;
 struct Lent {
     uint8_t* p;
     size_t n, used;
@@ -28,11 +29,18 @@ size_t gpu_round(size_t n) {
 
 void gpu_mem_info(size_t* f, size_t* t) { CK(cudaMemGetInfo(f, t)); }
 size_t gpu_allocated() { return total; }
-void gpu_seal(bool on) { sealed = on; }
+// The seal belongs to the model this thread serves (scratch.h): card 0 serving does not stop card 1 from loading.
+void gpu_seal(bool on) {
+    if (Scratch* s = current_scratch()) s->sealed = on;
+}
+bool gpu_sealed() {
+    Scratch* s = current_scratch();
+    return s && s->sealed;
+}
 
 void* gpu_alloc(size_t n, const char* what) {
     std::lock_guard<std::mutex> lk(mu);
-    if (sealed) {
+    if (gpu_sealed()) {
         fprintf(stderr, "solo: BUG: GPU allocation of %zu bytes (%s) after start-up\n", n, what);
         throw std::runtime_error(fmt("GPU allocation after start-up (%s)", what));
     }
@@ -45,6 +53,7 @@ void* gpu_alloc(size_t n, const char* what) {
                             f / 1048576.0, t / 1048576.0, cudaGetErrorString(e)));
     }
     live[p] = gpu_round(n);
+    live_what[p] = what;
     total += gpu_round(n);
     return p;
 }
@@ -52,12 +61,19 @@ void* gpu_alloc(size_t n, const char* what) {
 void gpu_free(void* p) {
     if (!p) return;
     std::lock_guard<std::mutex> lk(mu);
+    std::string what = "not allocated by gpu_alloc";
     const auto it = live.find(p);
     if (it != live.end()) {
+        what = live_what[p];
         total -= it->second;
         live.erase(it);
+        live_what.erase(p);
     }
-    CK(cudaFree(p));
+    const cudaError_t e = cudaFree(p);
+    if (e != cudaSuccess)
+        fprintf(stderr, "gpu_free: %p (%s) is not known to this card (%s); it was allocated on another one, or freed twice\n", p,
+                what.c_str(), cudaGetErrorString(e));
+    CK(e);
 }
 
 void gpu_lend(void* p, size_t n) { lent.push_back({(uint8_t*)p, n, 0}); }

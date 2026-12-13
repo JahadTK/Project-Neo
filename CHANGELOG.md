@@ -1,5 +1,22 @@
 # Changes
 
+## 0.5.0 (Project Neo Unity)
+
+- **Several cards, one port.** `./neo setup --multi-gpu 0,1,2` (or `./neo config gpus 0,1,2`): each card keeps a
+  complete copy of the model, so a request runs at full single-card speed and the cards add up. Three cards served three
+  conversations at 275 tokens/s together against 92 for the same three on one card (3.0x), with the same latency per
+  request. Those are throughput figures (tokens over wall time, prompt reading included); the decode rate a single
+  request writes at is 98 tokens/s on one card or three, since a request never spans cards.
+- **Conversations move between cards.** A conversation parked on a card that is busy with another one is handed to a free
+  card and continues there: 35 ms for 250,000 tokens, and the answer is the same as if it had never moved. Nothing is
+  read again.
+- **One conversation store for all cards**, so a conversation can be picked up by any of them; the 41 GB n-gram table is
+  still shared and counted once.
+- `./neo status` shows a line per card, with the requests each served and the conversations it took over or handed on;
+  `./neo doctor` says whether the cards in `neo.conf` can be used together.
+- One card behaves exactly as 0.4.0 did: the same speed (fresh decode within 0.03% of 0.4.0 over four alternating runs)
+  and the same answers.
+
 ## 0.4.0
 
 - A context of up to 768K tokens on one card (`./neo config context 768K`): older parts of the conversation stay in the

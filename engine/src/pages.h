@@ -12,6 +12,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -36,6 +37,11 @@ public:
     virtual size_t budget() const = 0;
     virtual void set_budget(size_t b) = 0;
     virtual double pin_seconds() const = 0;
+    // Several cards share one store, so the budget is one number for all of them and a worker that needs a slab can only
+    // evict its own parked conversations. When that is not enough, the store asks this hook to make room: it must evict
+    // parked conversations until `used()` is at most the target, or return false if it cannot. Set once, by the pool.
+    virtual void set_reclaim(std::function<bool(size_t target)> f) = 0;
+    virtual bool reclaim(size_t target) = 0;  // false: nothing left to give back
 };
 
 // One process: a memory file mapped here, pinned slab by slab at first use.

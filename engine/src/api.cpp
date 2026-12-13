@@ -2,10 +2,12 @@
 #include "gen.h"
 #include "mem.h"
 #include "model.h"
+#include "scratch.h"
 #include "util.h"
 
 #include <algorithm>
 #include <cstring>
+#include <mutex>
 #include <sys/stat.h>
 
 #include <memory>
@@ -17,9 +19,13 @@ struct SoloCtx {
     std::unique_ptr<Generator> g;
     std::vector<int> buf;
     std::string err;
+    int device = 0;  // the card this context runs on, for solo_set_device
 };
 
 static std::string g_open_err;
+// Model construction is serialised: mem.cpp keeps the allocator's state (sealed, lent buffers) for the whole process, so two
+// cards must not load at the same time. Serving is not serialised.
+static std::mutex g_load_mu;
 
 // Everything the stored bits of a conversation depend on: the model files, this engine's arithmetic, and the settings that change it.
 // NEO_ARITH: raise it with every change that alters K/V rows, index keys or recurrent state, also in the last bit
@@ -51,13 +57,21 @@ extern "C" {
 const char* solo_open_error() { return g_open_err.c_str(); }
 
 // batch: prompt tokens per forward call, 0 = the largest of 2048, 1024, 512 that fits
-void* solo_open(const char* path, int ctx, int batch, int mtp, int lookup) {
+// device: the card, as CUDA numbers them (CUDA_DEVICE_ORDER=PCI_BUS_ID makes that nvidia-smi's number)
+// store: several cards in one process pass one store (pages.h), so a parked conversation can move between them; null: this
+// model makes its own, which is what one card does
+void* solo_open_dev(const char* path, int ctx, int batch, int mtp, int lookup, int device, void* store) {
+    std::lock_guard<std::mutex> load(g_load_mu);
     try {
         auto c = std::make_unique<SoloCtx>();
+        c->device = device;
         ModelOptions mo;
         mo.max_ctx = ctx;
         mo.max_batch = batch;
         mo.load_mtp = mtp != 0;
+        mo.device = device;
+        // The caller (the pool) owns the store and keeps it alive for the whole run; this context only borrows it.
+        if (store) mo.store = std::shared_ptr<SlabStore>((SlabStore*)store, [](SlabStore*) {});
         mo.logit_rows = 16;
         c->m.reset(new Model(path, mo));
         GenOptions go;
@@ -83,12 +97,16 @@ void* solo_open(const char* path, int ctx, int batch, int mtp, int lookup) {
                             "context's older K/V up to %.1f and the system 8 (SOLO_PARK_GB=N to set a budget)%c", free, table, own, 10), b = 0;
                 else b += own;  // one budget for the running conversation and the parked ones
             }
-            c->g->set_parking((size_t)(b * GB));
+            c->g->set_parking((size_t)(b * GB), !store);  // with a shared store the pool sets its one budget
             if (b > 0) fprintf(stderr, "solo: conversations are parked in up to %.1f GB of system memory%c", b, 10);
             const char *dir = getenv("SOLO_PARK_DIR"), *lim = getenv("SOLO_PARK_DISK_GB");
             if (b > 0 && dir && *dir && lim && atof(lim) > 0) {
-                c->g->set_storage(dir, (size_t)(atof(lim) * GB), fingerprint(path, mo, c->m->opt.max_batch));
-                fprintf(stderr, "solo: conversations that do not fit there go to %s, up to %.0f GB%c", dir, atof(lim), 10);
+                if (store)
+                    fprintf(stderr, "solo: SOLO_PARK_DIR is ignored: several cards share one conversation store, which the pool sets up%c", 10);
+                else {
+                    c->g->set_storage(dir, (size_t)(atof(lim) * GB), fingerprint(path, mo, c->m->opt.max_batch));
+                    fprintf(stderr, "solo: conversations that do not fit there go to %s, up to %.0f GB%c", dir, atof(lim), 10);
+                }
             }
         }
         return c.release();
@@ -99,8 +117,35 @@ void* solo_open(const char* path, int ctx, int batch, int mtp, int lookup) {
 }
 
 int solo_n_vocab(void* h) { return ((SoloCtx*)h)->m->hp.n_vocab; }
+// the one card of 0.4.0: card 0, its own store
+void* solo_open(const char* path, int ctx, int batch, int mtp, int lookup) {
+    return solo_open_dev(path, ctx, batch, mtp, lookup, 0, nullptr);
+}
+// what the stored bits of a conversation depend on (disk.h): the pool computes it once and gives every card the same one
+const char* solo_fingerprint(const char* path, int batch, int mtp) {
+    ModelOptions mo;
+    mo.max_batch = batch;
+    mo.load_mtp = mtp != 0;
+    static std::string s;
+    s = fingerprint(path, mo, batch);
+    return s.c_str();
+}
 int solo_n_ctx(void* h) { return ((SoloCtx*)h)->m->opt.max_ctx; }
 int solo_n_batch(void* h) { return ((SoloCtx*)h)->m->opt.max_batch; }
+// one card per context: make this one's card and scratch current for the calling thread. Called at the start of every
+// request, so that a worker thread never depends on what another thread left current (scratch.h).
+void solo_set_device(void* h) { ((SoloCtx*)h)->m->activate(); }
+// the store this context uses, for the next context of a shared one (solo_open_dev)
+void* solo_store(void* h) { return ((SoloCtx*)h)->m->store.get(); }
+// several cards share one store: its budget is one number, set here instead of per context
+void solo_store_budget(void* store, long bytes) { ((SlabStore*)store)->set_budget((size_t)bytes); }
+// bytes of the store with references, pinned, its budget (the pool reports them)
+void solo_store_stats(void* store, long* s) {
+    auto* st = (SlabStore*)store;
+    s[0] = (long)st->used();
+    s[1] = (long)st->pinned();
+    s[2] = (long)st->budget();
+}
 // 1: stop a running solo_prefill after its current chunk (from another thread); 0: before each request
 void solo_cancel(void* h, int on) { ((SoloCtx*)h)->g->cancel = on != 0; }
 // progress of solo_prefill, readable from another thread: prompt tokens read so far (reused ones included), the prompt's total
@@ -138,6 +183,59 @@ void solo_park_stats(void* h, long* s) {
     s[5] = p.hits, s[6] = p.partial, s[7] = p.misses, s[8] = p.parked, s[9] = p.evicted, s[10] = (long)(p.park_ms * 1e3), s[11] = (long)(p.resume_ms * 1e3);
 }
 void solo_drop_parked(void* h) { ((SoloCtx*)h)->g->drop_parked(); }
+
+// A parked conversation on its way to another card: its pages, snapshots, tokens and last token, with their references. Opaque:
+// only solo_conv_import, solo_conv_tokens and solo_conv_free touch it.
+struct ConvHandle {
+    Generator::Conv c;
+};
+
+// Detach the parked conversation that shares the longest start with `prompt` (the engine's own rule), or null if none is
+// parked. The source context keeps serving meanwhile: the conversation is out of its list while the handle holds it.
+void* solo_conv_export(void* h, const int* prompt, int n) {
+    auto* c = (SoloCtx*)h;
+    try {
+        Generator::Conv conv = c->g->export_conv(std::vector<int>(prompt, prompt + n));
+        if (conv.seq.empty() && conv.pages.empty()) return nullptr;  // nothing parked that matches: the caller re-reads
+        return new ConvHandle{std::move(conv)};
+    } catch (const std::exception& e) {
+        fprintf(stderr, "solo_conv_export: %s\n", e.what());
+        return nullptr;
+    }
+}
+// Attach it to this context's parked list. 0: ok; -1: this context cannot park (then free the handle).
+int solo_conv_import(void* h, void* handle) {
+    auto* c = (SoloCtx*)h;
+    try {
+        c->g->import_conv(((ConvHandle*)handle)->c);
+        return 0;
+    } catch (const std::exception& e) {
+        fprintf(stderr, "solo_conv_import: %s\n", e.what());
+        return -1;
+    }
+}
+int solo_conv_tokens(void* handle) { return (int)((ConvHandle*)handle)->c.seq.size(); }
+// give the references back: after a failed import, or when the target already had a better copy
+void solo_conv_free(void* handle) { delete (ConvHandle*)handle; }
+// one store for the whole process, made by the pool before the first card loads (pages.h); sizes in bytes
+void* solo_store_new(long page_bytes, long snap_bytes) {
+    return make_local_store((size_t)page_bytes, (size_t)snap_bytes, (size_t)-1);
+}
+void solo_store_free(void* store) { delete (SlabStore*)store; }
+// the store's slab sizes a model file needs, without loading it: page, snapshot, attention layers. -1 on error (see
+// solo_open_error). The pool makes the one store from this before any card loads.
+int solo_store_sizes(const char* path, int mtp, long* out) {
+    try {
+        const Model::StoreSizes s = Model::store_sizes(path, mtp != 0);
+        out[0] = (long)s.page;
+        out[1] = (long)s.snap;
+        out[2] = s.n_attn;
+        return 0;
+    } catch (const std::exception& e) {
+        g_open_err = e.what();
+        return -1;
+    }
+}
 // VRAM in bytes: free now, free when the engine became ready (equal unless something allocated since)
 void solo_vram(void* h, long* s) {
     size_t f, t;
@@ -151,6 +249,7 @@ int solo_prefill(void* h, const int* toks, int n, float temp, int top_k, float t
                  unsigned long long seed, int* computed) {
     auto* c = (SoloCtx*)h;
     try {
+        solo_set_device(h);
         SampleParams sp;
         sp.temp = temp;
         sp.top_k = top_k;
@@ -172,6 +271,7 @@ int solo_prefill(void* h, const int* toks, int n, float temp, int top_k, float t
 int solo_step(void* h, int* out, int cap) {
     auto* c = (SoloCtx*)h;
     try {
+        solo_set_device(h);
         if (c->g->pos() + 17 >= c->m->opt.max_ctx) return -1;
         c->buf.clear();
         c->g->step(c->buf);
@@ -219,6 +319,7 @@ void solo_loop_status(void* h, long* s) {
 int solo_force(void* h, int tok) {
     auto* c = (SoloCtx*)h;
     try {
+        solo_set_device(h);
         if (c->g->pos() + 17 >= c->m->opt.max_ctx) return -1;
         c->g->force(tok);
         return 0;

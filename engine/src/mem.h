@@ -1,5 +1,9 @@
 // Project Neo: GPU memory. Every allocation of the engine goes through gpu_alloc, so that everything is reserved before
 // the server reports ready: after gpu_seal() a further allocation is a bug and throws.
+//
+// Several cards in one process (docs/UNITY-PLAN.md): the seal belongs to the model that is being loaded or served, which
+// is the one this thread points at (scratch.h), so card 1 can still allocate while card 0 serves. The lent buffers and the
+// live map stay global because loading is serialised (api.cpp) and they only live during a load.
 #pragma once
 #include <cstddef>
 #include <stdexcept>
@@ -13,7 +17,8 @@ struct OutOfVram : std::runtime_error {
 
 void* gpu_alloc(size_t bytes, const char* what);  // throws OutOfVram
 void gpu_free(void* p);
-void gpu_seal(bool on = true);
+void gpu_seal(bool on = true);  // on: this model is complete; off: it is being destroyed
+bool gpu_sealed();              // whether the model this thread serves is sealed
 size_t gpu_allocated();       // bytes handed out, in the driver's 2 MB granularity
 size_t gpu_round(size_t n);   // bytes an allocation of n takes
 void gpu_mem_info(size_t* free_b, size_t* total_b);

@@ -17,7 +17,7 @@ KEYS = {  # name: (default, what)
     "model": ("", "The model file (split 1 of 2)."),
     "ngram_file": ("", "The n-gram table's file, if it is not next to the model (or in ngram/ there). It may be on another drive."),
     "ngram": ("auto", "Where the 41 GB n-gram table is read from: ram (kept in memory), drive, or auto (ram if it fits). Same answers either way."),
-    "gpus": ("0", "Which card, by the number nvidia-smi shows. (A list such as 0,1 is for a later version.)"),
+    "gpus": ("0", "Which cards, by the numbers nvidia-smi shows: one (0) or as many as the computer has (0,1,2,...). They share one port and one model."),
     "context": ("65536", "Context in tokens: 64K (65536), 128K, 256K, 512K or 768K (786432). What does not fit on the card stays in memory."),
     "conversations_ram": ("auto", "Memory for conversations that are set aside, in GB: auto, 0 (off) or a number."),
     "conversations_disk": ("0", "Drive space for conversations that do not fit there, in GB. 0: off. The files hold their text."),
@@ -128,12 +128,6 @@ def validate(c):
             c[k] = check(k, c[k])
         except ValueError as e:
             raise Stop(f"neo.conf: {k} = {c[k]}: {e}", "Fix it with ./neo config, or in the file itself.")
-    if len(gpus(c)) > 1:
-        raise Stop(f"neo.conf lists several cards (gpus = {c['gpus']}). One server for several cards is planned, but this "
-                   "version runs one card per server.",
-                   ["Choose one card:     ./neo config gpus " + str(gpus(c)[0]),
-                    "For a second card, clone Project Neo into another folder and set it up there with another port",
-                    "and the same models folder. The n-gram table is shared in memory, so it is counted only once."])
     if not is_local(c["host"]) and not c["api_key"]:
         raise Stop("The server is set to answer the whole network, but there is no API key.",
                    ["Set one:            ./neo config api_key SOME-LONG-SECRET",

@@ -30,6 +30,7 @@ set(LLAMA_DIR "" CACHE PATH "llama.cpp source+build tree (optional; built with -
 set(SOLO_SRC
   src/gguf.cpp
   src/mem.cpp
+  src/scratch.cpp
   src/matvec.cu
   src/ops.cu
   src/gemm.cu
@@ -97,3 +98,20 @@ add_executable(bench_gh tests/bench_gh.cu)
 target_link_libraries(bench_gh PRIVATE solo)
 add_executable(bench_tail tests/bench_tail.cu)
 target_link_libraries(bench_tail PRIVATE solo)
+
+# Phase 0 of the multi-card plan (docs/UNITY-PLAN.md): one pinned page, two cards, one process
+add_executable(test_shared_store tests/test_shared_store.cu)
+target_link_libraries(test_shared_store PRIVATE solo)
+
+# Phase 2: a conversation parked on one card, handed to another, continued bit-identically. Loads the C API, so it tests
+# exactly what the server calls.
+add_executable(test_multi_ctx tests/test_multi_ctx.cu)
+target_link_libraries(test_multi_ctx PRIVATE ${CMAKE_DL_LIBS})
+
+# The same prompt and seed through two engine libraries: the regression check for the per-model scratch (plan section 9.3)
+add_executable(cmp_lib tests/cmp_lib.cu)
+target_link_libraries(cmp_lib PRIVATE ${CMAKE_DL_LIBS})
+
+# The store sizes computed from the model file must be exactly what the loaded model uses (the pool makes the store first)
+add_executable(test_store_sizes tests/test_store_sizes.cu)
+target_link_libraries(test_store_sizes PRIVATE ${CMAKE_DL_LIBS})

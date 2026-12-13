@@ -212,6 +212,8 @@ Model::Model(const std::string& path, const ModelOptions& o) : opt(o), im(new Im
     if (se != cudaSuccess || (xe = cudaStreamCreateWithFlags(&im->st, cudaStreamNonBlocking)) != cudaSuccess)
         throw std::runtime_error(fmt("cannot start CUDA on %s: %s (is another program filling the card?)", dp.name,
                                      cudaGetErrorString(se != cudaSuccess ? se : xe)));
+    // this model's scratch, and this thread on this card, before anything allocates (scratch.h)
+    set_current_scratch(&scratch);
     double t0 = now_s();
     gguf.reset(new GGUF(path));
     GGUF& G = *gguf;
@@ -522,8 +524,19 @@ Model::Model(const std::string& path, const ModelOptions& o) : opt(o), im(new Im
         }
     }
 
-    // system memory for conversations: the running one, parked ones, state snapshots (their size depends on the layers)
-    store.reset(make_local_store(page_bytes(n_attn), state_bytes(), (size_t)-1));
+    // system memory for conversations: the running one, parked ones, state snapshots (their size depends on the layers).
+    // Several cards in one process pass one store in ModelOptions, so that a parked conversation can move between them.
+    if (opt.store) {
+        store = opt.store;
+        // the same sizes store_sizes() reports, so the pool's store and this model cannot disagree
+        const StoreSizes want{page_bytes(n_attn), state_bytes(), n_attn};
+        if (store->slab_bytes(SlabStore::PAGE) < want.page || store->slab_bytes(SlabStore::SNAP) < want.snap)
+            throw std::runtime_error(fmt("the shared conversation store is too small for this model: pages %.1f MiB (need %.1f), snapshots %.1f MiB "
+                                         "(need %.1f)", store->slab_bytes(SlabStore::PAGE) / 1048576.0, want.page / 1048576.0,
+                                         store->slab_bytes(SlabStore::SNAP) / 1048576.0, want.snap / 1048576.0));
+    } else {
+        store.reset(make_local_store(page_bytes(n_attn), state_bytes(), (size_t)-1));
+    }
     // loading is done with the lent buffers: clear them
     gpu_lend_end();
     for (auto& bl : im->blocks) CK(cudaMemset(bl.first, 0, bl.second));
@@ -899,6 +912,11 @@ void Model::reserve(size_t weights, int n_attn, int n_recr) {
         if (b.second >= ((size_t)32 << 20) && b.first != im->kcache) gpu_lend(b.first, b.second);
 }
 
+void Model::activate() {
+    CK(cudaSetDevice(opt.device));
+    set_current_scratch(&scratch);
+}
+
 Model::~Model() {
     im->warm_stop = true;
     if (im->warm.joinable()) im->warm.join();
@@ -910,9 +928,31 @@ Model::~Model() {
             fprintf(stderr, "  %-14s %8.3f  %5.1f%%\n", k.c_str(), im->pacc[k] / im->pcount, 100 * im->pacc[k] / tot);
         fprintf(stderr, "  %-14s %8.3f\n", "total", tot / im->pcount);
     }
+    // this model's scratch is its own (scratch.h), and the card must be current before anything is freed: a worker thread
+    // may have left another one current
+    CK(cudaSetDevice(opt.device));
     gpu_seal(false);
     for (void* p : im->allocs) gpu_free(p);
     gpu_free(im->arena);
+    if (current_scratch() == &scratch) set_current_scratch(nullptr);
+    auto drop = [](auto*& p) {
+        if (p) gpu_free(p);
+        p = nullptr;
+    };
+    drop(scratch.xh);
+    drop(scratch.xsinv);
+    drop(scratch.xs16);
+    drop(scratch.kpart);  // not kpart_borrowed: the model owns that one (pend_x)
+    drop(scratch.mv_xh);
+    drop(scratch.mv_xaux);
+    drop(scratch.mv_xhl);
+    drop(scratch.mv_xauxl);
+    drop(scratch.part);
+    drop(scratch.cnt);
+    drop(scratch.hct_part);
+    drop(scratch.hct_bar);
+    drop(scratch.dense_tiles);
+    drop(scratch.dense_n);
     if (im->h_rows) cudaFreeHost(im->h_rows);
     if (im->st) cudaStreamDestroy(im->st);
 }
@@ -980,6 +1020,43 @@ size_t Model::state_bytes() const {
     size_t n = 0;
     for (auto& p : state_parts(*this)) n += p.n;
     return n;
+}
+
+// The same two sizes as page_bytes() and state_bytes(), from the file alone: the pool makes one store for every card before
+// the first model loads, so it cannot ask a loaded model. Both use the same formulas, and Model's constructor checks the
+// store it is given against them, so a disagreement shows up at load rather than as a wrong page later.
+Model::StoreSizes Model::store_sizes(const std::string& path, bool mtp) {
+    GGUF G(path);
+    const std::string a = "qwen4exp.";
+    if (G.kv("general.architecture")->str != "qwen4exp") throw std::runtime_error("not a qwen4exp model");
+    HParams hp;
+    hp.n_layer = (int)G.get_int(a + "block_count") - (int)G.get_int(a + "nextn_predict_layers", 0);
+    hp.n_embd = (int)G.get_int(a + "embedding_length");
+    hp.hc = (int)G.get_int(a + "hyper_connection.count");
+    hp.ssm_kh = (int)G.get_int(a + "ssm.group_count");
+    hp.ssm_vh = (int)G.get_int(a + "ssm.time_step_rank");
+    hp.ssm_state = (int)G.get_int(a + "ssm.state_size");
+    hp.idx_dim = (int)G.get_int(a + "attention.indexer.key_length");
+    hp.ple_kernel = (int)G.get_int(a + "ple.conv_kernel");
+    hp.ple_ngram = (int)G.get_int(a + "ple.ngram_size");
+    hp.n_vocab = (int)G.need("token_embd.weight").ne[1];
+    // attention layers: those the model does not mark as recurrent (the MTP block is an attention layer)
+    const int n_all = hp.n_layer + (mtp ? 1 : 0);
+    int n_attn = 0, n_recr = 0;
+    if (G.has(a + "attention.recurrent_layers")) {
+        const auto rl = G.kv(a + "attention.recurrent_layers")->as_ints();
+        for (int il = 0; il < n_all; ++il) (il < (int)rl.size() && rl[il] ? n_recr : n_attn)++;
+    } else {
+        n_attn = n_all;
+    }
+    StoreSizes s;
+    s.n_attn = n_attn;
+    s.page = page_bytes(n_attn);
+    const int C = 2 * hp.ssm_kh * hp.ssm_state + hp.ssm_vh * hp.ssm_state;
+    s.snap = (size_t)n_recr * 3 * C * 4 + (size_t)n_recr * hp.ssm_vh * hp.ssm_state * hp.ssm_state * 4 +
+             (size_t)(hp.ple_kernel - 1) * hp.ple_ngram * hp.hc * hp.n_embd * 4 + (size_t)n_attn * 8 * hp.idx_dim * 4 +
+             (size_t)hp.hc * hp.n_embd * 4 + (size_t)hp.n_vocab * 4;
+    return s;
 }
 void Model::save_state(uint8_t* h) {
     for (auto& p : state_parts(*this)) {

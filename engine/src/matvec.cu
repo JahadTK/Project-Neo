@@ -4,6 +4,7 @@
 // q8_1 first; this keeps them in fp32, which is at least as precise.
 #include "matvec.h"
 #include "mem.h"
+#include "scratch.h"
 #include "dequant.cuh"
 #include "dot.cuh"
 #include "util.h"
@@ -344,15 +345,19 @@ __global__ void k_reduce(const float* __restrict__ part, int P, int nc, int nr, 
     *dst = mode ? *dst + s : s;
 }
 
-float* g_part = nullptr;
-size_t g_part_n = 0;
 constexpr int CNT_N = 1 << 18;
-int* g_cnt = nullptr;  // split-K arrival counters per row group, all zero between launches
 inline int* sk_cnt(long ngroups) {
     static const int on = env_int("SOLO_SK_FUSE", 0);  // off: edits -15% in the server, cause not found yet
-    return on && g_cnt && ngroups <= CNT_N ? g_cnt : nullptr;
+    return on && scratch().cnt && ngroups <= CNT_N ? scratch().cnt : nullptr;
 }
-
+// decode scratch of the model this thread serves (scratch.h)
+#define g_part (scratch().part)
+#define g_part_n (scratch().part_n)
+#define g_cnt (scratch().cnt)
+#define g_xh (scratch().mv_xh)
+#define g_xaux (scratch().mv_xaux)
+#define g_xhl (scratch().mv_xhl)
+#define g_xauxl (scratch().mv_xauxl)
 template <int T>
 __global__ void k_dequant(const uint8_t* __restrict__ W, size_t rb, int K, int r0, float* __restrict__ out) {
     const int lane = threadIdx.x & 31;
@@ -369,8 +374,6 @@ __global__ void k_dequant(const uint8_t* __restrict__ W, size_t rb, int K, int r
 // half2 test path: activations to fp16. One warp per (super-block, column): scale by 2^e so max |x| lands in
 // [32, 64) (exact, power of two), round to fp16; write 2^-e and the fp32 sum of each lane's 8 values.
 constexpr int H2_MAXC = 8, H2_MAXK = 16384;
-half* g_xh = nullptr;
-float* g_xaux = nullptr;
 __global__ void k_x_to_h(const float* __restrict__ x, int K, int nc, half* __restrict__ xh, float* __restrict__ xaux) {
     const int sb = blockIdx.x, c = blockIdx.y, lane = threadIdx.x, nsb = K / 256;
     const size_t o = (size_t)c * K + sb * 256 + lane * 8;
@@ -398,8 +401,6 @@ __global__ void k_x_to_h(const float* __restrict__ x, int K, int nc, half* __res
 
 // the same conversion for the lane-sliced kernels, written in slice order: value p (chunk c, slice l, group g8,
 // element e) at c*2048 + g8*256 + l*8 + e, so a warp's loads of one group are contiguous; sums per 8 likewise
-half* g_xhl = nullptr;
-float* g_xauxl = nullptr;
 __device__ __forceinline__ int ls_xperm(int p) {
     const int w = p % 2048;
     return p - w + ((w % 64) / 8) * 256 + (w / 64) * 8 + p % 8;
@@ -637,31 +638,34 @@ __global__ void __launch_bounds__(128) k_ls_mvw(const uint8_t* __restrict__ W, s
 template <int T>
 void launch_ls(const DW& W, int64_t r0, int64_t nr, const float* x, float* y, int nc, int ldy, int mode,
                cudaStream_t st) {
+    // one lookup of this model's scratch for the whole call: the macros below are thread-local reads, and in a dlopen'd
+    // library each one is a __tls_get_addr call. This runs once per weight matrix per token, so they add up.
+    Scratch& S = scratch();
     const int K = (int)W.K, nch = K / 2048, nsb = K / 256;
     if (K % 2048) throw std::runtime_error("ls matvec: K must be a multiple of 2048");
-    if (nch > 1 && (size_t)nch * nc * nr > g_part_n) {
-        if (g_part) gpu_free(g_part);
-        g_part_n = std::max((size_t)1 << 20, (size_t)nch * nc * nr);
-        g_part = (float*)gpu_alloc(g_part_n * 4, "split-K sums (decode)");
+    if (nch > 1 && (size_t)nch * nc * nr > S.part_n) {
+        if (S.part) gpu_free(S.part);
+        S.part_n = std::max((size_t)1 << 20, (size_t)nch * nc * nr);
+        S.part = (float*)gpu_alloc(S.part_n * 4, "split-K sums (decode)");
     }
     static const int blocks = env_int("SOLO_LS_BLOCKS", LS_BLOCKS);
     // windows keep k_reduce: their finish (up to R x NC outputs x P parts in one lane) measured slower (edits -15%)
     int* cnt = nch > 1 && nc == 1 ? sk_cnt(nr) : nullptr;
     if (nc == 1) {
-        k_ls_mv1<T><<<blocks, 128, 0, st>>>(W.d, W.row_bytes, K, (int)r0, (int)nr, x, y, mode, g_part, cnt);
+        k_ls_mv1<T><<<blocks, 128, 0, st>>>(W.d, W.row_bytes, K, (int)r0, (int)nr, x, y, mode, S.part, cnt);
     } else {
         static const int h2_on = env_int("SOLO_HALF2", 1), h2_minc = env_int("SOLO_HALF2_MINC", 2);
-        const bool hx = h2_on && nc >= h2_minc && nc <= H2_MAXC && K <= H2_MAXK && g_xh;
-        if (hx) k_x_to_h_ls<<<dim3((unsigned)nsb, (unsigned)nc), 32, 0, st>>>(x, K, nc, g_xhl, g_xauxl);
+        const bool hx = h2_on && nc >= h2_minc && nc <= H2_MAXC && K <= H2_MAXK && S.mv_xh;
+        if (hx) k_x_to_h_ls<<<dim3((unsigned)nsb, (unsigned)nc), 32, 0, st>>>(x, K, nc, S.mv_xhl, S.mv_xauxl);
         const long units = (nr + 1) / 2 * nch;
         dim3 grid((unsigned)std::min<long>((units + 3) / 4, 4L * LS_BLOCKS));
-#define C(n) case n: if (hx) k_ls_mvw<T, n, 2, 1><<<grid, 128, 0, st>>>(W.d, W.row_bytes, K, (int)r0, (int)nr, (const float*)g_xhl, y, ldy, mode, g_part, g_xauxl, cnt); \
-                     else k_ls_mvw<T, n, 2, 0><<<grid, 128, 0, st>>>(W.d, W.row_bytes, K, (int)r0, (int)nr, x, y, ldy, mode, g_part, nullptr, cnt); break;
+#define C(n) case n: if (hx) k_ls_mvw<T, n, 2, 1><<<grid, 128, 0, st>>>(W.d, W.row_bytes, K, (int)r0, (int)nr, (const float*)S.mv_xhl, y, ldy, mode, S.part, S.mv_xauxl, cnt); \
+                     else k_ls_mvw<T, n, 2, 0><<<grid, 128, 0, st>>>(W.d, W.row_bytes, K, (int)r0, (int)nr, x, y, ldy, mode, S.part, nullptr, cnt); break;
         switch (nc) { C(2) C(3) C(4) C(5) C(6) C(7) C(8) default: throw std::runtime_error("ls matvec: bad ncols"); }
 #undef C
     }
     if (nch > 1 && !cnt)
-        k_reduce<<<dim3((unsigned)((nr + 255) / 256), (unsigned)nc), 256, 0, st>>>(g_part, nch, nc, (int)nr, y, ldy,
+        k_reduce<<<dim3((unsigned)((nr + 255) / 256), (unsigned)nc), 256, 0, st>>>(S.part, nch, nc, (int)nr, y, ldy,
                                                                                 (int)r0, mode);
 }
 
@@ -669,6 +673,7 @@ template <int T>
 void launch_mv(const DW& W, int64_t r0, int64_t nr, const float* x, float* y, int nc, int ldy, int mode,
                const int* ids, int Me, int xdiv,
                cudaStream_t st, int* p_out = nullptr) {
+    Scratch& S = scratch();  // one thread-local lookup per call, not per use (see launch_ls)
     if constexpr (ls_type<T>()) {
         if (ids || p_out) throw std::runtime_error("ls matvec: no expert or partial-sum use");
         launch_ls<T>(W, r0, nr, x, y, nc, ldy, mode, st);
@@ -681,26 +686,26 @@ void launch_mv(const DW& W, int64_t r0, int64_t nr, const float* x, float* y, in
             const int CPP = nch % 2 == 0 ? 2 : 1;
             const int P = nch / CPP;
             const int R = nr >= 256 ? 2 : 1;
-            if (P > 1 && (size_t)P * nr > g_part_n) {
-                if (g_part) gpu_free(g_part);
-                g_part_n = std::max((size_t)1 << 20, (size_t)P * nr);
-                g_part = (float*)gpu_alloc(g_part_n * 4, "split-K sums (decode)");
+            if (P > 1 && (size_t)P * nr > S.part_n) {
+                if (S.part) gpu_free(S.part);
+                S.part_n = std::max((size_t)1 << 20, (size_t)P * nr);
+                S.part = (float*)gpu_alloc(S.part_n * 4, "split-K sums (decode)");
             }
             float* yy = y;
             int rr0 = (int)r0;
             if (p_out && P == 1) {
-                yy = g_part;
+                yy = S.part;
                 rr0 = 0;
             }
             const long units = (nr + R - 1) / R * P;
             const unsigned grid = (unsigned)((units + 3) / 4);
             int* cnt = P > 1 && !p_out ? sk_cnt((nr + R - 1) / R) : nullptr;
-#define Q8C(r, c) k_q8l_mv1<r, c><<<grid, 128, 0, st>>>(W.d, W.row_bytes, rr0, (int)nr, x, yy, mode, g_part, P, cnt)
+#define Q8C(r, c) k_q8l_mv1<r, c><<<grid, 128, 0, st>>>(W.d, W.row_bytes, rr0, (int)nr, x, yy, mode, S.part, P, cnt)
             if (R == 2) { if (CPP == 2) Q8C(2, 2); else Q8C(2, 1); }
             else { if (CPP == 2) Q8C(1, 2); else Q8C(1, 1); }
             if (p_out) *p_out = P;
             else if (P > 1 && !cnt)
-                k_reduce<<<dim3((unsigned)((nr + 255) / 256), 1), 256, 0, st>>>(g_part, P, 1, (int)nr, y, ldy, (int)r0, mode);
+                k_reduce<<<dim3((unsigned)((nr + 255) / 256), 1), 256, 0, st>>>(S.part, P, 1, (int)nr, y, ldy, (int)r0, mode);
             return;
 #undef Q8C
         }
@@ -717,13 +722,13 @@ void launch_mv(const DW& W, int64_t r0, int64_t nr, const float* x, float* y, in
         int P = 1;
         if (warps < 2048 && nsb >= 8) P = std::min(nsb / 4, (int)((2048 + warps - 1) / warps));
         P = std::max(1, std::min(P, 8));
-        if (P > 1 && (size_t)P * nc * nr > g_part_n) {
-            if (g_part) gpu_free(g_part);
-            g_part_n = std::max((size_t)1 << 20, (size_t)P * nc * nr);
-            g_part = (float*)gpu_alloc(g_part_n * 4, "split-K sums (decode)");
+        if (P > 1 && (size_t)P * nc * nr > S.part_n) {
+            if (S.part) gpu_free(S.part);
+            S.part_n = std::max((size_t)1 << 20, (size_t)P * nc * nr);
+            S.part = (float*)gpu_alloc(S.part_n * 4, "split-K sums (decode)");
         }
         if (p_out && P == 1) {
-            y = g_part;
+            y = S.part;
             ldy = (int)nr;
         }
         const long nunits = warps * P;
@@ -737,9 +742,9 @@ void launch_mv(const DW& W, int64_t r0, int64_t nr, const float* x, float* y, in
         const int xsm = xs_on && !ids && xbytes <= 20480 ? 1 : 0;
         static const int h2_on = env_int("SOLO_HALF2", 1), h2_minc = env_int("SOLO_HALF2_MINC", 2);
         if constexpr (h2_type<T>()) {
-            if (h2_on && nc >= h2_minc && !ids && nc <= H2_MAXC && W.K <= H2_MAXK && g_xh) {
-                k_x_to_h<<<dim3((unsigned)nsb, (unsigned)nc), 32, 0, st>>>(x, (int)W.K, nc, g_xh, g_xaux);
-#define C(n, r) case n: k_matvec_p<T, n, r, 1><<<grid, SWPB * 32, 0, st>>>(W.d, W.row_bytes, (int)W.K, (int)r0, (int)nr, (const float*)g_xh, y, ldy, mode, g_part, P, nullptr, 1, 1, 0, g_xaux, cnt); break;
+            if (h2_on && nc >= h2_minc && !ids && nc <= H2_MAXC && W.K <= H2_MAXK && S.mv_xh) {
+                k_x_to_h<<<dim3((unsigned)nsb, (unsigned)nc), 32, 0, st>>>(x, (int)W.K, nc, S.mv_xh, S.mv_xaux);
+#define C(n, r) case n: k_matvec_p<T, n, r, 1><<<grid, SWPB * 32, 0, st>>>(W.d, W.row_bytes, (int)W.K, (int)r0, (int)nr, (const float*)S.mv_xh, y, ldy, mode, S.part, P, nullptr, 1, 1, 0, S.mv_xaux, cnt); break;
                 if (R == 4) {
                     switch (nc) { C(1, 4) C(2, 4) C(3, 4) C(4, 4) C(5, 4) C(6, 4) C(7, 4) C(8, 4) default: throw std::runtime_error("matvec: bad ncols"); }
                 } else if (R == 2) {
@@ -751,12 +756,12 @@ void launch_mv(const DW& W, int64_t r0, int64_t nr, const float* x, float* y, in
                 if (p_out) {
                     *p_out = P;
                 } else if (P > 1 && !cnt)
-                    k_reduce<<<dim3((unsigned)((nr + 255) / 256), (unsigned)nc), 256, 0, st>>>(g_part, P, nc, (int)nr, y,
+                    k_reduce<<<dim3((unsigned)((nr + 255) / 256), (unsigned)nc), 256, 0, st>>>(S.part, P, nc, (int)nr, y,
                                                                                             ldy, (int)r0, mode);
                 return;
             }
         }
-#define C(n, r) case n: k_matvec_p<T, n, r><<<grid, SWPB * 32, xsm ? xbytes : 0, st>>>(W.d, W.row_bytes, (int)W.K, (int)r0, (int)nr, x, y, ldy, mode, g_part, P, ids, Me, xdiv, xsm, nullptr, cnt); break;
+#define C(n, r) case n: k_matvec_p<T, n, r><<<grid, SWPB * 32, xsm ? xbytes : 0, st>>>(W.d, W.row_bytes, (int)W.K, (int)r0, (int)nr, x, y, ldy, mode, S.part, P, ids, Me, xdiv, xsm, nullptr, cnt); break;
         if (R == 4) {
             switch (nc) { C(1, 4) C(2, 4) C(3, 4) C(4, 4) C(5, 4) C(6, 4) C(7, 4) C(8, 4) default: throw std::runtime_error("matvec: bad ncols"); }
         } else if (R == 2) {
@@ -766,9 +771,9 @@ void launch_mv(const DW& W, int64_t r0, int64_t nr, const float* x, float* y, in
         }
 #undef C
         if (p_out) {
-            *p_out = P;  // the caller reads the partial sums from g_part
+            *p_out = P;  // the caller reads the partial sums from S.part
         } else if (P > 1 && !cnt)
-            k_reduce<<<dim3((unsigned)((nr + 255) / 256), (unsigned)nc), 256, 0, st>>>(g_part, P, nc, (int)nr, y, ldy,
+            k_reduce<<<dim3((unsigned)((nr + 255) / 256), (unsigned)nc), 256, 0, st>>>(S.part, P, nc, (int)nr, y, ldy,
                                                                                     (int)r0, mode);
         return;
     }
@@ -853,19 +858,20 @@ size_t matvec_vram() {
     return 2 * (gpu_round(a) + gpu_round(b)) + gpu_round((size_t)4 << 20) + gpu_round((size_t)CNT_N * 4);
 }
 void matvec_init() {
-    if (!g_xh) {
-        g_xh = (decltype(g_xh))gpu_alloc((size_t)H2_MAXC * H2_MAXK * 2, "decode scratch");
-        g_xaux = (decltype(g_xaux))gpu_alloc((size_t)H2_MAXC * (H2_MAXK / 256 + H2_MAXK / 8) * 4, "decode scratch");
-        g_xhl = (decltype(g_xhl))gpu_alloc((size_t)H2_MAXC * H2_MAXK * 2, "decode scratch");
-        g_xauxl = (decltype(g_xauxl))gpu_alloc((size_t)H2_MAXC * (H2_MAXK / 256 + H2_MAXK / 8) * 4, "decode scratch");
+    Scratch& s = scratch();
+    if (!s.mv_xh) {
+        s.mv_xh = (half*)gpu_alloc((size_t)H2_MAXC * H2_MAXK * 2, "decode scratch");
+        s.mv_xaux = (float*)gpu_alloc((size_t)H2_MAXC * (H2_MAXK / 256 + H2_MAXK / 8) * 4, "decode scratch");
+        s.mv_xhl = (half*)gpu_alloc((size_t)H2_MAXC * H2_MAXK * 2, "decode scratch");
+        s.mv_xauxl = (float*)gpu_alloc((size_t)H2_MAXC * (H2_MAXK / 256 + H2_MAXK / 8) * 4, "decode scratch");
     }
-    if (!g_part) {
-        g_part_n = (size_t)1 << 20;  // the largest use is 8 parts x 8 columns x 8,192 rows
-        g_part = (float*)gpu_alloc(g_part_n * 4, "split-K sums (decode)");
+    if (!s.part) {
+        s.part_n = (size_t)1 << 20;  // the largest use is 8 parts x 8 columns x 8,192 rows
+        s.part = (float*)gpu_alloc(s.part_n * 4, "split-K sums (decode)");
     }
-    if (!g_cnt) {
-        g_cnt = (decltype(g_cnt))gpu_alloc((size_t)CNT_N * 4, "decode scratch");
-        CK(cudaMemset(g_cnt, 0, (size_t)CNT_N * 4));
+    if (!s.cnt) {
+        s.cnt = (int*)gpu_alloc((size_t)CNT_N * 4, "decode scratch");
+        CK(cudaMemset(s.cnt, 0, (size_t)CNT_N * 4));
     }
 }
 }  // namespace solo
@@ -877,7 +883,7 @@ int matvec_partials(const DW& W, const float* x, int ncols, const float** part, 
     int P = 1;
     SOLO_TYPE_SWITCH(W.type, launch_mv, W, 0, W.M, x, nullptr, ncols, (int)W.M, 0, nullptr, 1, 1, st, &P);
     CK(cudaGetLastError());
-    *part = g_part;
+    *part = scratch().part;
     return P;
 }
 }  // namespace solo

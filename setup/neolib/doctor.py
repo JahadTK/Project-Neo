@@ -85,6 +85,18 @@ def doctor():
         fail("There is a P100 in this computer, but the driver does not see it.",
              ["Look at the driver's messages:  sudo dmesg | grep -i nvrm",
               "The usual causes: the BIOS setting 'Above 4G Decoding' is off, or the power cable is missing."])
+    # several cards on one port (docs/UNITY-PLAN.md): say whether the cards chosen can be used together
+    chosen = conf.gpus(c) if c else []
+    usable = [x["index"] for x in p100 if not x["small"]]
+    if len(chosen) > 1:
+        missing = [g for g in chosen if g not in usable]
+        if missing:
+            fail(f"neo.conf uses cards {c['gpus']}, but {', '.join(map(str, missing))} cannot be used.",
+                 f"The usable P100s here: {', '.join(map(str, usable)) or 'none'}")
+        else:
+            ui.ok(f"neo.conf uses {len(chosen)} cards on one port: {c['gpus']}. Each keeps a complete copy of the model, so")
+            ui.info("requests run at full speed on one card and the cards add up; a conversation can move between them.")
+            ui.info(f"Memory: about {len(chosen) * 16} GB of VRAM, and the 41 GB n-gram table is shared, counted once.")
 
     ui.head("Models")
     f = models.files(c) if c else {}

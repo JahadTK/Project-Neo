@@ -1,11 +1,16 @@
-# Project Neo
+# Project Neo Unity
 
-![Project Neo](docs/images/neo-cover.png)
+![Project Neo Unity](docs/images/neo-unity-cover.png)
 
-Project Neo is a CUDA inference engine for one model on one card: Qwen4-35B-A3B on a single Tesla P100 16 GB. It
-was written from scratch for sm_60 and for this model's GGUF; it does not link ggml or llama.cpp (one ggml header
-is borrowed for the quantized block layouts). Every weight the GPU multiplies sits in VRAM (14.03 GB, plus 0.49 GB for the MTP draft block). It serves one conversation
-at a time through an OpenAI-compatible server, with tool calls for agents.
+Project Neo is a CUDA inference engine for one model: Qwen4-35B-A3B on one or more Tesla P100 16 GB cards. It was
+written from scratch for sm_60 and for this model's GGUF; it does not link ggml or llama.cpp (one ggml header is
+borrowed for the quantized block layouts). Every weight the GPU multiplies sits in VRAM (14.03 GB per card, plus 0.49 GB
+for the MTP draft block). It serves OpenAI-compatible requests, with tool calls for agents.
+
+**Several cards, one port.** Each card keeps a complete copy of the model, so a request runs at full single-card speed
+and the cards add up: three conversations at once gave 275 tokens/s together on three cards against 92 on one. Use as
+many cards as the computer has. A conversation parked on a card that is busy with another one is handed to a free card
+in milliseconds and continues there, with the same answer and nothing read again. One card works exactly as 0.4.0 did.
 
 To install it: [Getting started](#getting-started).
 
@@ -30,7 +35,7 @@ cd Project-Neo
 ./neo setup
 ```
 
-Setup asks a few questions (which card, where the models are or should go, the context size, port, this computer only
+Setup asks a few questions (which cards, where the models are or should go, the context size, port, this computer only
 or the whole network) and does the rest: it downloads the ready-made engine (26 MB), the server's Python packages and the
 model (56.5 GB, or whatever part of it you do not have yet), checks everything, starts the server and tests it. No
 compiler and no CUDA toolkit are needed. It never uses `sudo` and installs nothing outside this folder, except the models
@@ -51,10 +56,10 @@ report holds no names or paths, so you can paste it into a GitHub issue.
 
 | | |
 | --- | --- |
-| card | Tesla P100 16 GB, with nothing else on it: Project Neo uses nearly all of its memory. Other cards do not work, and neither does the 12 GB P100. |
+| card | one or more Tesla P100 16 GB, each with nothing else on it: Project Neo uses nearly all of a card's memory. Other cards do not work, and neither does the 12 GB P100. |
 | system | 64-bit Linux with glibc (Ubuntu, Debian, Fedora, Rocky and others) and Python 3.9 or newer. Windows, WSL, macOS and Alpine are not supported. Setup was tested in clean images of Ubuntu 22.04 and 24.04, Debian 12, Fedora 45 and Rocky Linux 9. |
 | driver | NVIDIA driver 525 to 580, with the proprietary kernel module. 580 is the last branch that supports the P100; newer ones do not, and neither do the packages ending in `-open`. |
-| memory | 8 GB at least. With about 46 GB free (a 64 GB computer), the 41 GB n-gram table is kept in memory, which is fastest; with less, it is read from an SSD, which is nearly as fast. See [Memory](#memory). |
+| memory | 8 GB at least, the same for one card or three: the 41 GB n-gram table is shared by every card and counted once. With about 46 GB free (a 64 GB computer) it is kept in memory, which is fastest; with less, it is read from an SSD, which is nearly as fast. See [Memory](#memory). |
 | drive | an SSD. A hard disk is not suitable, unless the n-gram table fits into memory. |
 | processor | any 64-bit Intel or AMD processor; AVX2 is not needed. |
 
@@ -63,7 +68,8 @@ cable, which is the processor (EPS) type.
 
 ### Options for scripts
 
-Every question has an option: `./neo setup --yes --gpu 0 --models /data/models --context 64K --port 8094 --local`.
+Every question has an option: `./neo setup --yes --gpu 0 --models /data/models --context 64K --port 8094 --local`, and
+`--multi-gpu 0,1,2` for several cards.
 `--ngram DIR` keeps the 41 GB n-gram table in another folder or on another drive, `--find` searches all drives for the
 model files, `--no-download` stops if a model file is missing, `--network --api-key KEY` opens the server to the network.
 `./neo setup --help` lists them all.
@@ -166,6 +172,61 @@ Conversations with the same long system prompt share it. One answer is still wri
 
 `GET /stats` shows what is set aside. Continued answers are the same as if the conversation had never been set aside.
 
+## Several cards
+
+```bash
+./neo setup --multi-gpu 0,1,2      # or later: ./neo config gpus 0,1,2 && ./neo restart
+```
+
+Each card keeps a complete copy of the model, so a request never spans cards: its speed is the single-card speed, and
+the cards add up. 320-token answers, 64K context:
+
+| cards | conversations at once | decode rate | per answer | all of them together |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 1 | 98 tokens/s | 3.4 s | 94 tokens/s |
+| 1 | 3 | 98 tokens/s | 6.9 s | 92 tokens/s |
+| 2 | 2 | 98 tokens/s | 3.5 s | 185 tokens/s |
+| 3 | 3 | 98 tokens/s | 3.5 s | 275 tokens/s |
+| 3 | 1 | 98 tokens/s | 3.4 s | 93 tokens/s |
+| 2 | 6 | 97 tokens/s | 7.0 s | 181 tokens/s |
+| 3 | 6 | 97 tokens/s | 5.3 s | 272 tokens/s |
+
+Two columns, both in tokens/s, and they answer different questions:
+
+- **decode rate** is what one answer is written at, the figure [Results](#results) advertises (about 101 tokens/s on
+  fresh text; 98 here, where the answers are shorter). It is the same on one card and on three, because a request never
+  spans cards.
+- **all of them together** is the tokens of every conversation divided by the wall time, prompt reading included. It is
+  the throughput of the whole server, which is what several cards are for.
+
+Read the table by row: **one** conversation decodes at 98 tokens/s and the server does 94, on one card or three — there
+is nothing to add. **Three** conversations decode at 98 each on one card too, but they queue (6.9 s per answer) and the
+server manages 92 in all; on three cards they run side by side (3.5 s per answer) and the server manages 275, which is
+3.0x. The cards add throughput, not latency.
+
+![Decode rate and throughput as the cards are added](docs/images/neo-unity-scaling.png)
+
+The measurements above are from three cards because that is how many the test machine has; there is no limit in the
+server. Each card is one worker thread with its own copy of the model, so throughput grows with the number of cards
+until the computer runs out of cards, PCIe lanes or memory for the shared conversation store.
+
+With more conversations than cards they wait their turn, and the cards still add up. Requests are served in the order
+they arrived, as before. `./neo status` shows a line per card, with the requests each served.
+
+**Conversations move between cards.** A conversation parked on a card that is now busy with another one is handed to a
+free card and continues there: 7 ms for 50,000 tokens, 35 ms for 250,000, and nothing is read again.
+
+![A conversation moves to a free card](docs/images/neo-unity-handover.png)
+
+The answer is the same as if the conversation had never moved. If it cannot be handed over (it was evicted, or too
+little of it matches), the new card reads the prompt again: correct, just slower.
+
+How it works, in short: one process, one worker thread per card, one conversation store for all of them (pinned memory,
+4,096-token pages), so a parked conversation is a list of pages any card can pick up. The server decides which card
+serves a request by the conversation it belongs to: the first 512 tokens after the system prompt, or an
+`X-Conversation-Id` header if the client sends one. That is only a hint for routing; the engine still matches
+conversations by their longest common token prefix, so a wrong hint costs a handover, never a wrong answer.
+
 ## Everyday use
 
 | command | |
@@ -173,7 +234,7 @@ Conversations with the same long system prompt share it. One answer is still wri
 | `./neo start` | starts the server in the background and returns when it answers |
 | `./neo stop` | stops it; an answer in progress gets a few seconds to finish |
 | `./neo restart` | both |
-| `./neo status` | is it running, at which address, with which models |
+| `./neo status` | is it running, at which address, with which models; one line per card |
 | `./neo test` | a quick test of the running server, with a tool call |
 | `./neo logs` | the server's log (`-f` follows it) |
 | `./neo config` | shows the settings; `./neo config context 768K` changes one; `./neo restart` applies it |
@@ -207,8 +268,8 @@ have and asks before it uses or downloads anything. Starting the server by hand 
 ## Agents and programs
 
 The server speaks the OpenAI chat completions API at `http://127.0.0.1:8094/v1`. The model name can be anything; the API
-key only matters if you set one. One request runs at a time; others wait their turn, and a client that disconnects gives up
-its place.
+key only matters if you set one. One request runs at a time on each card; others wait their turn, and a client that
+disconnects gives up its place.
 
 - **Tool calls** work as with OpenAI: `tools` in, `tool_calls` out, streamed or not, several in one answer, arguments in
   the types the tool's schema asks for. In a stream, each call arrives in one piece when it is complete. `tool_choice`:
@@ -230,9 +291,10 @@ Endpoints:
 
 - `POST /v1/chat/completions`: see above.
 - `POST /v1/completions` and `POST /completion` (llama.cpp style, with llama.cpp-style `timings`).
-- `GET /v1/models`, `GET /health` (also whether a request is running and how many wait), `GET /stats` (cumulative decode
+- `GET /v1/models`, `GET /health` (also how many requests are running and how many wait), `GET /stats` (cumulative decode
   steps, drafted, accepted and emitted tokens; the context size, the batch, and the free VRAM now and when the server
-  became ready).
+  became ready; with several cards, one line per card with the requests it served and the conversations it took over or
+  handed on).
 
 Request fields: `max_tokens` (or `max_completion_tokens`, `n_predict`), `temperature`, `top_p`, `top_k`, `min_p`,
 `seed`, `stop`, `stream`, `stream_options.include_usage`, and:
@@ -248,9 +310,10 @@ top-k off). `usage.prompt_tokens_details.cached_tokens` says how much of the pro
 
 ## Running by hand
 
-`server/run.sh [CTX] [GPU] [PORT] [server args]` runs the server in the foreground. It uses the models, engine and Python
-packages of `./neo setup` if there are any, or `NEO_MODEL` (split 1; split 2 must be next to it), `engine/build` and
-`PYTHON` (with `jinja2` and `tokenizers`).
+`server/run.sh [CTX] [GPU] [PORT] [server args]` runs the server in the foreground on one card;
+`server/run_unity.sh [CTX] GPUS [PORT] [server args]` does the same for several
+(`server/run_unity.sh 65536 0,1,2 8094`). Both use the models, engine and Python packages of `./neo setup` if there are
+any, or `NEO_MODEL` (split 1; split 2 must be next to it), `engine/build` and `PYTHON` (with `jinja2` and `tokenizers`).
 
 The model files are
 [`Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf`](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/blob/main/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf)
@@ -267,16 +330,20 @@ ln -s ngram/Qwen4-35B-A3B-ngram-BF16.gguf Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of
 
 All numbers are from one Tesla P100-PCIE-16GB at stock clocks (1328 MHz, 175 W limit), tokens per second.
 
-![Project Neo against llama.cpp on the same card](docs/images/neo-speed.png)
+![Project Neo against llama.cpp on the same card](docs/images/neo-unity-speed.png)
 
-| test | Project Neo, 64K context | Project Neo, 768K context | llama.cpp d264076 | ratio |
-| --- | ---: | ---: | ---: | ---: |
-| writing, fresh text | 101.0 | 102.9 | 44.4 | 2.3x |
-| code edits (a .py file repeated with a change) | 156.7 | 156.6 | 57.7 | 2.7x |
-| doc edits (a .md file repeated with a change) | 164.9 | 164.5 | 62.0 | 2.7x |
-| reading a 38.8K-token prompt | 930 | 930 | 395 | 2.4x |
-| writing after the long read | 85.4 | 87.0 | 33.1 | 2.6x |
-| reading a 2K / 8K-token prompt | 841 / 936 | 838 / 937 | 522 / 506 | 1.6x / 1.8x |
+| test | Project Neo, 64K context | llama.cpp d264076 | ratio |
+| --- | ---: | ---: | ---: |
+| writing, fresh text | 101.1 | 44.4 | 2.3x |
+| code edits (a .py file repeated with a change) | 157.7 | 57.7 | 2.7x |
+| doc edits (a .md file repeated with a change) | 164.5 | 62.0 | 2.7x |
+| reading a 38.8K-token prompt | 920 | 395 | 2.3x |
+| writing after the long read | 86.7 | 33.1 | 2.6x |
+| reading a 2K / 8K-token prompt | 854 / 918 | 522 / 506 | 1.6x / 1.8x |
+
+These are the 0.5.0 numbers, measured against 0.4.0 on the same card in four alternating runs: fresh decode is within
+0.03% of 0.4.0, and the rest is unchanged. The 768K-context column of 0.4.0 was measured separately and is not repeated
+here; a 768K context costs nothing measurable in speed (see [Long conversations](#long-conversations-and-several-of-them)).
 
 llama.cpp is upstream commit d264076 on the same card with the same model file, built for sm_60 with CUDA 12.6, with
 its MTP drafting on (`bench/llama_ref.sh`). Project Neo drafts with the model's MTP block and with n-gram lookup.
@@ -292,13 +359,15 @@ For context, the same tests on two 2-card engines, each tensor-split over two P1
 
 | test | Project Neo, 1 card | [TK-P100](https://github.com/JahadTK/TK-P100), 2 cards | [Scream-P100](https://github.com/Megla123/Scream-P100) q4e, 2 cards |
 | --- | ---: | ---: | ---: |
-| writing, fresh text | 101.0 | 149.6 | 158.4 |
-| code / doc edits | 156.7 / 164.9 | 308 / 333 | 321 / 339 |
-| reading a 38.8K-token prompt | 930 | 1884 | 2116 |
-| writing after the long read | 85.4 | 131 | 129 |
+| writing, fresh text | 101.1 | 149.6 | 158.4 |
+| code / doc edits | 157.7 / 164.5 | 308 / 333 | 321 / 339 |
+| reading a 38.8K-token prompt | 920 | 1884 | 2116 |
+| writing after the long read | 86.7 | 131 | 129 |
 
 The 2-card engines run a different file, Unsloth's UD-Q4_K_XL GGUF of the same model, because neither of them can
-load IQ3_XXS. So this is not a like-for-like comparison of engines: it shows what one card does next to two.
+load IQ3_XXS. So this is not a like-for-like comparison of engines: it shows what one card does next to two. Those two
+engines split one request across both cards, which makes each request faster; Project Neo keeps a whole copy on each
+card, which makes more requests at once faster instead (see [Several cards](#several-cards)).
 
 ### Perplexity
 
@@ -322,6 +391,9 @@ load IQ3_XXS. So this is not a like-for-like comparison of engines: it shows wha
   means of two cold starts; a 2K prompt varies a few percent from start to start.
 - Machine: Core i9-7900X, 92 GB DDR4, P100 at PCIe x16. The 2-card engines were measured one at a time on the same
   machine, the day before.
+- Several cards: three P100s (the third on PCIe x8), 64K context, 320-token answers, greedy. N conversations started
+  together, each on its own thread, so they really overlap; "together" is the tokens of all of them divided by the wall
+  time. The handover figures are the move itself, from `/stats`, with a 768K context on two cards.
 
 ## Environment switches
 
@@ -344,6 +416,8 @@ For tests and comparisons; normal use needs none of them.
 | `SOLO_ETINY` | `8` | a separate GEMM for expert tiles of at most this many tokens; `0` turns it off |
 | `SOLO_ATTN_CELLS` | `80` | selected cells per block in the decode attention (see [Numerics](#numerics)); `0` splits the work by position, as before |
 | `SOLO_IDX_T`, `SOLO_GDN4`, `SOLO_HC_TAIL`, `SOLO_MTP_KV` | `1` | the newer indexer, decode GDN, decode hc chain and MTP catch-up; `0` restores the older ones |
+| `NEO_GPUS` | unset | the cards for `server/run_unity.sh` when `--gpus` is not given; `./neo` sets it |
+| `NEO_POOL_DEBUG` | unset | `1` logs every routing decision and handover to the server log |
 
 `engine/build/solo_cli` runs the engine without the server (prompt logits, greedy generation, timing, perplexity).
 
@@ -479,17 +553,18 @@ Server and sampler side, on the request's generated tokens only (the prompt neve
 | `engine/third_party/ggml/` | ggml's `ggml-common.h` (block layouts and grid tables), MIT |
 | `engine/data/` | the MTP draft vocabulary |
 | `neo`, `setup/` | the `./neo` command: setup, start and stop, doctor, update |
-| `server/` | the OpenAI-compatible server, its tests, and `run.sh` |
+| `server/` | the OpenAI-compatible server: `solo_server.py` (one card), `multi_gpu_server.py` (several), `pool.py` (routing and handover), its tests, and `run.sh` |
 | `release/` | how the ready-made engine is built and packed, and its notice |
 | `bench/` | speed, perplexity and quality scripts (settings in `bench/env.sh`), texts, the draft corpus and raw results |
-| `bench/charts/` | the scripts that draw the images in `docs/images/` |
+| `bench/charts/` | the scripts that draw the images in `docs/images/` (`unity_charts.py` for the ones on this page) |
+| `docs/` | `UNITY-PLAN.md`: how the several-card server works, and every measurement behind it |
 
 The bench scripts read their paths from the environment (`bench/env.sh`): `NEO_MODEL`, `PYTHON`, `CUDA_HOME`,
 `BENCH_PY` (the path to upstream Scream-P100's `bench/bench.py`), `STRATA_DIR` (the Strata v0.2.9 checkout bench.py
 reads its texts from), `LLAMA_CPP_BIN` (llama.cpp's `build/bin`, for `bench/llama_ref.sh` and
 `bench/ppl_compare.sh`), `NEO_DATA` (token files for the precision gates) and `NEO_OUT` (results).
 
-The images are drawn by `bench/charts/release_charts.py` (`python bench/charts/release_charts.py`). It needs Pillow
+The images are drawn by `bench/charts/unity_charts.py` (`python bench/charts/unity_charts.py`). It needs Pillow
 and the Windows fonts Georgia and Consolas; set `BENCH_FONTS` to the folder holding them if it is not
 `C:\Windows\Fonts`.
 
