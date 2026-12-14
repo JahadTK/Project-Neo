@@ -14,6 +14,7 @@ CONF = os.path.join(HOME, "neo.conf")
 LOG = os.path.join(STATE, "server.log")
 
 KEYS = {  # name: (default, what)
+    "variant": ("ista", "Which model file: ista (the original) or swift (thinks about half as long). Same engine, same n-gram table."),
     "model": ("", "The model file (split 1 of 2)."),
     "ngram_file": ("", "The n-gram table's file, if it is not next to the model (or in ngram/ there). It may be on another drive."),
     "ngram": ("auto", "Where the 41 GB n-gram table is read from: ram (kept in memory), drive, or auto (ram if it fits). Same answers either way."),
@@ -104,6 +105,10 @@ def check(k, v):
         v = {"ssd": "drive", "disk": "drive", "memory": "ram"}.get(v.lower(), v.lower())
         if v not in ("auto", "ram", "drive"):
             raise ValueError("ngram is auto, ram or drive (the place of the file is ngram_file)")
+    elif k == "variant":
+        v = v.lower()
+        if v not in ("ista", "swift"):
+            raise ValueError("variant is ista (the original model) or swift (thinks about half as long)")
     elif k == "api_key":
         if v and not re.fullmatch(r"[\x21-\x7e]{8,}", v):
             raise ValueError("an API key is 8 or more letters, digits or symbols, without spaces")

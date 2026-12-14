@@ -898,9 +898,12 @@ def ready():
 
 
 def conf_gpu():
-    """The card this process was given, as nvidia-smi numbers it (CUDA_VISIBLE_DEVICES is set by the launcher)."""
-    v = os.environ.get("CUDA_VISIBLE_DEVICES", "0").split(",")[0].strip()
-    return int(v) if v.isdigit() else 0
+    """The card this process was given, as the engine numbers it.
+
+    The launcher sets CUDA_VISIBLE_DEVICES to the nvidia-smi number of the card, but CUDA then renumbers the cards it
+    was given from 0: with CUDA_VISIBLE_DEVICES=1 the one visible card is device 0 to the engine. Passing the nvidia-smi
+    number on asked for a device that does not exist and the server refused to start on any card but the first."""
+    return 0
 
 
 def make_store(cards, args):

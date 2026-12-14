@@ -99,10 +99,13 @@ def doctor():
             ui.info(f"Memory: about {len(chosen) * 16} GB of VRAM, and the 41 GB n-gram table is shared, counted once.")
 
     ui.head("Models")
+    if c:
+        ui.info(f"model: {models.which(c)}; ./neo config variant ista|swift changes it")
     f = models.files(c) if c else {}
-    miss = models.status(c)["missing"] if c else list(models.BOTH)
+    both = models.both(c) if c else list(models.BOTH)
+    miss = models.status(c)["missing"] if c else list(both)
     spots = {}
-    for n in models.BOTH:
+    for n in both:
         p = f.get(n) or os.path.join(conf.HOME, "models", n)
         d = S.drive(p)
         spots.setdefault((os.stat(S.existing(p)).st_dev, d["kind"], d["fs"], d["free"]), []).append(n)

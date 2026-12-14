@@ -1,0 +1,14 @@
+# Shell scripts and the engine's sources are used on Linux: never let a Windows checkout turn their line endings into
+# CRLF, which makes bash fail with "syntax error: unexpected end of file" (server/run_unity.sh shipped that way in 0.5.0).
+* text=auto
+*.sh text eol=lf
+neo text eol=lf
+*.cu text eol=lf
+*.cuh text eol=lf
+*.cpp text eol=lf
+*.h text eol=lf
+*.py text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.txt text eol=lf
+*.gguf binary

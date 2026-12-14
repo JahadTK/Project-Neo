@@ -245,9 +245,9 @@ class Downloads(Base):
         self.assertIn("Missing in", str(r))
         self.assertEqual(Files.asked, [])
 
-    def answers(self, *a, places=None, find=None):
-        """The interactive step with typed answers."""
-        a = list(a)
+    def answers(self, *a, places=None, find=None, variant=""):
+        """The interactive step with typed answers. The variant question comes first; "" takes the suggestion."""
+        a = [variant, *a]
         ui.ASSUME_YES = False
         with mock.patch.object(ui, "interactive", lambda: True), mock.patch("builtins.input", lambda q: print(q) or a.pop(0)), \
                 mock.patch.object(models, "look", lambda c: places or []), mock.patch.object(models, "search", lambda: find or []):
@@ -260,7 +260,7 @@ class Downloads(Base):
         P = models.scan(a) + models.scan(b)
         r, out = self.answers("", places=P)
         self.assertIn("both files", out)
-        self.assertIn("only the model, 3.0 MB", out)
+        self.assertIn("only the ISTA model, 3.0 MB", out)
         self.assertEqual(r["have"][models.SPLIT1], os.path.join(a, models.SPLIT1))
         r, out = self.answers("9", "2", "y", places=P)  # a wrong number; then the model from b and the table from a
         self.assertIn("choose a number from 1 to 4", out)
@@ -295,6 +295,151 @@ class Downloads(Base):
         open(os.path.join(self.dir, models.SPLIT1 + ".part"), "wb").write(b"x" * 4_000_000)
         quiet(self.get, self.dir)
         self.check(self.dir)
+
+
+class Variants(Base):
+    """The catalogue of known model files: the default is unchanged, and Swift is a second entry."""
+
+    def test_default_is_ista(self):
+        """A setup that does not choose keeps the file it always used, and its SHA-256."""
+        v = models.variant_of({})
+        self.assertEqual((v.key, v.model), ("ista", models.SPLIT1))
+        self.assertEqual(v.sha[v.model], "6c9edd5ee7913f23bb57160408b0f9c7acf9d92354b84dcaba7bdbc0a0e5b033")
+        self.assertEqual(v.size[v.model], 15537914144)
+        self.assertEqual(models.variant_of({"variant": "nonsense"}).key, "ista")  # a stale setting never breaks a start
+
+    def test_swift(self):
+        v = models.VARIANTS["swift"]
+        self.assertEqual(v.model, "Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf")
+        self.assertEqual(v.size[v.model], 15537914080)
+        self.assertEqual(v.sha[v.model], "f16bc2bd2fec98d1b9157920e7d02cd7aa7aa5f6d7fa950d97e5a02ca3ec1a8c")
+        self.assertEqual(v.repo, "ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF")
+
+    def test_shared_table(self):
+        """Both variants need the same n-gram table, byte for byte, from the release that carries it plainly."""
+        a, b = models.VARIANTS["ista"], models.VARIANTS["swift"]
+        self.assertEqual(a.sha[models.NGRAM], b.sha[models.NGRAM])
+        self.assertEqual(a.size[models.NGRAM], b.size[models.NGRAM])
+        self.assertIn("ISTA-DASLab", b.url(models.NGRAM))  # not downloaded twice under two names
+        self.assertIn("ukisai", b.url(b.model))
+
+    def test_names_follow_the_variant(self):
+        """The engine wants the table beside split 1 under the variant's own split-2 name."""
+        for v in models.VARIANTS.values():
+            self.assertEqual(models.split2_for(v.model), v.split2)
+            self.assertEqual(models.both({"variant": v.key}), v.files())
+            self.assertIn(v.model, models.FOUND_AS)
+            self.assertIn(v.split2, models.FOUND_AS)
+
+    def test_engine_path_links_the_right_names(self):
+        """A Swift model with the table elsewhere is linked as Swift-...-00002-of-00002.gguf, not ISTA's name."""
+        v = models.VARIANTS["swift"]
+        d, t = os.path.join(self.dir, "m"), os.path.join(self.dir, "t")
+        os.makedirs(d)
+        os.makedirs(t)
+        m, n = os.path.join(d, v.model), os.path.join(t, models.BARE)
+        open(m, "wb").write(b"w" * 10)
+        open(n, "wb").write(b"t" * 10)
+        links = {}
+
+        def link(target, path):  # Windows needs a privilege for real links; the names are what this checks
+            links[os.path.basename(path)] = target
+        with mock.patch.object(models, "SIZE", {v.model: 10, models.NGRAM: 10}), mock.patch.object(os, "symlink", link):
+            e = models.engine_path({"variant": "swift", "model": m, "ngram_file": n})
+            self.assertEqual(os.path.basename(e), v.model)
+            self.assertEqual(links, {v.model: m, v.split2: n})
+            self.assertEqual(models.status({"variant": "swift", "model": m, "ngram_file": n})["missing"], [])
+
+    def test_swift_downloads_from_its_own_repo(self):
+        """Choosing Swift fetches its weights, and the table from the release that has it under the plain name."""
+        v = models.VARIANTS["swift"]
+        links = {}
+
+        calls = []
+
+        def fetch(url, path, sha, size, name):
+            calls.append(url)
+            open(path, "wb").write(b"x" * 10)
+        with mock.patch.object(models, "SIZE", {v.model: 10, models.NGRAM: 10}), \
+                mock.patch.object(models, "SHA", {v.model: "a" * 64, models.NGRAM: "b" * 64}), \
+                mock.patch.object(models.net, "fetch", fetch), \
+                mock.patch.object(os, "symlink", lambda target, path: links.update({os.path.basename(path): target})):
+            plan = {"have": {}, "get": {v.model: os.path.join(self.dir, v.model), models.NGRAM: os.path.join(self.dir, models.BARE)}}
+            models.carry_out(plan, check=False, v=v)
+        self.assertTrue(any("ukisai/Swift" in u and v.model in u for u in calls))
+        self.assertTrue(any("ISTA-DASLab" in u and models.BARE in u for u in calls))
+        self.assertEqual(links, {v.split2: os.path.realpath(os.path.join(self.dir, models.BARE))})  # the folder is complete for other programs
+
+    def test_split2_of_any_variant_is_the_table(self):
+        """A folder as Hugging Face has it (split 2 a real file) is found, whichever variant's names it uses."""
+        for v in models.VARIANTS.values():
+            d = tempfile.mkdtemp(dir=TMP)
+            open(os.path.join(d, v.model), "wb").write(b"w" * 10)
+            open(os.path.join(d, v.split2), "wb").write(b"t" * 12)
+            with mock.patch.object(models, "SIZE", {**models.SIZE, v.model: 10, models.NGRAM: 12}):
+                e = models.from_folder(d)
+            self.assertEqual(e["files"], {v.model: os.path.join(d, v.model), models.NGRAM: os.path.join(d, v.split2)})
+
+    def switch_setup(self, swift_there):
+        """An ISTA installation as setup leaves it (table in ngram/, split 2 a link to it); maybe Swift beside it."""
+        a, s = models.VARIANTS["ista"], models.VARIANTS["swift"]
+        d = os.path.join(self.dir, "models")
+        os.makedirs(os.path.join(d, "ngram"))
+        open(os.path.join(d, a.model), "wb").write(b"a" * 10)
+        open(os.path.join(d, models.NGRAM), "wb").write(b"t" * 12)
+        os.symlink(models.NGRAM, os.path.join(d, a.split2))
+        if swift_there:
+            open(os.path.join(d, s.model), "wb").write(b"s" * 11)
+        c = {k: v[0] for k, v in conf.KEYS.items()}
+        c.update(model=os.path.join(d, a.model))
+        return d, c, mock.patch.object(models, "SIZE", {a.model: 10, s.model: 11, models.NGRAM: 12})
+
+    def test_switch_to_a_file_that_is_there(self):
+        """./neo config variant swift with the file beside the current one: nothing is downloaded, the table is shared."""
+        d, c, size = self.switch_setup(True)
+        s = models.VARIANTS["swift"]
+        with size, mock.patch.object(models.net, "fetch", lambda *a: self.fail("downloaded")):
+            n, _ = quiet(models.switch, c, "swift", check=False)
+            self.assertEqual((n["variant"], n["model"]), ("swift", os.path.join(d, s.model)))
+            self.assertEqual(models.status(n)["missing"], [])
+            self.assertEqual(os.path.realpath(models.files(n)[models.NGRAM]), os.path.realpath(os.path.join(d, models.NGRAM)))
+            back, _ = quiet(models.switch, n, "ista", check=False)
+            self.assertEqual((back["variant"], back["model"]), ("ista", c["model"]))
+
+    def test_switch_downloads_only_the_weights(self):
+        """Without the Swift file, only it is downloaded, into the model's folder; the 41 GB table is not fetched again."""
+        d, c, size = self.switch_setup(False)
+        s = models.VARIANTS["swift"]
+        got = []
+
+        def fetch(url, path, sha, n, name):
+            got.append(url)
+            open(path, "wb").write(b"s" * n)
+        with size, mock.patch.object(models.net, "fetch", fetch), mock.patch.object(models, "look", lambda c: []), \
+                mock.patch.object(ui, "yes", lambda *a, **k: True), mock.patch.object(S, "drive", lambda p: {"free": 10**13}):
+            n, _ = quiet(models.switch, c, "swift", check=False)
+            self.assertEqual(len(got), 1)
+            self.assertIn("ukisai/Swift", got[0])
+            self.assertEqual(n["model"], os.path.join(d, s.model))
+            self.assertEqual(os.readlink(os.path.join(d, s.split2)), models.NGRAM)  # beside it, as the engine wants it
+            self.assertEqual(models.status(n)["missing"], [])
+
+    def test_switch_without_a_terminal_changes_nothing(self):
+        """No download without a yes: the setting stays, and the message says how."""
+        d, c, size = self.switch_setup(False)
+        with size, mock.patch.object(models.net, "fetch", lambda *a: self.fail("downloaded")), mock.patch.object(models, "look", lambda c: []), \
+                mock.patch.object(S, "drive", lambda p: {"free": 10**13}):
+            r, out = quiet(models.switch, c, "swift", check=False)
+        self.assertIsInstance(r, Stop)
+        self.assertIn("./neo setup --variant swift", " ".join(r.todo))
+
+    def test_old_settings_mean_ista(self):
+        """A neo.conf from 0.3.0 to 0.5.0 has no variant line: it is the ISTA model, as before."""
+        os.makedirs(os.path.dirname(conf.CONF), exist_ok=True)
+        open(conf.CONF, "w").write("model = /m/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf\ncontext = 65536\n")
+        c = conf.load(quiet=True)
+        self.assertEqual(c["variant"], "ista")
+        self.assertEqual(models.variant_of(c).model, models.SPLIT1)
 
 
 CARD = "0, Tesla P100-PCIE-16GB, 16384, 16270, 0, 580.196.07, 16, 16, 3, 00000000:17:00.0, 0x15F810DE, GPU-aaaa"

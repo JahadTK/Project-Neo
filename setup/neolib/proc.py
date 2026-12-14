@@ -149,7 +149,7 @@ def command(c, e):
     env.update(CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES=",".join(str(g) for g in cards), PYTHONUNBUFFERED="1", PYTHONUTF8="1")
     if len(cards) > 1:
         env["NEO_GPUS"] = ",".join(str(g) for g in cards)
-    env.setdefault("SOLO_DRAFT_SET", os.path.join(conf.ROOT, "engine/data/draft_set_qwen4.txt"))
+    env.setdefault("SOLO_DRAFT_SET", os.path.join(conf.ROOT, "engine/data", models.variant_of(c).draft_set))
     env.setdefault("SOLO_DRAFT_VOCAB", "65536")
     env.update(TABLE_ENV[models.table_place(c)[0]])
     env.setdefault("SOLO_KV_STREAM", "1")  # one memory layout for every context size; conversations can be set aside
@@ -361,6 +361,7 @@ def status():
             ui.say("The server is not running; it ended without ./neo stop. See ./neo logs, then ./neo start")
         else:
             ui.say("The server is not running. Start it:  ./neo start")
+        ui.say(f"  model     {models.which(c)}")
         ui.say(f"  models    {models.where(c)}")
         for pid in by_hand():
             ui.say(f"One was started by hand: process {pid}")
@@ -372,6 +373,7 @@ def status():
         ui.say(f"  address   {url(w)}/v1")
         ui.say(f"  state     {'ready' if st == 200 else 'loading' if st == 503 else 'not answering'}, up {ui.duration(time.time() - w['time'])}"
                + (f", {h['busy']} working, {h['waiting']} waiting" if st == 200 and "busy" in h else ""))
+        ui.say(f"  model     {models.which(c)}")
         ui.say(f"  models    {models.where(c)}; n-gram table " + ("in memory" if w.get("table") != "drive" else "read from the drive"))
         ui.say(f"  context   {w['context']} tokens" + (f", prompts read {s['batch']} at a time" if st2 == 200 else ""))
         if len(gpus) > 1:

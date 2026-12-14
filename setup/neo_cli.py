@@ -26,6 +26,7 @@ HELP = """Project Neo: Qwen4-35B-A3B on one Tesla P100.
   ./neo logs [-f]          the server's log
   ./neo doctor             check this computer (changes nothing)
   ./neo config             show the settings;  ./neo config context 256K  changes one
+  ./neo config variant swift   the other model file (ista or swift); only its 15.5 GB are downloaded
   ./neo update             get the newest version;  --rollback goes back to the one before
   ./neo service on|off     start automatically with the computer (off by default)
   ./neo uninstall          remove what setup made
@@ -84,7 +85,9 @@ def setup(a):
     c["gpus"] = pick_cards(a, c)
 
     models.NO_DOWNLOAD = a.no_download
-    plan = models.choose(c, a.models, a.ngram, a.find)
+    v = models.VARIANTS[a.variant] if a.variant else models.ask_variant(c)
+    plan = models.choose(c, a.models, a.ngram, a.find, v)
+    c["variant"] = v.key
 
     ui.head("Settings")
     if a.context is not None:
@@ -122,7 +125,7 @@ def setup(a):
         c["ngram"] = arg("ngram", a.ngram_in)
     was = c.pop("set")
     f = {**plan["have"], **plan["get"]}
-    c["model"], c["ngram_file"] = f[models.SPLIT1], f[models.NGRAM]
+    c["model"], c["ngram_file"] = f[v.model], f[models.NGRAM]
     if os.path.dirname(c["ngram_file"]) in (os.path.dirname(c["model"]), os.path.join(os.path.dirname(c["model"]), "ngram")):
         c["ngram_file"] = ""
     conf.validate(c)
@@ -130,7 +133,7 @@ def setup(a):
     ui.head("Summary")
     ui.say(f"  card{'s' if ',' in c['gpus'] else ''} {c['gpus']}, context {int(c['context']) // 1024}K, port {c['port']}, "
            + ("this computer only" if conf.is_local(c["host"]) else "open to the network, with an API key"))
-    ui.say(f"  models: {models.where(c)}")
+    ui.say(f"  models: {models.where(c)} ({models.variant_of(c).title})")
     ui.say(f"  {models.table_line(c)}")
     if c["ngram"] == "auto":
         ui.say("  (that is decided at each start; ./neo config ngram ram or drive fixes it)")
@@ -139,7 +142,7 @@ def setup(a):
     prepare(a.build)
 
     ui.head("Model files")
-    models.carry_out(plan, check=not a.skip_verify)
+    models.carry_out(plan, check=not a.skip_verify, v=v)
     ui.ok("both files are complete" + ("" if a.skip_verify else " and their SHA-256 is right"))
 
     if a.service:
@@ -227,13 +230,34 @@ def config(a):
     if a.value is None:
         ui.say(c[k])
         return 0
+    if k == "variant":  # the other variant's weights: found, or downloaded alone (the n-gram table is shared)
+        try:
+            key = conf.check(k, a.value)
+        except ValueError as e:
+            raise Stop(f"{k}: {e}")
+        c = models.switch(c, key)
+        conf.validate(c)
+        conf.save(c)
+        ui.ok(f"variant = {key}: {models.which(c)}, {conf.tilde(c['model'])}")
+        if proc.workers():
+            ui.say("It takes effect with:  ./neo restart")
+        return 0
     if k in ("model", "ngram_file") and a.value:  # a folder or a file; nothing is moved
-        n = models.SPLIT1 if k == "model" else models.NGRAM
+        n = models.variant_of(c).model if k == "model" else models.NGRAM
         p = models.clean(a.value)
+        if k == "model":  # a file says which variant it is; so does a folder with only the other variant's weights
+            named = models.FOUND_AS.get(os.path.basename(p))
+            if os.path.isfile(p) and named and named != models.NGRAM:
+                n = named
+            elif not os.path.isfile(p):
+                there = models.from_folder(p)["files"]
+                n = n if n in there else next((v.model for v in models.VARIANTS.values() if v.model in there), n)
         got = p if models.good(p, n) else models.from_folder(p)["files"].get(n)
         if not got:
             raise Stop(f"{models.NAME[n].capitalize()} is not in {p}.", "To find or download it:  ./neo setup --models DIR")
         a.value = got
+        if k == "model":  # the variant follows the file that was given
+            c["variant"] = next((v.key for v in models.VARIANTS.values() if v.model == os.path.basename(got)), c["variant"])
         if k == "model" and not c["ngram_file"]:  # the table stays where it is, unless the new folder has one too
             old = models.files(c).get(models.NGRAM)
             if models.status(dict(c, model=got))["missing"] and old and models.good(old, models.NGRAM):
@@ -269,7 +293,7 @@ def uninstall():
             ui.say(f"  {conf.tilde(p)}   ({ui.size(os.path.getsize(p))})")
         if ui.yes("Delete them too? You would have to download them again.", False, scripted=False):
             for p in mine + parts:
-                s2 = os.path.join(os.path.dirname(p), models.SPLIT2)
+                s2 = os.path.join(os.path.dirname(p), models.split2_for(p))
                 os.remove(p)
                 if os.path.islink(s2) and not os.path.exists(s2):
                     os.remove(s2)
@@ -359,6 +383,8 @@ def main():
     p = {n: sub.add_parser(n, prog=f"./neo {n}") for n in ("setup", "start", "stop", "restart", "status", "test", "chat", "logs", "doctor",
                                                          "config", "update", "service", "uninstall", "help", "_prepare", "_try", "_paths")}
     s = p["setup"]
+    s.add_argument("--variant", metavar="ista|swift", choices=list(models.VARIANTS),
+                   help="which model file: ista (the original) or swift (thinks about half as long for the same or better answers)")
     s.add_argument("--models", "--models-dir", metavar="DIR", help="where the models are, or where to download them")
     s.add_argument("--ngram", metavar="FILE_OR_DIR", help="the n-gram table (41 GB), if it is or should go somewhere else")
     s.add_argument("--ngram-in", metavar="auto|ram|drive", help="keep the n-gram table in memory, or read it from the drive (default auto: "
