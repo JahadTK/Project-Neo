@@ -8,8 +8,9 @@ borrowed for the quantized block layouts). Every weight the GPU multiplies sits 
 for the MTP draft block). It serves OpenAI-compatible requests, with tool calls for agents.
 
 **Several cards, one port.** Each card keeps a complete copy of the model, so a request runs at full single-card speed
-and the cards add up: three conversations at once gave 275 tokens/s together on three cards against 92 on one. Use as
-many cards as the computer has. A conversation parked on a card that is busy with another one is handed to a free card
+and the cards add up: three conversations at once decode at 101 tokens/s each on three cards, 304 tokens/s summed,
+against 101 on one (prompt reading left out of both; see [Several cards](#several-cards)). Use as many cards as the
+computer has. A conversation parked on a card that is busy with another one is handed to a free card
 in milliseconds and continues there, with the same answer and nothing read again. One card works exactly as 0.4.0 did.
 
 To install it: [Getting started](#getting-started).
@@ -21,6 +22,12 @@ IQ4_XS, Q4_K, Q5_K, Q6_K, Q8_0, BF16 and F32 chosen by GSQ + RCO. ISTA reports 1
 average. The model's 20B-parameter n-gram table (41 GB, BF16, used exactly as released) stays in system memory or on
 the SSD and is read one row per token; it never takes VRAM. The token embedding (BF16, 1 GB) stays in system memory
 too.
+
+**Two model files to choose from.** Setup asks which one; ISTA's is the default. The second is UkisAI's **Swift**
+([ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF), Apache
+2.0), a fine-tune of the same model that its makers trained to think for fewer tokens, quantized with ISTA's GSQ-RCO
+allocations. It runs on the same engine at the same speed and uses the same n-gram table, so switching downloads only
+its 15.5 GB of weights. How the two compare here: [Swift against ISTA](#swift-against-ista).
 
 The environment switches and binaries (`SOLO_*`, `solo_cli`, `solo_server.py`) still carry the project's early name;
 renaming them is a later change.
@@ -35,8 +42,8 @@ cd Project-Neo
 ./neo setup
 ```
 
-Setup asks a few questions (which cards, where the models are or should go, the context size, port, this computer only
-or the whole network) and does the rest: it downloads the ready-made engine (26 MB), the server's Python packages and the
+Setup asks a few questions (which cards, which model file, where the models are or should go, the context size, port,
+this computer only or the whole network) and does the rest: it downloads the ready-made engine (26 MB), the server's Python packages and the
 model (56.5 GB, or whatever part of it you do not have yet), checks everything, starts the server and tests it. No
 compiler and no CUDA toolkit are needed. It never uses `sudo` and installs nothing outside this folder, except the models
 if you choose another place for them. If it is interrupted, run it again and it continues.
@@ -69,7 +76,7 @@ cable, which is the processor (EPS) type.
 ### Options for scripts
 
 Every question has an option: `./neo setup --yes --gpu 0 --models /data/models --context 64K --port 8094 --local`, and
-`--multi-gpu 0,1,2` for several cards.
+`--multi-gpu 0,1,2` for several cards, `--variant ista|swift` for the model file.
 `--ngram DIR` keeps the 41 GB n-gram table in another folder or on another drive, `--find` searches all drives for the
 model files, `--no-download` stops if a model file is missing, `--network --api-key KEY` opens the server to the network.
 `./neo setup --help` lists them all.
@@ -178,37 +185,45 @@ Conversations with the same long system prompt share it. One answer is still wri
 ./neo setup --multi-gpu 0,1,2      # or later: ./neo config gpus 0,1,2 && ./neo restart
 ```
 
-Each card keeps a complete copy of the model, so a request never spans cards: its speed is the single-card speed, and
-the cards add up. 320-token answers, 64K context:
+Each card keeps a complete copy of the model, so a request never spans cards: it decodes at the single-card speed, and
+the cards' decode rates add up. N conversations at once, one per card, 64K context, greedy (`bench/cards.py`):
 
-| cards | conversations at once | decode rate | per answer | all of them together |
-| --- | ---: | ---: | ---: | ---: |
-| 1 | 1 | 98 tokens/s | 3.4 s | 94 tokens/s |
-| 1 | 3 | 98 tokens/s | 6.9 s | 92 tokens/s |
-| 2 | 2 | 98 tokens/s | 3.5 s | 185 tokens/s |
-| 3 | 3 | 98 tokens/s | 3.5 s | 275 tokens/s |
-| 3 | 1 | 98 tokens/s | 3.4 s | 93 tokens/s |
-| 2 | 6 | 97 tokens/s | 7.0 s | 181 tokens/s |
-| 3 | 6 | 97 tokens/s | 5.3 s | 272 tokens/s |
+| cards | conversations at once | decode rate of each | sum of the decode rates |
+| --- | ---: | ---: | ---: |
+| fresh text, 300-token answers | | | |
+| 1 | 1 | 100.9 tokens/s | 100.7 tokens/s |
+| 2 | 2 | 101.1 tokens/s | 201.5 tokens/s (2.00x) |
+| 3 | 3 | 101.8 tokens/s | 304.3 tokens/s (3.02x) |
+| a long answer, 2,048 tokens | | | |
+| 1 | 1 | 94.3 tokens/s | 94.3 tokens/s |
+| 2 | 2 | 94.7 tokens/s | 189.3 tokens/s (2.01x) |
+| 3 | 3 | 94.5 tokens/s | 283.4 tokens/s (3.01x) |
 
-Two columns, both in tokens/s, and they answer different questions:
+What the two columns mean, and what is left out of both:
 
-- **decode rate** is what one answer is written at, the figure [Results](#results) advertises (about 101 tokens/s on
-  fresh text; 98 here, where the answers are shorter). It is the same on one card and on three, because a request never
-  spans cards.
-- **all of them together** is the tokens of every conversation divided by the wall time, prompt reading included. It is
-  the throughput of the whole server, which is what several cards are for.
+- **decode rate** is what one answer is written at: the tokens it generated divided by the time spent generating them,
+  measured per request by the server. The time to read the prompt is not in it. It is the same on one card and on
+  three, because a request never spans cards.
+- **sum of the decode rates** is what all the cards write together: every token generated inside the common decode
+  window, divided by the window's length. The window runs from the moment the last conversation produced its first
+  token to the moment the first one produced its last, so all of them are decoding in it and none is reading its prompt.
+- **prompt reading** is a separate rate (prompt tokens over the time to the first token) and is in neither column; see
+  [Results](#results) for long prompts.
 
-Read the table by row: **one** conversation decodes at 98 tokens/s and the server does 94, on one card or three — there
-is nothing to add. **Three** conversations decode at 98 each on one card too, but they queue (6.9 s per answer) and the
-server manages 92 in all; on three cards they run side by side (3.5 s per answer) and the server manages 275, which is
-3.0x. The cards add throughput, not latency.
+Each figure is the mean of two clean runs, each on a freshly started server with nothing else running on the machine.
+The third card sits on PCIe x8 and is as fast as the two on x16 (100.7 tokens/s fresh, 94.6 long, alone). Greedy
+answers that are the same on every card in the long case occasionally differ by a few words between cards in the fresh
+case, through drafting (see [Numerics](#numerics)); the token counts are the same.
 
-![Decode rate and throughput as the cards are added](docs/images/neo-unity-scaling.png)
+If you measure end to end instead (all tokens over the wall time, prompt reading included), three cards give 271
+tokens/s on the fresh test: lower, because each round also waits for the prompts to be read. The 275 tokens/s that
+0.5.0 gave for three cards was a figure of that kind, with prompt reading counted in; the decode rates summed are 304.
+
+![Decode rate of each conversation and the sum of the decode rates as the cards are added](docs/images/neo-unity-scaling.png)
 
 The measurements above are from three cards because that is how many the test machine has; there is no limit in the
-server. Each card is one worker thread with its own copy of the model, so throughput grows with the number of cards
-until the computer runs out of cards, PCIe lanes or memory for the shared conversation store.
+server. Each card is one worker thread with its own copy of the model, so the sum of the decode rates grows with the
+number of cards until the computer runs out of cards, PCIe lanes or memory for the shared conversation store.
 
 With more conversations than cards they wait their turn, and the cards still add up. Requests are served in the order
 they arrived, as before. `./neo status` shows a line per card, with the requests each served.
@@ -238,6 +253,7 @@ conversations by their longest common token prefix, so a wrong hint costs a hand
 | `./neo test` | a quick test of the running server, with a tool call |
 | `./neo logs` | the server's log (`-f` follows it) |
 | `./neo config` | shows the settings; `./neo config context 768K` changes one; `./neo restart` applies it |
+| `./neo config variant swift` | the other model file (`ista` or `swift`): found if it is already here, otherwise only its 15.5 GB are downloaded, after asking; the n-gram table stays |
 | `./neo setup` | asks the questions again, for example to change the card or the models folder |
 | `./neo service on` | starts the server automatically (a systemd user service; off by default) |
 | `./neo uninstall` | removes what setup made; the models only if you say so separately |
@@ -252,7 +268,9 @@ service on.
 ```
 
 shows what is new and asks. The new version is downloaded, checked and tested on your card before anything is replaced; if
-it fails, the installed version stays and is started again. Models and settings are kept. `./neo update --rollback` goes
+it fails, the installed version stays and is started again. Models and settings are kept; a setup from before 0.5.1
+keeps the ISTA file, and `./neo config variant swift` switches afterwards if you want to. A conversation stored by one
+model file is never continued by the other: its stored state is tied to the file, so after a switch it is read again. `./neo update --rollback` goes
 back to the version before. Project Neo never looks for updates by itself.
 
 **From a version without `./neo`** (before 0.3.0), run these two once, in your Project-Neo folder:
@@ -378,6 +396,31 @@ card, which makes more requests at once faster instead (see [Several cards](#sev
 | llama.cpp ggml-cuda source (`bench/texts/ggml-cuda-12.files`) | 2.2014 | 2.2022 ± 0.031 |
 | Vim's `version9.txt` | 3.3893 | 3.3880 ± 0.052 |
 
+### Swift against ISTA
+
+![Swift against ISTA on one Tesla P100](docs/images/neo-swift.png)
+
+The two model files setup offers, on the same card with the same settings. Thinking was measured on 54 prompts with
+reasoning on (greedy, reasoning effort xhigh): the 24 reasoning prompts of `bench/hesitation_prompts.json` and 30
+original prompts with known answers (`bench/known_answers.json`), tokens counted with the model's tokenizer
+(`bench/variants.py`).
+
+| | Swift | ISTA |
+| --- | ---: | ---: |
+| reasoning tokens per answer, mean / median | 795 / 192 | 851 / 236 |
+| reasoning tokens, the 24 open tasks | 1,579 | 1,731 |
+| reasoning tokens, the 30 known-answer tasks | 169 | 146 |
+| answer tokens after the reasoning, mean | 522 | 643 |
+| time to the whole answer, mean | 12.7 s | 14.4 s |
+| known answers right | 30 of 30 | 30 of 30 |
+| perplexity, ggml-cuda source / Vim's `version9.txt` | 2.1832 / 3.3216 | 2.2014 / 3.3893 |
+| decode rate, fresh text / a 2,048-token answer | 100.8 / 93.2 | 101.3 / 94.6 |
+
+Swift's makers report about half the thinking on their benchmarks. On these prompts Swift reasoned 7% less on average
+(shorter on 34 of 54; the per-prompt ratio has a median of 0.95), wrote shorter answers and was done 12% sooner, with
+every known answer right for both. On the easy known-answer prompts it reasoned a little more than ISTA. Its perplexity
+is slightly lower on both texts. The speed is the same within 1.5%, as it should be with the same engine.
+
 ## How it was measured
 
 - Speed: upstream Scream-P100's `bench/bench.py` (Megla123/Scream-P100), one slot. Its tests: `fresh` (12 new
@@ -391,9 +434,10 @@ card, which makes more requests at once faster instead (see [Several cards](#sev
   means of two cold starts; a 2K prompt varies a few percent from start to start.
 - Machine: Core i9-7900X, 92 GB DDR4, P100 at PCIe x16. The 2-card engines were measured one at a time on the same
   machine, the day before.
-- Several cards: three P100s (the third on PCIe x8), 64K context, 320-token answers, greedy. N conversations started
-  together, each on its own thread, so they really overlap; "together" is the tokens of all of them divided by the wall
-  time. The handover figures are the move itself, from `/stats`, with a 768K context on two cards.
+- Several cards: three P100s (the third on PCIe x8), 64K context, greedy, `bench/cards.py`. N identical conversations
+  started together, one per card, streamed; each one's decode rate from the server's timings, the sum over the common
+  decode window, counted with the model's tokenizer. Two clean runs per card count, a fresh server for each. The
+  handover figures are the move itself, from `/stats`, with a 768K context on two cards.
 
 ## Environment switches
 
@@ -574,6 +618,7 @@ and the Windows fonts Georgia and Consolas; set `BENCH_FONTS` to the folder hold
   reads, and the reference it is checked against. One header, `ggml-common.h`, is borrowed for the block layouts and
   grid tables (MIT, attributed in `engine/third_party/ggml/` and `THIRD_PARTY.md`).
 - [ISTA-DASLab](https://huggingface.co/ISTA-DASLab): the GSQ-RCO quantization and the IQ3_XXS file.
+- [UkisAI](https://huggingface.co/ukisai): Swift Qwen4-35B-A3B and its GSQ-RCO IQ3_XXS file.
 - [Qwen](https://huggingface.co/Qwen): the Qwen4-35B-A3B model.
 - [Megla123/Scream-P100](https://github.com/Megla123/Scream-P100): `bench.py`, used for every speed number here, and
   the q4e engine in the 2-card comparison.

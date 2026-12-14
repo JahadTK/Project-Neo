@@ -37,6 +37,10 @@ def F(name, size, variation=None):
 def fmt(v):
     if v is None:
         return "-"
+    if isinstance(v, int):
+        return f"{v:,}" if v >= 10000 else str(v)
+    if v < 5:  # perplexities and other small ratios: their differences are in the third and fourth decimal
+        return f"{v:.4f}"
     return f"{v:.0f}" if v >= 200 else f"{v:.1f}"
 
 

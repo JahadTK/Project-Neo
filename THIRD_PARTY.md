@@ -31,5 +31,6 @@ Not included, downloaded by `./neo setup` (checked against pinned SHA-256 values
 Not included, used at run time:
 
 - The model files, from [ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) (Apache 2.0).
+- The Swift model file (optional, chosen in setup), from [ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF) (Apache 2.0); it uses the n-gram table of the ISTA-DASLab release.
 - `bench.py` from upstream [Megla123/Scream-P100](https://github.com/Megla123/Scream-P100) (`BENCH_PY`), and the
   Strata v0.2.9 texts it reads.

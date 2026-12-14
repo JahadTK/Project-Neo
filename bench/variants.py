@@ -29,9 +29,10 @@ def prompts():
 
 def norm(s):
     s = s.strip().strip("*").strip().rstrip(".").lower()
+    s = re.sub(r"(\d)\s*°?\s*c$", r"\1", s)  # 37 °C
     s = re.sub(r"\\boxed\{(.*)\}", r"\1", s)
     s = re.sub(r"[\s,$`]|degrees?|°|%|minutes?|hours?|seconds?|cm\^?2?|square centimetres?", "", s)
-    return s.replace("\\frac{2}{15}", "2/15")
+    return s.replace("\\(", "").replace("\\)", "").replace("\\frac{2}{15}", "2/15")
 
 
 def right(content, answers):
@@ -76,6 +77,11 @@ def report(pairs):
     for lp in pairs:
         label, path = lp.split("=", 1)
         data[label] = {r["id"]: r for r in map(json.loads, open(path)) if r}
+    known_ans = {p["id"]: p["answer"] for p in json.load(open(os.path.join(HERE, "known_answers.json"), encoding="utf-8"))}
+    for d in data.values():  # graded again here, so a fix to the grading applies to stored answers too
+        for i, r in d.items():
+            if i in known_ans:
+                r["right"] = right(r["content"], known_ans[i])
     labels = list(data)
     common = sorted(set.intersection(*(set(d) for d in data.values())))
     print(f"{len(common)} prompts in common\n")

@@ -55,21 +55,20 @@ def preview(d, W, H):
 
 
 # ---- Unity: several cards, one port. The three cards are the scaling story, not the single-card speed.
-def cover_unity(scale, move, link=LINK):
-    """scale: rows with cards, conv, together, per, tok. The three cards are the scaling story, but the comparison has to
-    be like for like: three conversations on three cards against three on one, not against a single conversation."""
+def cover_unity(cards, move, link=LINK):
+    """cards: {"fresh": [{cards, per, sum}, ...], ...} from bench/cards.py. The headline is the sum of decode rates with
+    prompt reading left out, next to the decode rate of each conversation, which the cards do not change."""
     W, H = 1600, 780
     im, d = canvas(W, H)
     d.text((100, 58), "Project Neo Unity", font=F(SB, 72), fill=INK)
     d.text((104, 154), "Qwen4-35B-A3B on the Tesla P100s you have: one port, one model, and conversations that move",
            font=F(S, 25), fill=GREY)
-    three = next(s for s in scale if s["cards"] == 3 and s["conv"] == 3)
-    one3 = next(s for s in scale if s["cards"] == 1 and s["conv"] == 3)
-    one1 = next(s for s in scale if s["cards"] == 1 and s["conv"] == 1)
-    stats = [(f"{three['cards']} cards", f"{three['together']:.0f}", "tokens/s, three conversations at once",
-              f"three on one card: {one3['together']:.0f} - {three['together'] / one3['together']:.1f}x"),
-             ("Per answer", f"{three['tok']:.0f}", "tokens/s on every card",
-              f"the same as one card alone ({one1['tok']:.0f})"),
+    f = cards["fresh"]
+    three, one = f[-1], f[0]
+    stats = [(f"{three['cards']} cards", f"{three['sum']:.0f}", f"tokens/s, decode rates summed, {three['cards']} at once",
+              f"one card: {one['sum']:.0f} - {three['sum'] / one['sum']:.2f}x"),
+             ("Per answer", f"{one['per']:.0f}", "tokens/s decode, one card alone",
+              f"three at once: {three['per']:.0f} on each card"),
              ("A conversation moves", f"{move[-1]['ms']:.0f}", "ms to hand 250,000 tokens over",
               "nothing read again, same answer")]
     x0, gap = 70, 30
@@ -81,7 +80,7 @@ def cover_unity(scale, move, link=LINK):
         d.text((x + 30, 326), v, font=F(MB, 96), fill=RED)
         d.text((x + 34, 444), unit, font=F(S, 21), fill=GREY)
         d.text((x + 34, 490), ref, font=F(M, 21), fill=INK)
-    d.text((100, 602), "3.25-bit GGUF (ISTA GSQ-RCO IQ3_XXS), every weight in VRAM on each card - 16 GB each, up to 768K context",
+    d.text((100, 602), "3.25-bit GGUF (ISTA GSQ-RCO IQ3_XXS, or UkisAI's Swift), every weight in VRAM on each card - 16 GB each, up to 768K context",
            font=F(S, 21), fill=GREY)
     d.text((100, 636), "One copy of the model per card, so a request never spans cards; the 41 GB n-gram table is shared, counted once",
            font=F(S, 21), fill=GREY)

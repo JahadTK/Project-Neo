@@ -384,7 +384,7 @@ def main():
                                                          "config", "update", "service", "uninstall", "help", "_prepare", "_try", "_paths")}
     s = p["setup"]
     s.add_argument("--variant", metavar="ista|swift", choices=list(models.VARIANTS),
-                   help="which model file: ista (the original) or swift (thinks about half as long for the same or better answers)")
+                   help="which model file: ista (the original, the default) or swift (UkisAI's fine-tune, trained to think for fewer tokens)")
     s.add_argument("--models", "--models-dir", metavar="DIR", help="where the models are, or where to download them")
     s.add_argument("--ngram", metavar="FILE_OR_DIR", help="the n-gram table (41 GB), if it is or should go somewhere else")
     s.add_argument("--ngram-in", metavar="auto|ram|drive", help="keep the n-gram table in memory, or read it from the drive (default auto: "

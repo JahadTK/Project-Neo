@@ -178,7 +178,7 @@ and keeps the single-card fields for compatibility.
 
 ### 9.3 Regression gate (user requirement)
 
-Run on Gup-Server, 3x P100, stock clocks, 175 W, 64K context:
+Run on the test machine, 3x P100, stock clocks, 175 W, 64K context:
 
 1. **Single card, Unity vs 0.4.0**: `bench/ab.sh` alternating A/B, `fresh` + `edits`, plus `ctx_speed` 2K/8K.
    Gate: prefill and decode within the noise of the A/B (the 0.4.0 runs set the noise band; no regression outside it).
@@ -213,7 +213,7 @@ GitHub remote is added and nothing is pushed.
 | Global eviction across workers is new logic on a proven path | `reclaim` only runs when the store is already over budget; 0.4.0's behaviour is the default when one worker is used. |
 | Host memory: 3 cards x 768K conversations + 41 GB table | Test at 64K; the budget is one number for the shared store and is reported by `/stats`. |
 
-## 12. Results (Gup-Server, 3x P100, stock clocks, 175 W)
+## 12. Results (the test machine, 3x P100, stock clocks, 175 W)
 
 ### One card: Unity against 0.4.0, alternating, 64K context
 

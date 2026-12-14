@@ -1,5 +1,24 @@
 # Changes
 
+## 0.5.1
+
+- **A correction: the several-card figure.** 0.5.0 said three cards gave 275 tokens/s together. That number was tokens
+  over wall time with prompt reading counted in, not what the cards decode. Measured properly (each conversation's decode
+  rate, and the tokens generated inside the window where all of them are decoding; prompt reading left out of both), three
+  conversations on three cards decode at 101.8 tokens/s each and **304 tokens/s summed** on the fresh test (283 on a
+  2,048-token answer), against 100.7 on one card. End to end, prompt reading included, the same test gives 271. The
+  README, the images and the wiki now give both kinds of figure, each labelled; `bench/cards.py` measures them.
+- **A second model file: Swift.** Setup asks which one, with ISTA's as the default; `--variant ista|swift` for scripts.
+  Swift ([ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF),
+  Apache 2.0) is UkisAI's fine-tune of the same model, trained to think for fewer tokens; it uses the same engine and the
+  same n-gram table. `./neo config variant swift` switches later and downloads only its 15.5 GB of weights; `./neo
+  status` and `./neo doctor` say which one is configured. A conversation stored by one file is never continued by the
+  other. Measured here: 7% less reasoning on average over 54 prompts and answers 12% sooner, the same answers right,
+  slightly lower perplexity, the same speed (see the README).
+- Fixed: the server refused to start on any card but the first one when it was given a card by number.
+- Fixed: `server/run_unity.sh` had Windows line endings in 0.5.0, which bash rejects.
+- The engine is unchanged: 0.5.1 uses 0.5.0's engine file, and greedy answers are byte-identical to 0.5.0's.
+
 ## 0.5.0 (Project Neo Unity)
 
 - **Several cards, one port.** `./neo setup --multi-gpu 0,1,2` (or `./neo config gpus 0,1,2`): each card keeps a

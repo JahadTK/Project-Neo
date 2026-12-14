@@ -48,13 +48,13 @@ class Variant:
 
 VARIANTS = {v.key: v for v in (
     Variant("ista", "Qwen4-35B-A3B, GSQ-RCO (ISTA-DASLab)",
-            "the original; every number in the README was measured with it",
+            "the original model, quantized by ISTA-DASLab (the default)",
             "the ISTA model",
             "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF", "5ad37d0645bfce69cab202c1077fad1243e25bed",
             "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf", "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf",
             15537914144, "6c9edd5ee7913f23bb57160408b0f9c7acf9d92354b84dcaba7bdbc0a0e5b033"),
     Variant("swift", "Swift Qwen4-35B-A3B, GSQ-RCO (UkisAI)",
-            "thinks about half as long for the same or better answers; same engine, same n-gram table",
+            "UkisAI's fine-tune of it, trained to think for fewer tokens; same speed, same n-gram table",
             "the Swift model",
             "ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF", "e7d39139c8de44ba535ae9b10c56bfa34870f160",
             "Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf", "Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf",
