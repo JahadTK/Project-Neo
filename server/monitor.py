@@ -302,6 +302,9 @@ class Monitor:
             "timeline": timeline[:16], "window": window,
             "warnings": self.warnings(h, cards, stored),
             "other_cards": [self.other_card(g) for i, g in sorted(gpus_tel.items()) if i not in {c["gpu"] for c in cards}],
+            # cards being loaded or taken off while the server runs (the several-card server's cards_state())
+            "card_changes": [x for x in (self.s.cards_state() if hasattr(self.s, "cards_state") else []) if x.get("state") != "ready"],
+            "live_cards": hasattr(self.s, "add_card"),
         }
         return out
 
@@ -412,7 +415,8 @@ class Monitor:
                 cards.append({"index": int(i), "name": n, "mib": int(m), "width": wdt})
         except Exception:  # noqa
             pass
-        return {"values": vals, "help": {k: conf.KEYS[k][1] for k in OFFERED}, "live": sorted(LIVE),
+        live = sorted(LIVE | ({"gpus"} if hasattr(self.s, "add_card") else set()))
+        return {"values": vals, "help": {k: conf.KEYS[k][1] for k in OFFERED}, "live": live,
                 "managed": self.managed(), "cards": cards, "hardware": self.hardware_ok()}
 
     def change(self, changes):
@@ -506,6 +510,23 @@ class Monitor:
             subprocess.Popen(cmd, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              start_new_session=True)
         threading.Thread(target=run, daemon=True).start()
+        return 200, {"ok": True}
+
+    def card(self, action, gpu):
+        """Loads the model on a card, or takes it off, while the server keeps serving."""
+        s = self.s
+        if not hasattr(s, "add_card"):
+            return 409, {"error": "This server cannot change its cards while it runs; the page restarts it instead."}
+        try:
+            gpu = int(gpu)
+            if action == "load":
+                s.add_card(gpu, wait=False)
+            elif action == "unload":
+                threading.Thread(target=s.remove_card, args=(gpu,), kwargs={"wait": True}, daemon=True).start()
+            else:
+                return 400, {"error": "action is load or unload"}
+        except Exception as e:  # noqa: EngineError and friends carry the reason
+            return 409, {"error": str(e)}
         return 200, {"ok": True}
 
     # ---- the hardware helper -------------------------------------------------------------------------

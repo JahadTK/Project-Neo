@@ -76,6 +76,15 @@ Generator::Conv Generator::export_conv(const std::vector<int>& prompt) {
     return c;
 }
 
+Generator::Conv Generator::export_next() {
+    park();  // the running one joins the list (when it is long enough to be worth keeping)
+    std::lock_guard<std::mutex> l(parked_mu_);
+    if (parked_.empty()) return {};
+    Conv c = std::move(parked_.front());
+    parked_.pop_front();
+    return c;
+}
+
 void Generator::import_conv(Conv& c) {
     if (!parking_) throw std::runtime_error("this context cannot park conversations");
     std::lock_guard<std::mutex> l(parked_mu_);

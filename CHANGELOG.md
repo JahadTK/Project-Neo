@@ -1,5 +1,22 @@
 # Changes
 
+## 0.6.1
+
+- **WebP images,** lossy and lossless, with or without transparency (ignored, as for PNG). The decoder is libwebp 1.6.0's,
+  built into the engine (BSD licence, in `THIRD_PARTY.md` and the engine's notice). Animated WebP is refused with a
+  clear 400, and the same size limits apply before anything is decoded.
+- **Cards added and taken off while the server runs,** from the web page: "Load the model here" on a free P100, "Take
+  the model off this card" in a card's pop-up, or the Cards setting on the Advanced tab. A new card loads in about 15 s
+  while the others keep writing at full speed (measured: 92 tokens/s on the card already serving, against 91 alone); a
+  card taken off first hands its conversations to the others, which continue them without reading them again. The last
+  card is never taken off. `gpus` in `neo.conf` follows.
+- The server now always runs as the several-card server, also on one card, with the cards numbered as `nvidia-smi`
+  numbers them. Fixed with it: a card list such as `1,2` was renumbered to `0,1` inside the server.
+- Fixed: a request forcing a tool call (`tool_choice`) with several tools chose the tool on the first card's engine,
+  whichever card served the request.
+- The web page shows every card in number order, Neo's solid and the others dashed.
+- Text answers are byte-identical to 0.6.0's (ISTA and Swift).
+
 ## 0.6.0
 
 - **Images.** The model reads PNG and JPEG images in chat messages, OpenAI style (`image_url` parts with base64 data

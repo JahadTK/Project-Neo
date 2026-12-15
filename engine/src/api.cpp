@@ -219,6 +219,20 @@ int solo_conv_import(void* h, void* handle) {
         return -1;
     }
 }
+// A card being taken out (several cards): its conversations one by one, the running one included, to be imported by another
+// card (solo_conv_import). Null when none is left. Call it when the card serves nothing.
+void* solo_conv_export_next(void* h) {
+    auto* c = (SoloCtx*)h;
+    try {
+        solo_set_device(h);
+        Generator::Conv conv = c->g->export_next();
+        if (conv.seq.empty() && conv.pages.empty()) return nullptr;
+        return new ConvHandle{std::move(conv)};
+    } catch (const std::exception& e) {
+        fprintf(stderr, "solo_conv_export_next: %s\n", e.what());
+        return nullptr;
+    }
+}
 int solo_conv_tokens(void* handle) { return (int)((ConvHandle*)handle)->c.seq.size(); }
 // give the references back: after a failed import, or when the target already had a better copy
 void solo_conv_free(void* handle) { delete (ConvHandle*)handle; }
@@ -422,10 +436,12 @@ void solo_stats(void* h, long* s) {
 void solo_close(void* h) {
     auto* c = (SoloCtx*)h;
     try {
+        solo_set_device(h);  // its card and scratch: a card taken out is closed from another thread than the one that served it
         c->g->store_all();
     } catch (const std::exception& e) {
         fprintf(stderr, "solo_close: %s%c", e.what(), 10);
     }
+    std::lock_guard<std::mutex> load(g_load_mu);  // the allocator's bookkeeping is shared with a card that may be loading now
     delete c;
 }
 // ---- storage for parked conversations (disk.h), switched on here rather than by SOLO_PARK_DIR at load: by the pool for

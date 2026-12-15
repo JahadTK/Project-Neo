@@ -637,7 +637,7 @@ class Images(Base):
             n, _ = quiet(models.images_on, c, check=False)
             self.assertEqual((n["images"], n["projector_file"]), ("on", ""))
             self.assertEqual(models.projector(n), os.path.join(d, models.PROJECTOR))
-            self.assertIn("on, PNG and JPEG", models.images_line(n))
+            self.assertIn("on, PNG, JPEG and WebP", models.images_line(n))
 
     def test_on_downloads_only_the_projector(self):
         d, c, size = self.installed(False)
@@ -665,6 +665,16 @@ class Images(Base):
         d, c, size = self.installed(False)
         with size:
             self.assertIn("missing", models.images_line(dict(c, images="on")))
+
+    def test_always_the_several_card_server(self):
+        """One card or several: multi_gpu_server.py with every card visible, numbered as nvidia-smi shows them."""
+        d, c, size = self.installed(True)
+        with size, mock.patch.object(engine, "python", lambda: "py"), mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "3"}):
+            for g in ("1", "0,2"):
+                cmd, env = proc.command(dict(c, gpus=g), {"path": "lib.so"})
+                self.assertTrue(cmd[2].endswith("multi_gpu_server.py"))
+                self.assertNotIn("CUDA_VISIBLE_DEVICES", env)
+                self.assertEqual((env["NEO_GPUS"], env["CUDA_DEVICE_ORDER"]), (g, "PCI_BUS_ID"))
 
     def test_memory(self):
         """With images on the encoder's 2 GB count before the table is kept in memory."""

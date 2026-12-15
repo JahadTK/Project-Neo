@@ -84,7 +84,10 @@ public:
     // Handover between cards: the parked conversation that shares the longest start with `prompt`, moved out of this list
     // with its references (the engine's own matching rule, the same one prefill uses). A default Conv when none is parked.
     Conv export_conv(const std::vector<int>& prompt);
-    void import_conv(Conv& c);  // takes it over; the caller must not use it afterwards
+    void import_conv(Conv& c);
+    // A card being taken out: the running conversation parked first, then the parked one used longest ago, out of the list
+    // with its references (empty when none is left). For moving them all to another card.
+    Conv export_next();  // takes it over; the caller must not use it afterwards
     // conversations that the memory budget pushes out go to files in dir, up to limit bytes (disk.h); fingerprint: everything their bits depend on
     void set_storage(const std::string& dir, size_t limit, const std::string& fingerprint);
     void set_storage(std::shared_ptr<DiskStore> d);  // one store for several cards (the pool makes it)

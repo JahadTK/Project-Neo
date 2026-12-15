@@ -61,13 +61,13 @@ public:
     const VisionParams& params() const;
 
     // What an image would become, from its header alone (nothing is decoded): its size, the size it is resized to and the
-    // token grid. Throws, with a reason fit for a client, on anything but a readable PNG or JPEG of a sane size.
+    // token grid. Throws, with a reason fit for a client, on anything but a readable PNG, JPEG or WebP of a sane size.
     struct Info {
         int w = 0, h = 0, rw = 0, rh = 0, nx = 0, ny = 0;
     };
     Info probe(const uint8_t* data, size_t n) const;
 
-    // An image file (PNG or JPEG) or raw bytes, encoded. Throws on a bad image.
+    // An image file (PNG, JPEG or WebP) or raw bytes, encoded. Throws on a bad image.
     VisionResult encode_file(const std::string& path) const;
     VisionResult encode_bytes(const uint8_t* data, size_t n) const;
     // An already decoded image (8-bit RGB), resized and normalised as usual. Throws on a malformed one.

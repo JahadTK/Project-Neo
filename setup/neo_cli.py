@@ -27,7 +27,7 @@ HELP = """Project Neo: Qwen4-35B-A3B on one Tesla P100.
   ./neo doctor             check this computer (changes nothing)
   ./neo config             show the settings;  ./neo config context 256K  changes one
   ./neo config variant swift   the other model file (ista or swift); only its 15.5 GB are downloaded
-  ./neo config images on       image input (PNG, JPEG); downloads the 0.9 GB image projector
+  ./neo config images on       image input (PNG, JPEG, WebP); downloads the 0.9 GB image projector
   ./neo update             get the newest version;  --rollback goes back to the one before
   ./neo service on|off     start automatically with the computer (off by default)
   sudo ./neo hardware enable   the web page's Hardware tab: power limits, clocks, fans (disable, status)
@@ -129,7 +129,7 @@ def setup(a):
     if a.images is not None:
         c["images"] = arg("images", a.images)
     else:
-        c["images"] = "on" if ui.yes("Image input (PNG and JPEG in chat messages)? It needs the image projector, a 0.9 GB download, and "
+        c["images"] = "on" if ui.yes("Image input (PNG, JPEG and WebP in chat messages)? It needs the image projector, a 0.9 GB download, and "
                                      "about 2 GB of memory; text answers are the same either way.", c["images"] == "on") else "off"
     was = c.pop("set")
     f = {**plan["have"], **plan["get"]}

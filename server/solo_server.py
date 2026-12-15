@@ -181,6 +181,9 @@ class Engine:
             L.solo_conv_import.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
             L.solo_conv_tokens.argtypes = [ctypes.c_void_p]
             L.solo_conv_free.argtypes = [ctypes.c_void_p]
+            if hasattr(L, "solo_conv_export_next"):
+                L.solo_conv_export_next.restype = ctypes.c_void_p
+                L.solo_conv_export_next.argtypes = [ctypes.c_void_p]
         if self.can_share and (device or store):
             self.h = L.solo_open_dev(model.encode(), ctx, batch, 1 if mtp else 0, 1 if lookup else 0, device, store)
         else:
@@ -304,6 +307,10 @@ class Engine:
         ids = [int(t) for t in prompt_ids]  # the engine matches token ids, not the routing key
         arr = (ctypes.c_int * max(1, len(ids)))(*ids)
         return self.L.solo_conv_export(self.h, arr, len(ids)) or None
+
+    def conv_export_next(self):
+        """Detach any conversation of this card, the running one included (a card being taken out); None when none is left."""
+        return self.L.solo_conv_export_next(self.h) or None
 
     def conv_tokens(self, handle):
         """How many tokens the exported conversation holds (for the log)."""
@@ -698,7 +705,7 @@ def forced_call(ids, p, reply, client, names, worker=None):
     opening = [t for t, m in MARKS.items() if m == tool_calls.OPEN]
     name = names[0]
     if len(names) > 1:
-        name, r = pick_tool(ids + opening + TOK.encode("\n<function=", add_special_tokens=False).ids, p, names, client)
+        name, r = pick_tool(ids + opening + TOK.encode("\n<function=", add_special_tokens=False).ids, p, names, client, worker)
         parts.append(r)
     start = f"\n<function={name}>\n"
     reply.text("content", tool_calls.OPEN + start)
@@ -810,6 +817,9 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(changes, dict):
                 return self._fail(400, "changes: an object of setting: value")
             return self._json(200, {"results": MON.change(changes)})
+        if path == "/neo/cards":
+            code, obj = MON.card(p.get("action"), p.get("gpu"))
+            return self._json(code, obj)
         if path == "/neo/restart":
             code, obj = MON.restart(p.get("when", "after"), bool(p.get("keep", True)), p.get("attach_gb"))
             return self._json(code, obj)
@@ -1027,6 +1037,127 @@ def stop_and_store(grace=8.0):
         os._exit(0)
 
 
+CARDS = {}  # nvidia-smi number -> {"state": loading | ready | removing | failed, "since", "error"}; see cards_state()
+LOAD_S = []  # how long the cards took to load, for the progress of the next one
+CARDS_MU = threading.Lock()
+
+
+def cards_state():
+    """Every card the server has or is loading or taking out, by nvidia-smi number: its state (loading, ready, removing,
+    failed), seconds in it, the loading progress from 0 to 1 (an estimate from how long the earlier cards took), and for a
+    card in the pool what it is doing."""
+    out = []
+    live = {w.gpu: w for w in POOL.workers} if POOL else {}
+    with CARDS_MU:
+        items = sorted(CARDS.items())
+    for g, c in items:
+        e = dict(c, gpu=g, seconds=round(time.time() - c["since"], 1))
+        if c["state"] == "loading":
+            est = (sum(LOAD_S) / len(LOAD_S)) if LOAD_S else 60.0
+            e["progress"] = round(min(0.99, e["seconds"] / max(est, 1.0)), 2)
+        elif c["state"] == "ready":
+            e["progress"] = 1.0
+        w = live.get(g)
+        if w is not None:
+            e.update(busy=w.busy, served=w.served, conversation=w.key is not None)
+        e.pop("since", None)
+        out.append(e)
+    return out
+
+
+def _remember_cards():
+    """neo.conf's gpus follows the cards the server has, so that a restart keeps them (only in an installation set up by
+    ./neo; quietly nothing otherwise)."""
+    try:
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "setup"))
+        from neolib import conf  # noqa: E402
+        c = conf.load(quiet=True)
+        if c is None:
+            return
+        c["gpus"] = ",".join(str(w.gpu) for w in sorted(POOL.workers, key=lambda w: w.gpu))
+        conf.save(c)
+    except Exception as e:  # noqa: BLE001 - the server goes on; the setting is only for the next start
+        print(f"solo: neo.conf not updated with the cards: {e}", file=sys.stderr, flush=True)
+
+
+def add_card(gpu, wait=False):
+    """Load the model on card `gpu` (nvidia-smi's number) while the other cards go on serving, and add it to the pool when
+    it is ready: it shares their conversation store and storage. Returns at once (wait=False) or when done; the progress is
+    in cards_state(). Raises EngineError if the card is already there or the server cannot add cards."""
+    global VOCAB_N
+    gpu = int(gpu)
+    if POOL is None or POOL.store is None:
+        raise EngineError("cards can be added only to the several-card server (server/multi_gpu_server.py)")
+    with CARDS_MU:
+        if CARDS.get(gpu, {}).get("state") in ("loading", "ready", "removing"):
+            raise EngineError(f"card {gpu} is already {CARDS[gpu]['state']}")
+        CARDS[gpu] = {"state": "loading", "since": time.time()}
+
+    def run():
+        t0 = time.time()
+        try:
+            e = Engine(ARGS.lib, ARGS.model, ARGS.ctx, ARGS.batch, not ARGS.no_mtp, not ARGS.no_lookup, device=gpu, store=POOL.store)
+            if e.n_batch != POOL.workers[0].engine.n_batch:  # one fingerprint and one store layout for every card
+                e.close()
+                raise EngineError(f"card {gpu} chose a prompt batch of {e.n_batch}, the others {POOL.workers[0].engine.n_batch} "
+                                  "(less free VRAM?); set --batch to the same for all")
+            if DISK is not None and e.L.solo_disk_attach(e.h, DISK) != 0:
+                e.close()
+                raise EngineError(f"card {gpu} does not park conversations, so it cannot share their storage")
+            LOAD_S.append(time.time() - t0)
+            POOL.add(pool.Worker(None, gpu, e))
+            with CARDS_MU:
+                CARDS[gpu] = {"state": "ready", "since": time.time()}
+            print(f"solo: card {gpu} added in {time.time() - t0:.0f} s", file=sys.stderr, flush=True)
+            _remember_cards()
+        except Exception as ex:  # noqa: BLE001
+            with CARDS_MU:
+                CARDS[gpu] = {"state": "failed", "since": time.time(), "error": str(ex)}
+            print(f"solo: card {gpu} could not be added: {ex}", file=sys.stderr, flush=True)
+    th = threading.Thread(target=run, daemon=True)
+    th.start()
+    if wait:
+        th.join()
+        if CARDS[gpu]["state"] != "ready":
+            raise EngineError(CARDS[gpu].get("error", "the card was not added"))
+
+
+def remove_card(gpu, wait=False, timeout=None):
+    """Take the model off card `gpu`: no new requests go to it, its running answer finishes, its conversations move to
+    another card (or, if that fails, to storage when it is on), then its VRAM is freed. Never the last card. Returns at
+    once (wait=False) or when done; see cards_state(). Raises EngineError for the last card or a card that is not there."""
+    global WORKER
+    gpu = int(gpu)
+    w = next((x for x in POOL.workers if x.gpu == gpu), None) if POOL else None
+    if w is None:
+        raise EngineError(f"card {gpu} is not serving")
+    if len([x for x in POOL.workers if not x.leaving]) < 2:
+        raise EngineError("the last card cannot be taken out")
+    with CARDS_MU:
+        CARDS[gpu] = {"state": "removing", "since": time.time()}
+
+    def run():
+        global WORKER
+        try:
+            moved, tokens = POOL.remove(w, timeout)
+            WORKER = POOL.workers[0]
+            w.engine.close()
+            with CARDS_MU:
+                CARDS.pop(gpu, None)
+            print(f"solo: card {gpu} taken out; {moved} conversations ({tokens} tokens) moved to another card", file=sys.stderr, flush=True)
+            _remember_cards()
+        except Exception as ex:  # noqa: BLE001
+            with CARDS_MU:
+                CARDS[gpu] = {"state": "ready" if w in POOL.workers else "failed", "since": time.time(), "error": str(ex)}
+            print(f"solo: card {gpu} could not be taken out: {ex}", file=sys.stderr, flush=True)
+    th = threading.Thread(target=run, daemon=True)
+    th.start()
+    if wait:
+        th.join()
+        if gpu in CARDS:
+            raise EngineError(CARDS[gpu].get("error", "the card was not taken out"))
+
+
 def stopper(grace):
     """SIGTERM: new requests are refused, the current answer gets `grace` seconds, then the process ends."""
     def run():
@@ -1066,13 +1197,12 @@ def conf_gpu():
 
 
 def make_store(cards, args):
-    """The one conversation store every card shares, or None for one card (which makes its own).
+    """The one conversation store every card shares (the several-card server makes it also for one card, so that cards can
+    be added while it runs), or None for the plain one-card server (which makes its own).
 
     The slab sizes come from the model file, not from a loaded model: the store has to exist before the first card loads
     (engine/src/model.h, Model::store_sizes). The model checks them again when it attaches, so a disagreement fails at load.
     """
-    if len(cards) < 2:
-        return None
     L = ctypes.CDLL(args.lib)
     if not hasattr(L, "solo_store_sizes"):
         raise EngineError("this engine library cannot share a conversation store between cards (it is older than 0.5.0); "
@@ -1192,13 +1322,15 @@ def main(gpus=None):
             sys.exit(f"solo: cannot start: {e}")
         print(f"solo: image input on ({os.path.basename(ARGS.mmproj)}, at most {VISION.max_tokens} tokens an image"
               f"{', http(s) URLs fetched' if ARGS.image_fetch else ''})", file=sys.stderr, flush=True)
-    store = make_store(cards, ARGS)  # one store for every card, so a conversation can move between them
+    store = make_store(cards, ARGS) if gpus else None  # one store for every card, so a conversation can move between them
     got = [None] * len(cards)
 
     def load(i):  # not in the main thread, which has to stay free for signals
         try:
+            t0 = time.time()
             got[i] = Engine(ARGS.lib, ARGS.model, ARGS.ctx, ARGS.batch, not ARGS.no_mtp, not ARGS.no_lookup,
                             device=cards[i], store=store)
+            LOAD_S.append(time.time() - t0)
         except AttributeError as e:  # a function is missing
             got[i] = f"the engine library belongs to another version ({str(e).split(':')[-1].strip()} is missing). Run ./neo setup, or build "                      "it again with engine/build.sh"
         except (EngineError, OSError) as e:
@@ -1214,6 +1346,7 @@ def main(gpus=None):
             print(f"solo: cannot start: card {cards[i]}: {got[i]}", file=sys.stderr, flush=True)
             os._exit(1)
     workers = [pool.Worker(i, cards[i], got[i]) for i in range(len(cards))]
+    CARDS.update({g: {"state": "ready", "since": time.time()} for g in cards})
     VOCAB_N = got[0].L.solo_n_vocab(got[0].h)  # ids from here on are image tokens (images.py)
     POOL = pool.Pool(workers, store)
     WORKER = workers[0]  # the paths that do not route (one card)

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(solo_p100 LANGUAGES CXX CUDA)
+project(solo_p100 LANGUAGES C CXX CUDA)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CUDA_STANDARD 17)
@@ -51,6 +51,14 @@ set(SOLO_SRC
   src/model.cu
 )
 add_library(solo STATIC ${SOLO_SRC})
+# libwebp's decoder (third_party/libwebp, unchanged, decoder files only), for WebP images. Plain C at the baseline of the
+# target (SSE2 on x86-64): its SSE4.1 paths stay off, so the release library still runs on any 64-bit machine.
+file(GLOB WEBP_SRC third_party/libwebp/src/dec/*.c third_party/libwebp/src/dsp/*.c third_party/libwebp/src/utils/*.c)
+add_library(webpdec STATIC ${WEBP_SRC})
+target_include_directories(webpdec PUBLIC third_party/libwebp)
+set_target_properties(webpdec PROPERTIES POSITION_INDEPENDENT_CODE ON C_VISIBILITY_PRESET hidden)
+target_compile_options(webpdec PRIVATE -O2 -w)
+target_link_libraries(solo PUBLIC webpdec)
 # The vision encoder is the one part that wants AVX2: it is plain CPU code, and the rest of the engine is CUDA. The library
 # stays generic x86-64 (the release file must run on any 64-bit machine), so the AVX2 kernels live in their own translation
 # unit, compiled with -mavx2 -mfma, and vision.cpp picks them at run time when the CPU has them.
@@ -106,6 +114,8 @@ target_link_libraries(bench_moe PRIVATE solo)
 
 add_library(solo_api SHARED src/api.cpp)
 target_link_libraries(solo_api PRIVATE solo)
+# libwebp marks its API for export; it stays inside, so a program that loads its own libwebp next to this one is not confused
+target_link_options(solo_api PRIVATE "-Wl,--exclude-libs,libwebpdec.a")
 add_executable(bench_ls tests/bench_ls.cu)
 target_link_libraries(bench_ls PRIVATE solo)
 add_executable(test_ls tests/test_ls.cu)

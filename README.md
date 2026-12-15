@@ -11,9 +11,10 @@ for the MTP draft block). It serves OpenAI-compatible requests, with tool calls 
 and the cards add up: three conversations at once decode at 101 tokens/s each on three cards, 304 tokens/s summed,
 against 101 on one (prompt reading left out of both; see [Several cards](#several-cards)). Use as many cards as the
 computer has. A conversation parked on a card that is busy with another one is handed to a free card
-in milliseconds and continues there, with the same answer and nothing read again. One card works exactly as 0.4.0 did.
+in milliseconds and continues there, with the same answer and nothing read again. Cards can be added and taken off while
+the server runs, and one card gives the same answers as before.
 
-**Images and a web page (0.6.0).** The model reads PNG and JPEG images in chat messages; the encoder runs on the CPU
+**Images and a web page.** The model reads PNG, JPEG and WebP images in chat messages; the encoder runs on the CPU
 and an image is read once per conversation ([Images](#images)). The server also serves a page at its own address: live
 speed, cards, memory, drives and power, the recent requests and a timeline, the settings, and (if you turn it on) power
 limits, clocks and fan curves ([The web page](#the-web-page)).
@@ -191,6 +192,11 @@ Conversations with the same long system prompt share it. One answer is still wri
 ./neo setup --multi-gpu 0,1,2      # or later: ./neo config gpus 0,1,2 && ./neo restart
 ```
 
+Cards can also be added and taken off while the server runs, from the web page ("Load the model here" on a free P100,
+or the Cards setting on the Advanced tab): the new card loads in about 15 seconds while the others keep writing at full
+speed, and a card taken off first hands its conversations to the others, which continue them without reading them
+again. `gpus` in `neo.conf` follows. Since 0.6.1 the server always runs this way, even on one card.
+
 Each card keeps a complete copy of the model, so a request never spans cards: it decodes at the single-card speed, and
 the cards' decode rates add up. N conversations at once, one per card, 64K context, greedy (`bench/cards.py`):
 
@@ -282,9 +288,10 @@ another device if the server is open to the network. It is dark, refreshes every
   processor, and tokens per watt-hour); every card in the computer; the queue, the latest requests (click one for its
   details, or open the last 100) and a timeline of what each card did over the last 1 to 60 minutes. Each panel opens
   a pop-up with more: every processor thread, each drive, each card's clocks, link and limits. A free P100 offers
-  "Load the model here" (the server restarts with that card added).
-- **Advanced:** the settings of `neo.conf`, each with an explanation. A setting marked *restart* waits for "Apply and
-  restart"; if answers are being written or conversations are parked then, the page asks first: restart after the
+  "Load the model here": the model loads there in about 15 seconds while the other cards keep serving. A card's
+  pop-up has "Take the model off this card", which first moves its conversations to the other cards.
+- **Advanced:** the settings of `neo.conf`, each with an explanation. The Cards setting applies while the server runs (see
+  [Several cards](#several-cards)). A setting marked *restart* waits for "Apply and restart"; if answers are being written or conversations are parked then, the page asks first: restart after the
   answers or now, and whether to store the parked conversations on the drive so they continue afterwards (those of
   2,048 tokens or more). More engine options (drafting, the loop guard, prompt reading, image limits, the model name apps
   see) are under "More engine options". The server's log is at the bottom.
@@ -357,7 +364,7 @@ disconnects gives up its place.
 - **Text stays text:** control tokens such as `<|im_end|>` inside a message, a file or a tool result are read as ordinary
   characters, so they cannot end a message or pose as another one. `/v1/completions` takes raw prompts, control tokens
   included.
-- **Images:** `image_url` parts with PNG or JPEG, when image input is on; see [Images](#images).
+- **Images:** `image_url` parts with PNG, JPEG or WebP, when image input is on; see [Images](#images).
 - Not supported: `n` above 1, `logprobs`, `response_format` (ignored).
 
 Endpoints:
@@ -383,7 +390,7 @@ top-k off). `usage.prompt_tokens_details.cached_tokens` says how much of the pro
 
 ## Images
 
-The model reads images: PNG and JPEG in chat messages, several per message and per conversation. Turn it on in setup, or
+The model reads images: PNG, JPEG and WebP (lossy or lossless) in chat messages, several per message and per conversation. Turn it on in setup, or
 later with `./neo config images on`, which downloads the image projector (`mmproj-Qwen4-35B-A3B-BF16.gguf`, 0.9 GB, from
 the ISTA-DASLab release at the same pinned revision as the model, SHA-256 checked) and `./neo restart`. It is off by
 default; off, nothing of it loads and text answers are byte for byte what they were.
@@ -406,12 +413,14 @@ default; off, nothing of it loads and text answers are byte for byte what they w
   comes back after another one, or moves to another card, keeps its images where they were read; `timings.images_reused`
   counts them. Recently encoded images are also kept for a while (`image_cache_mb`, 256 MB), so the same picture in a
   new conversation is not encoded again either.
-- **Images are data URLs** (`data:image/png;base64,...`, or `image/jpeg`). The server fetches `http(s)` URLs only with
-  `./neo config image_fetch on`; it never does by default, because a server that fetches URLs for its clients can be made
-  to reach addresses they cannot. Files up to 20 MB (`image_max_mb`). `image_threads` sets the encoder's threads. All of
-  these are on the web page too; `image_fetch` and `image_max_mb` apply without a restart.
-- **What is refused,** with a 400 that names the image: WebP, GIF and other formats (convert them to PNG or JPEG), a file
-  that is cut off or damaged, more than 50 megapixels, a side over 32,768 pixels or sides more than 200 times apart, and
+- **Images are data URLs** (`data:image/png;base64,...`, or `image/jpeg`, `image/webp`). Transparency is ignored, as
+  the model's own processor ignores it. The server fetches `http(s)` URLs only with `./neo config image_fetch on`; it
+  never does by default, because a server that fetches URLs for its clients can be made to reach addresses they cannot.
+  Files up to 20 MB (`image_max_mb`). `image_threads` sets the encoder's threads. All of these are on the web page too;
+  `image_fetch` and `image_max_mb` apply without a restart.
+- **What is refused,** with a 400 that names the image: GIF, animated WebP and other formats (convert them to PNG, JPEG
+  or WebP), a file that is cut off or damaged, more than 50 megapixels, a side over 32,768 pixels or sides more than 200
+  times apart, and
   images in other than user messages. An image that cannot be read always fails the request; it is never dropped.
 - A conversation with images is stored, parked and handed between cards like any other.
 

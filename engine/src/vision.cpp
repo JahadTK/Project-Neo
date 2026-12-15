@@ -27,6 +27,7 @@
 #define STBI_NO_HDR
 #define STBI_NO_LINEAR
 #include "../third_party/stb/stb_image.h"
+#include "src/webp/decode.h"  // libwebp's decoder (third_party/libwebp)
 
 
 namespace solo {
@@ -139,20 +140,22 @@ void matmul_mt(const float* W, const float* X, float* Y, int M, int K, int T, in
 const int64_t g_max_pixels = (int64_t)env_int("SOLO_VISION_MAX_PIXELS", 50000000);
 constexpr int kMaxSide = 32768;
 
-// The format, from the first bytes; PNG and JPEG only, with a clear reason for anything else.
+bool is_webp(const uint8_t* d, size_t n) { return n >= 12 && !memcmp(d, "RIFF", 4) && !memcmp(d + 8, "WEBP", 4); }
+
+// The format, from the first bytes; PNG, JPEG and WebP, with a clear reason for anything else.
 void check_format(const uint8_t* d, size_t n) {
     if (n == 0) throw std::runtime_error("the image is empty");
     if (n >= 8 && !memcmp(d, "\x89PNG\r\n\x1a\n", 8)) return;
     if (n >= 3 && d[0] == 0xFF && d[1] == 0xD8 && d[2] == 0xFF) return;
+    if (is_webp(d, n)) return;
     const char* what = nullptr;
-    if (n >= 12 && !memcmp(d, "RIFF", 4) && !memcmp(d + 8, "WEBP", 4)) what = "WebP";
-    else if (n >= 6 && (!memcmp(d, "GIF87a", 6) || !memcmp(d, "GIF89a", 6))) what = "GIF";
+    if (n >= 6 && (!memcmp(d, "GIF87a", 6) || !memcmp(d, "GIF89a", 6))) what = "GIF";
     else if (n >= 2 && d[0] == 'B' && d[1] == 'M') what = "BMP";
     else if (n >= 12 && !memcmp(d + 4, "ftyp", 4)) what = "HEIF/AVIF";
     else if (n >= 4 && (!memcmp(d, "II*\0", 4) || !memcmp(d, "MM\0*", 4))) what = "TIFF";
     else if (n >= 5 && (!memcmp(d, "<?xml", 5) || !memcmp(d, "<svg", 4))) what = "SVG";
-    if (what) throw std::runtime_error(fmt("%s images are not supported; send PNG or JPEG", what));
-    throw std::runtime_error("not a PNG or JPEG image");
+    if (what) throw std::runtime_error(fmt("%s images are not supported; send PNG, JPEG or WebP", what));
+    throw std::runtime_error("not a PNG, JPEG or WebP image");
 }
 
 // Whether a JPEG is whole: its segments walked by their lengths (so an EXIF thumbnail, with markers of its own, is skipped
@@ -191,7 +194,12 @@ void header(const uint8_t* data, size_t n, int* w, int* h) {
             throw std::runtime_error(fmt("the image is %lldx%lld; at most %lld pixels and %d per side are accepted", (long long)pw,
                                          (long long)ph, (long long)g_max_pixels, kMaxSide));
     }
-    if (!stbi_info_from_memory(data, (int)n, w, h, &c))
+    if (is_webp(data, n)) {  // the size from its header, before anything is decoded
+        WebPBitstreamFeatures f;
+        if (WebPGetFeatures(data, n, &f) != VP8_STATUS_OK) throw std::runtime_error("cannot read the WebP image");
+        if (f.has_animation) throw std::runtime_error("animated WebP images are not supported; send a single frame");
+        *w = f.width, *h = f.height;
+    } else if (!stbi_info_from_memory(data, (int)n, w, h, &c))
         throw std::runtime_error(fmt("cannot read the image (%s)", stbi_failure_reason()));
     if (*w < 1 || *h < 1) throw std::runtime_error("the image has no pixels");
     if (*w > kMaxSide || *h > kMaxSide || (int64_t)*w * *h > g_max_pixels)
@@ -237,6 +245,16 @@ void par(int n, int nthreads, F f) {
 Image decode(const uint8_t* data, size_t n) {
     int w = 0, h = 0, c = 0;
     header(data, n, &w, &h);
+    if (is_webp(data, n)) {  // lossy or lossless; alpha is dropped, as stb_image drops a PNG's (and llama.cpp does)
+        int ww = 0, hh = 0;
+        uint8_t* p = WebPDecodeRGB(data, n, &ww, &hh);
+        if (!p) throw std::runtime_error("cannot read the WebP image (damaged or cut off)");
+        Image img;
+        img.w = ww, img.h = hh;
+        img.rgb.assign(p, p + (size_t)ww * hh * 3);
+        WebPFree(p);
+        return img;
+    }
     unsigned char* p = stbi_load_from_memory(data, (int)n, &w, &h, &c, 3);
     if (!p) throw std::runtime_error(fmt("cannot read the image (%s)", stbi_failure_reason()));
     Image img;

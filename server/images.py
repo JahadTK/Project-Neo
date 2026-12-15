@@ -7,7 +7,7 @@ such an id as the image token. The image's rows come from the encoder (engine/sr
 process) and are asked for only by the engine, and only for images in the part of the prompt it actually reads: a
 conversation that goes on, or comes back from being parked (on any card), never encodes its images again.
 
-PNG and JPEG. Base64 data URLs always; http(s) URLs only with --image-fetch. A bad, unsupported or oversized image fails the
+PNG, JPEG and WebP. Base64 data URLs always; http(s) URLs only with --image-fetch. A bad, unsupported or oversized image fails the
 request with a clear reason; an image is never dropped silently.
 """
 import base64
@@ -150,7 +150,7 @@ def read_url(url, opt):
                          "(or start the server with --image-fetch)")
     try:
         op = urllib.request.build_opener(_Redirects)
-        req = urllib.request.Request(url, headers={"User-Agent": "project-neo", "Accept": "image/png, image/jpeg"})
+        req = urllib.request.Request(url, headers={"User-Agent": "project-neo", "Accept": "image/png, image/jpeg, image/webp"})
         with op.open(req, timeout=opt.fetch_timeout) as r:
             n = r.headers.get("Content-Length")
             if n and n.isdigit() and int(n) > opt.max_bytes:

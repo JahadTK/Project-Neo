@@ -45,6 +45,15 @@ class StubEngine:
     def conv_free(self, handle):
         self.freed += 1
 
+    def conv_export_next(self):
+        """Any conversation it holds (Pool.remove moves them all)."""
+        if not self.parked:
+            return None
+        key = sorted(self.parked)[0]
+        self.parked.discard(key)
+        self.exported.append(key)
+        return ("handle", key)
+
     def conv_tokens(self, handle):
         return 4096  # only for the log line
 
@@ -235,6 +244,58 @@ class Routing(unittest.TestCase):
         self.assertEqual([c["gpu"] for c in s["cards"]], [0, 1, 2])
         self.assertEqual(s["cards"][0]["served"], 1)
         self.assertEqual(s["conversations"], 1)
+
+
+class Cards(unittest.TestCase):
+    """Cards added and taken out while the server runs (Pool.add, Pool.remove)."""
+
+    def test_an_added_card_takes_requests(self):
+        p, _ = make(1)
+        p.store = object()
+        e = StubEngine("new")
+        p.add(pool.Worker(None, 5, e))
+        self.assertEqual([w.gpu for w in p.workers], [0, 5])
+        with p.turn("a", Client(), [PROMPT["a"]]) as w0:
+            with p.turn("b", Client(), [PROMPT["b"]]) as w1:
+                self.assertEqual((w0.gpu, w1.gpu), (0, 5))
+
+    def test_removing_moves_the_conversations_and_their_home(self):
+        p, engines = make(2, {1: ("a", "b")})
+        p.store = object()
+        for k in ("a", "b"):
+            p.home[k] = p.workers[1]
+        moved, _ = p.remove(p.workers[1])
+        self.assertEqual(moved, 2)
+        self.assertEqual(sorted(engines[0].imported), ["a", "b"])
+        self.assertEqual([w.gpu for w in p.workers], [0])
+        self.assertIs(p.home["a"], p.workers[0])
+        with p.turn("a", Client(), [PROMPT["a"]]) as w:
+            self.assertEqual(w.gpu, 0)
+        self.assertEqual(engines[0].exported, [])  # it is at home there now: nothing to hand over
+
+    def test_removing_waits_for_the_running_answer(self):
+        p, _ = make(2)
+        p.store = object()
+        done = []
+        with p.turn("a", Client(), [PROMPT["a"]]) as w:
+            self.assertEqual(w.gpu, 0)
+            th = threading.Thread(target=lambda: done.append(p.remove(p.workers[0])))
+            th.start()
+            time.sleep(0.3)
+            self.assertEqual(done, [])  # still answering
+            # no new request goes to the card being taken out
+            with p.turn("b", Client(), [PROMPT["b"]]) as w2:
+                self.assertEqual(w2.gpu, 1)
+        th.join(5)
+        self.assertEqual(len(done), 1)
+        self.assertEqual([w.gpu for w in p.workers], [1])
+
+    def test_never_the_last_card(self):
+        p, _ = make(1)
+        with self.assertRaises(ValueError):
+            p.remove(p.workers[0])
+        self.assertEqual(len(p.workers), 1)
+        self.assertFalse(p.workers[0].leaving)
 
 
 if __name__ == "__main__":

@@ -42,8 +42,7 @@ def main():
     ap.add_argument("--gpus", default=os.environ.get("NEO_GPUS", ""))
     known, rest = ap.parse_known_args()
     gpus = parse_gpus(known.gpus)
-    if len(gpus) < 2:
-        sys.exit("multi_gpu_server: two cards or more are needed; for one card use server/solo_server.py")
+    # one card works too: it is the same server, which can then take more cards while it runs (solo_server.add_card)
     sys.argv = [sys.argv[0], *rest]
     solo_server.main(gpus=gpus)
 

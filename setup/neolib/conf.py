@@ -18,7 +18,7 @@ KEYS = {  # name: (default, what)
     "model": ("", "The model file (split 1 of 2)."),
     "ngram_file": ("", "The n-gram table's file, if it is not next to the model (or in ngram/ there). It may be on another drive."),
     "ngram": ("auto", "Where the 41 GB n-gram table is read from: ram (kept in memory), drive, or auto (ram if it fits). Same answers either way."),
-    "images": ("off", "Image input: on (PNG and JPEG in chat messages; the 0.9 GB image projector, about 2 GB of memory) or off. Text answers are the same either way."),
+    "images": ("off", "Image input: on (PNG, JPEG and WebP in chat messages; the 0.9 GB image projector, about 2 GB of memory) or off. Text answers are the same either way."),
     "projector_file": ("", "The image projector's file, if it is not next to the model."),
     "gpus": ("0", "Which cards, by the numbers nvidia-smi shows: one (0) or as many as the computer has (0,1,2,...). They share one port and one model."),
     "context": ("65536", "Context in tokens: 64K (65536), 128K, 256K, 512K or 768K (786432). What does not fit on the card stays in memory."),

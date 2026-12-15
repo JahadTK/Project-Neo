@@ -5,7 +5,7 @@
                                                                          and against a running server started with --mmproj
 
 Offline: data URLs, URL rules, sizes, the order and expansion of images in the prompt, their ids and M-RoPE positions.
-Live: broken, unsupported and oversized images fail with a clear 400 and the server goes on; several images per message and
+Live: WebP (lossless, lossy, with alpha) is read; broken, unsupported and oversized images fail with a clear 400 and the server goes on; several images per message and
 per conversation; a conversation that goes on, or comes back after another one, does not encode its images again; text-only
 requests are unchanged.
 """
@@ -22,6 +22,14 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import images  # noqa: E402
 
 bad = 0
+
+# small WebP files made with Pillow for this test (64x48, red, the top half half transparent; and two 16x16 frames)
+WEBP = {
+    "lossless with alpha": "UklGRigAAABXRUJQVlA4TBwAAAAvP8ALEA8wFMM9FP8CjQeIBZP8pTPYHdH/jD8f",
+    "lossy": "UklGRk4AAABXRUJQVlA4IEIAAACQAwCdASpAADAAPm02mEkkIyKhIqgAgA2JZwB2AAAt4QkfWPDAAP7wOEP/+A3XxbTL//7xn/9xn/9xn/yIAAAAAAA=",
+    "lossy with alpha": "UklGRnwAAABXRUJQVlA4WAoAAAAQAAAAPwAALwAAQUxQSBQAAAABD/DQ/4iIIBZM8pfOYHdE/3N+fFZQOCBCAAAAkAMAnQEqQAAwAD5tNphJJCMioSKoAIANiWcAdgAALeEJH1jwwAD+8DhD//gN18W0y//+8Z//cZ//cZ/8iAAAAAAA",
+}
+ANIMATED = "UklGRoQAAABXRUJQVlA4WAoAAAACAAAADwAADwAAQU5JTQYAAAAAAAAAAABBTk1GKAAAAAAAAAAAAA8AAA8AAGQAAAJWUDhMDwAAAC8PwAMABxDR//4HIqL/AQBBTk1GKAAAAAAAAAAAAA8AAA8AAGQAAABWUDhMEAAAAC8PwAMAB9D//kf/AxHR/wA="
 
 
 def ok(cond, name, detail=""):
@@ -60,7 +68,7 @@ class FakeVision:
 
     def probe(self, data):
         if data[:4] != b"\x89PNG":
-            raise images.ImageError("not a PNG or JPEG image")
+            raise images.ImageError("not a PNG, JPEG or WebP image")
         w, h = struct.unpack(">II", data[16:24])
         return w, h, max(1, round(w / 32)), max(1, round(h / 32))
 
@@ -138,14 +146,17 @@ def live(url, ia, ib, key):
         return r.status, b
 
     def img(b):
-        return {"type": "image_url", "image_url": {"url": data_url(b, "image/jpeg" if b[:2] == b"\xff\xd8" else "image/png")}}
+        mt = "image/jpeg" if b[:2] == b"\xff\xd8" else "image/webp" if b[:4] == b"RIFF" else "image/png"
+        return {"type": "image_url", "image_url": {"url": data_url(b, mt)}}
 
     A, B = open(ia, "rb").read(), open(ib, "rb").read()
     jpg = A if A[:2] == b"\xff\xd8" else B
     cases = [
-        ("WebP", b"RIFF\x24\x00\x00\x00WEBPVP8 " + b"\x00" * 40, "WebP images are not supported"),
+        ("an animated WebP", base64.b64decode(ANIMATED), "animated WebP"),
+        ("a WebP cut short", base64.b64decode(WEBP["lossy"])[:60], "cannot read the WebP"),
+        ("a WebP bomb", b"RIFF\x19\x00\x00\x00WEBPVP8L\x0d\x00\x00\x00\x2f" + (16000 - 1 | (16000 - 1) << 14).to_bytes(4, "little") + b"\x00" * 8, "pixels"),
         ("GIF", b"GIF89a" + b"\x00" * 40, "GIF images are not supported"),
-        ("not an image", b"hello, this is not an image" * 3, "not a PNG or JPEG"),
+        ("not an image", b"hello, this is not an image" * 3, "not a PNG, JPEG or WebP"),
         ("empty", b"", "empty"),
         ("a JPEG cut short", jpg[:len(jpg) * 6 // 10], "cut off"),
         ("a PNG cut short", png(64, 64)[:70], "cannot read"),
@@ -163,6 +174,10 @@ def live(url, ia, ib, key):
     ok(st == 200 and "images" not in r["timings"], "a text request after them works, with no image timings")
     st, r = post([{"role": "user", "content": [img(png(64, 48)), {"type": "text", "text": "Describe it in five words."}]}])
     ok(st == 200 and r["timings"].get("images") == 1, "a small PNG works")
+    for name, b64 in WEBP.items():
+        st, r = post([{"role": "user", "content": [img(base64.b64decode(b64)), {"type": "text", "text": "What colour fills this image? One word."}]}])
+        a = (r.get("choices") or [{}])[0].get("message", {}).get("content") or (r.get("error") or {}).get("message", "")
+        ok(st == 200 and "red" in a.lower(), f"a WebP image, {name}", a)
     st, r = post([{"role": "user", "content": [img(A + b"trailing bytes")]}], max_tokens=4)
     ok(st == 200, "bytes after the end of an image are allowed")
 

@@ -218,7 +218,7 @@ def images_line(c):
     p = projector(c)
     if not p:
         return "on, but the image projector is missing (./neo config images on gets it)"
-    return f"on, PNG and JPEG ({conf.tilde(p)}" + ("" if verified(p, PROJECTOR) else ", contents not checked yet") + ")"
+    return f"on, PNG, JPEG and WebP ({conf.tilde(p)}" + ("" if verified(p, PROJECTOR) else ", contents not checked yet") + ")"
 
 
 def images_on(c, check=True, scripted=False):
@@ -294,7 +294,7 @@ def running():
     """Model files of Project Neo servers that this user runs right now (started by hand, too)."""
     for d in glob.glob("/proc/[0-9]*/cmdline"):
         a = S.read(d).split("\0")
-        if any(os.path.basename(x) == "solo_server.py" for x in a[:5]):
+        if any(os.path.basename(x) in ("solo_server.py", "multi_gpu_server.py") for x in a[:5]):
             yield from (x for x in a if x.endswith(".gguf") and not x.startswith(conf.STATE))
 
 

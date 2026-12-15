@@ -50,7 +50,7 @@ def by_hand():
     for d in glob.glob("/proc/[0-9]*/cmdline"):
         pid = int(d.split("/")[2])
         a = S.read(d).split("\0")
-        s = next((x for x in a[1:5] if os.path.basename(x) == SCRIPT), None)
+        s = next((x for x in a[1:5] if os.path.basename(x) in (SCRIPT, MULTI_SCRIPT)), None)
         if s and pid not in mine:
             s = os.path.realpath(os.path.join(os.path.realpath(f"/proc/{pid}/cwd"), s))
             if s.startswith(os.path.realpath(conf.HOME) + "/"):
@@ -144,8 +144,8 @@ TABLE_ENV = {"ram": {"SOLO_NGRAM": "ram", "SOLO_NGRAM_WARM": "1"}, "drive": {"SO
 
 def command(c, e):
     cards = conf.gpus(c)
-    # one card: solo_server.py, as before. Several: multi_gpu_server.py, which serves them on one port.
-    script = SCRIPT if len(cards) == 1 else MULTI_SCRIPT
+    # always the several-card server, also for one card, so that cards can be added and taken out while it runs
+    script = MULTI_SCRIPT
     cmd = [engine.python(), "-B", os.path.join(conf.ROOT, "server", script), models.engine_path(c), "--host", c["host"], "--port", c["port"],
            "--ctx", c["context"], "--reasoning-effort", c["reasoning"], "--lib", e["path"], *shlex.split(c["extra_args"])]
     cmd += ["--loop-guard", c["loop_guard"], "--loop-escalate", c["loop_escalate"], "--alias", c["alias"], "--stop-grace", c["stop_grace"]]
@@ -160,10 +160,10 @@ def command(c, e):
     env = dict(os.environ)
     env.pop("PYTHONPATH", None)
     env.pop("PYTHONHOME", None)
-    # several cards: the engine picks each card itself (solo_open_dev), so every card stays visible to the process
-    env.update(CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES=",".join(str(g) for g in cards), PYTHONUNBUFFERED="1", PYTHONUTF8="1")
-    if len(cards) > 1:
-        env["NEO_GPUS"] = ",".join(str(g) for g in cards)
+    # the engine picks each card itself (solo_open_dev) by the number nvidia-smi shows, so every card stays visible: a
+    # card added later must be one the process can see, and a list such as 1,2 must not be renumbered to 0,1
+    env.pop("CUDA_VISIBLE_DEVICES", None)
+    env.update(CUDA_DEVICE_ORDER="PCI_BUS_ID", PYTHONUNBUFFERED="1", PYTHONUTF8="1", NEO_GPUS=",".join(str(g) for g in cards))
     env.setdefault("SOLO_DRAFT_SET", os.path.join(conf.ROOT, "engine/data", models.variant_of(c).draft_set))
     env.setdefault("SOLO_DRAFT_VOCAB", "65536")
     env.update(TABLE_ENV[models.table_place(c)[0]])
@@ -405,7 +405,7 @@ def status():
         ui.say(f"  models    {models.where(c)}; n-gram table " + ("in memory" if w.get("table") != "drive" else "read from the drive"))
         ui.say(f"  context   {w['context']} tokens" + (f", prompts read {s['batch']} at a time" if st2 == 200 else ""))
         if st == 200 and "images" in h:  # what the running server does; neo.conf may have changed since
-            img = "on, PNG and JPEG" if h["images"] else "off"
+            img = "on, PNG, JPEG and WebP" if h["images"] else "off"
             if h["images"] != (c["images"] == "on"):
                 img += f" (neo.conf says {c['images']}: ./neo restart)"
         else:

@@ -213,31 +213,39 @@ function tabStatus(d, writing, reading) {
 }
 
 function renderCards(d) {
+  // every card in nvidia-smi's order: Neo's cards solid, the others dashed (the user's choice: number order)
   const host = $("cards");
   const others = d.other_cards || [];
-  const shape = d.cards.map((c) => c.gpu).join(",") + "|" + others.map((c) => `${c.gpu}${c.loadable ? "+" : ""}`).join(",");
+  const all = d.cards.map((c) => ({...c, neo: true})).concat(others.map((c) => ({...c, neo: false}))).sort((a, b) => a.gpu - b.gpu);
+  const shape = all.map((c) => `${c.gpu}${c.neo ? "n" : c.loadable ? "+" : ""}`).join(",");
   if (host.dataset.shape !== shape) {
     host.dataset.shape = shape;
-    host.innerHTML = "";
-    host.classList.toggle("compact", d.cards.length + others.length > 4);
-  }
-  if (!host.children.length) {
-    host.innerHTML = d.cards.map((c) => `<div class="box click" tabindex="0" data-pop="gpu" data-gpu="${c.gpu}">
+    host.classList.toggle("compact", all.length > 4);
+    host.innerHTML = all.map((c) => c.neo ? `<div class="box click" tabindex="0" data-pop="gpu" data-gpu="${c.gpu}">
       <h3 class="card-h"></h3><div class="big card-rate"></div>${svgSpark("spark card-spark")}
       <div class="muted card-what"></div><div class="bar" style="margin:6px 0"><i class="card-ctx" style="background:var(--orchid)"></i></div>
-      <div class="muted card-ctx-t"></div><div class="muted card-hw" style="margin-top:4px"></div></div>`).join("") +
-      others.map((c) => `<div class="box other" data-gpu="${c.gpu}"><h3 class="card-h">Card ${c.gpu}${c.hw.pcie_width ? ` · x${c.hw.pcie_width}` : ""}</h3>
+      <div class="muted card-ctx-t"></div><div class="muted card-hw" style="margin-top:4px"></div></div>`
+      : `<div class="box other" data-gpu="${c.gpu}"><h3 class="card-h">Card ${c.gpu}${c.hw.pcie_width ? ` · x${c.hw.pcie_width}` : ""}</h3>
         <div class="mid muted">${c.loadable ? "free" : c.p100 ? "in use by another program" : "not used by Neo"}</div>
         <div class="muted small" style="margin:4px 0 8px">${esc(c.hw.name || "")}${c.p100 ? "" : " · Neo runs on Tesla P100s"}</div>
         <div class="muted card-hw"></div>
         ${c.loadable ? `<button class="btn primary" data-load="${c.gpu}" style="margin-top:10px">Load the model here</button>` : ""}</div>`).join("");
   }
-  others.forEach((c, i) => {
-    const el = host.children[d.cards.length + i], g = c.hw || {};
-    if (el) el.querySelector(".card-hw").textContent = `VRAM ${gb(g.mem_used)} / ${gb(g.mem_total)} GB · ${fmt(g.temp)} °C · ${fmt(g.power)} W · load ${fmt(g.util)}%`;
-  });
-  d.cards.forEach((c, i) => {
-    const el = host.children[i], g = c.hw || {};
+  for (const c of all) {
+    const el = host.querySelector(`[data-gpu="${c.gpu}"]`), g = c.hw || {};
+    if (!el) continue;
+    const change = (d.card_changes || []).find((x) => x.gpu === c.gpu);
+    if (change) {
+      const st = el.querySelector(".mid");
+      if (st) st.innerHTML = change.state === "loading" ? `<span class="r">loading the model… ${fmt(100 * (change.progress || 0))}%</span>`
+        : change.state === "removing" ? `<span class="r">taking the model off…</span>` : `<span class="bad">failed: ${esc(change.error || "")}</span>`;
+      const btn = el.querySelector("[data-load]");
+      if (btn) btn.hidden = change.state !== "failed";
+    }
+    if (!c.neo) {
+      el.querySelector(".card-hw").textContent = `VRAM ${gb(g.mem_used)} / ${gb(g.mem_total)} GB · ${fmt(g.temp)} °C · ${fmt(g.power)} W · load ${fmt(g.util)}%`;
+      continue;
+    }
     el.querySelector(".card-h").textContent = `Card ${c.gpu}` + (g.pcie_width ? ` · x${g.pcie_width}` : "");
     const rate = el.querySelector(".card-rate");
     if (c.phase === "writing") rate.innerHTML = `<span class="w">${fmt(c.rate)}</span> <span class="unit">tok/s</span>`;
@@ -249,7 +257,8 @@ function renderCards(d) {
     el.querySelector(".card-ctx").style.width = `${pct(c.context, c.n_ctx)}%`;
     el.querySelector(".card-ctx-t").textContent = `context ${c.context ? ktok(c.context) : "–"} / ${ktok(c.n_ctx)} · parked here ${c.parked_here}`;
     el.querySelector(".card-hw").textContent = `VRAM ${gb(g.mem_used)} / ${gb(g.mem_total)} GB · ${fmt(g.temp)} °C · ${fmt(g.power)} W`;
-  });
+    if (change && change.state === "removing") el.querySelector(".card-what").innerHTML = `<span class="r">taking the model off: its conversations move to the other cards…</span>`;
+  }
 }
 
 function renderRequests(table, rows) {
@@ -265,7 +274,15 @@ function renderRequests(table, rows) {
 
 document.addEventListener("click", (e) => {
   const b = e.target.closest && e.target.closest("[data-load],[data-unload]");
-  if (!b || !last || !window.applyChanges) return;
+  if (!b || !last) return;
+  if (last.live_cards) {  // the server changes its cards while it runs: no restart
+    const load = b.dataset.load != null, gpu = +(load ? b.dataset.load : b.dataset.unload);
+    b.disabled = true;
+    api("/neo/cards", {action: load ? "load" : "unload", gpu}).then(() => { if (!load) closePop(); tick(); })
+      .catch((err) => { b.disabled = false; if (err.message !== "key") alert(err.message); });
+    return;
+  }
+  if (!window.applyChanges) return;
   const now = last.cards.map((c) => c.gpu);
   const next = b.dataset.load != null ? [...now, +b.dataset.load] : now.filter((g) => g !== +b.dataset.unload);
   window.applyChanges({gpus: next.sort((x, y) => x - y).join(",")}, b.dataset.load != null
@@ -347,9 +364,16 @@ function graphBlock(title, lines, unit, max) {
     <svg class="spark" id="${id}" style="height:70px" viewBox="0 0 100 34" preserveAspectRatio="none"></svg></div>`;
 }
 
+// the pop-up holds still while the pointer is on one of its buttons, so a click is not lost to the refresh
+let popHold = 0;
+for (const ev of ["pointerover", "pointerdown", "focusin"]) {
+  $("pop-body").addEventListener(ev, (e) => { if (e.target.closest && e.target.closest("button, select, input")) popHold = Date.now(); });
+}
+
 function renderPop() {
   const d = last, body = $("pop-body");
   if (!d || popKind === "dialog") return;
+  if (Date.now() - popHold < 1500 && body.querySelector("button:hover, button:focus, select:focus")) return;
   const y = d.system;
   if (popKind === "cpu") {
     const c = y.cpu_detail || {};

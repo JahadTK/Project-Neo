@@ -47,10 +47,10 @@ const LABEL = {variant: "Model file", gpus: "Cards", context: "Context", ngram: 
 const UNIT = {loop_escalate: "tokens", stop_grace: "s", image_max_mb: "MB", image_cache_mb: "MB", image_max_tokens: "tokens"};
 const TIP = {
   variant: "Which model file the engine runs: ISTA, the original, or Swift, UkisAI's fine-tune that reasons for fewer tokens. Swift is downloaded (15.5 GB) the first time.",
-  gpus: "Which cards serve requests. Each card holds the whole model, so the cards add up.",
+  gpus: "Which cards serve requests. Each card holds the whole model, so the cards add up. A card is added or taken off while the others keep serving.",
   context: "The longest conversation, in tokens. A longer context uses more memory, not more time.",
   ngram: "Where the 41 GB n-gram table is read from. In memory is fastest; from the drive saves the memory. Answers are the same.",
-  images: "Lets requests include PNG and JPEG pictures. The first time, the 0.9 GB image projector is downloaded.",
+  images: "Lets requests include PNG, JPEG and WebP pictures. The first time, the 0.9 GB image projector is downloaded.",
   reasoning: "How much the model reasons before answering, when a request doesn't say.",
   conversations_ram: "Memory for conversations set aside between turns. Automatic uses half of what is free; 0 turns it off.",
   conversations_disk: "Drive space for conversations that no longer fit in memory. These also survive a restart. 0 is off.",
@@ -178,6 +178,16 @@ let applyTitle = null;
 
 async function apply() {
   if (edits.gpus === "") return;
+  if ("gpus" in edits && settings.live.includes("gpus")) {  // cards change while the server runs, one at a time
+    const was = String(original.gpus).split(",").map(Number), want = edits.gpus.split(",").map(Number);
+    try {
+      for (const g of want.filter((x) => !was.includes(x))) await api("/neo/cards", {action: "load", gpu: g});
+      for (const g of was.filter((x) => !want.includes(x))) await api("/neo/cards", {action: "unload", gpu: g});
+      flash("The cards are changing; the Monitor shows the progress.");
+    } catch (e) { flash(e.message, true); }
+    delete edits.gpus;
+    if (!Object.keys(edits).length) { loadAdvanced(); return; }
+  }
   if (!needsRestart()) {
     try { await save(); loadAdvanced(); flash("Saved; it applies now."); } catch (e) { flash(e.message, true); }
     return;
