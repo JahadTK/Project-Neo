@@ -31,7 +31,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: tests
-        run: PYTHON=python .github/ci/run.sh python
+        run: PYTHON=python bash .github/ci/run.sh python
 
   pin:
     name: setup/engine.json matches the source
@@ -40,7 +40,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-      - run: .github/ci/run.sh pin
+      - run: bash .github/ci/run.sh pin
 
   constrain:
     name: constrained output (CPU-only library, real tokenizer)
@@ -56,7 +56,7 @@ jobs:
           path: .ci/tokenizer.gguf
           key: tokenizer-${{ hashFiles('.github/ci/tokenizer.py') }}
       - name: tests
-        run: PYTHON=python .github/ci/run.sh constrain
+        run: PYTHON=python bash .github/ci/run.sh constrain
 
   engine:
     name: release engine builds (pinned toolchain, no card)
@@ -69,4 +69,4 @@ jobs:
           path: .neo/toolchain
           key: toolchain-${{ hashFiles('setup/toolchain-linux-64.lock') }}
       - name: build
-        run: JOBS=4 .github/ci/run.sh engine
+        run: JOBS=4 bash .github/ci/run.sh engine
