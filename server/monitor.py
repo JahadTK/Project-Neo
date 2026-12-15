@@ -133,6 +133,9 @@ class Monitor:
         self.last = {}
         self.restarting = None
         self.n = 0
+        # since the server started, for /metrics: requests by how they ended, tokens, images, drafts
+        self.totals = collections.Counter()
+        self.finishes = collections.Counter()
         threading.Thread(target=self._sample_loop, daemon=True, name="monitor").start()
 
     # ---- requests ------------------------------------------------------------------------------------
@@ -148,6 +151,22 @@ class Monitor:
         with self.lock:
             self.live.pop(r.id, None)
             self.reqs.append(r)
+            t = self.totals
+            if error is None:
+                how = r.finish or "unknown"
+            else:  # a client that left is not a failure of the server
+                how = "cancelled" if type(error).__name__ in ("Gone", "BrokenPipeError", "ConnectionResetError") else "error"
+            self.finishes[how] += 1
+            t["prompt"] += r.n_prompt
+            t["read"] += r.computed
+            t["written"] += r.n_gen
+            t["images"] += r.images
+            t["images_encoded"] += r.images_encoded
+            t["drafted"] += r.drafted
+            t["accepted"] += r.accepted
+            if r.t_read and r.t_start:
+                t["read_s"] += max(r.t_read - r.t_start - r.encode_ms / 1e3, 0.0)
+                t["write_s"] += max((r.t_end or r.t_read) - r.t_read, 0.0)
             if r.t_start and r.gpu is not None:
                 if r.images_encoded and r.encode_ms:
                     enc_end = r.t_start + r.encode_ms / 1e3

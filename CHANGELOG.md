@@ -1,5 +1,57 @@
 # Changes
 
+## 0.7.0 (2026-12-15)
+
+- **Faster decode:** the verify windows of drafting (2 to 16 tokens) on the lane-sliced matrices (Q4_K, Q5_K, Q6_K,
+  IQ4_XS) run in a new kernel, `k_ls_mvs`: the activations are staged in shared memory and all of a window's columns are
+  taken in one pass instead of in parts of 8, with the rows per warp chosen by column count and matrix height
+  (`SOLO_LS_MVS=0` gives the earlier kernels, with the same results bit for bit). One card, three runs each, 0.6.2 ->
+  0.7.0, tokens/s: decode of fresh text (`bench.py`) 101.0 -> 108.9 (+7.9%), after a 16.9K-token prompt 102.6 -> 110.1
+  (+7.3%), drafting tasks at the start of the context 110.1 -> 120.3 (+9.3%) and at ~15K tokens 97.5 -> 104.2 (+6.9%).
+  Prompt reading is unchanged within noise (4K / 15K / 64K: 886 / 897 / 895 -> 881 / 891 / 892). Several cards
+  (`bench/cards.py`, two runs): three conversations on three cards decode at 107.6 tokens/s each and 322.0 summed
+  (2.98x) on 300-token answers, against 108.2 on one card; on 2,048-token answers 97.9 each and 293.7 summed, against
+  99.3. Long answers gain less (4 to 5.5%) than fresh ones (7 to 8%).
+- **16-product fp16 partial sums (H16),** on by default: in `k_ls_mvs` each fp16 partial sum takes two 8-value groups, 16
+  products, before the fp32 conversion, instead of 8. A numeric change, taken after quality gates: full-text perplexity on
+  Vim's `version9.txt` 3.3797 in 4-token drafting windows with H16, against 3.3832 one token at a time and 3.3825 with 8
+  products (ggml-cuda source: 2.1993, 2.2020, 2.2007); needles 3/3; answers at temperature 1 clean. **`SOLO_MVS_H16=0`**
+  restores 8, 0.6.2's arithmetic bit for bit. Single-token decode and prompt reading are not affected.
+- **Stored conversations: NEO_ARITH 2.** H16 changes the K/V rows and recurrent state that drafted windows leave, so the
+  engine's stored-state version went up: conversations stored on the drive by 0.6.2 are read again when they come back,
+  not continued. Their files are ignored and are the first to be deleted when space is needed.
+- **Log-probabilities:** `logprobs` and `top_logprobs` (up to 20) in chat and `/v1/completions`, OpenAI's formats,
+  streamed and not. The engine computes them on the card from the logits it sampled (log-softmax at temperature 1, before
+  top-k, top-p and min-p); with drafting, from the verify pass's row that decided the token. Checked against a CPU
+  reference in double from the same logits: the largest difference is 2.9e-6 (engine/tests/test_logprobs.cu), also for
+  drafted answers replayed window by window. Requests without them run nothing new and write at the same speed (102.98
+  against 102.93 tokens/s); with 20 top tokens, about 7% slower.
+- **`GET /metrics`** in the Prometheus text format: requests, tokens read and written, speeds, images, parked and stored
+  conversations, and each card's VRAM, temperature and power, from the figures the web page already collects. It needs
+  the API key when one is set.
+- **Anthropic's Messages API:** `POST /v1/messages` (streamed and not, with the documented events and pings),
+  `/v1/messages/count_tokens`, and the model list in Anthropic's shape; `x-api-key` as well as `Authorization`. Text,
+  images, tools (`tool_use` and `tool_result`, parallel calls, `tool_choice`), thinking (with Neo's reasoning effort),
+  stop sequences, and Anthropic's errors. Tested with Anthropic's own Python SDK (server/tests/anthropic_live.py):
+  33 checks, among them that the SDK's `get_final_message()` rebuilds the very message the unstreamed call returns. See
+  [API](https://github.com/JahadTK/Project-Neo/wiki/API#anthropic-api) in the wiki.
+- **Constrained output:** `response_format` `json_object`, `json_schema` (nested objects, arrays, enums, patterns,
+  formats, `$ref` and recursion; keywords it cannot enforce are refused by name), `regex` and `grammar`; strict tools
+  (`strict: true`), whose call arguments follow their schemas; the Anthropic endpoint's `output_config.format` and strict
+  tools. The engine follows the answer through a byte-level pushdown automaton compiled from the grammar
+  (engine/src/constrain.cpp) and checks each sampled token; only a refused one is drawn again, on the card, from the same
+  random numbers over the allowed tokens (sample.cu, k_sample_masked), so the result is the exact constrained sample, also
+  with drafting. Reasoning stays free. Checked: 68 offline checks against the real tokenizer (server/tests/test_constrain.py)
+  and 25 live ones (server/tests/test_constrain_live.py), every answer valid against its schema. Cost: about 2 to 9 us a
+  token, and a draw again about once an answer (0.2 to 0.7 ms in all per answer).
+- The API features change nothing for requests that do not use them: measured on the API work before H16 was merged, 28
+  greedy and seeded chat, completion and tool-call answers were byte-identical to 0.6.2's (with `SOLO_CALIBRATE=0` so that
+  drafting is the same from one start to the next). With H16 on, drafted windows add up their sums differently, so greedy
+  text can occasionally differ from 0.6.2's; `SOLO_MVS_H16=0` gives 0.6.2's arithmetic.
+- The README is shorter; the details moved to the [wiki](https://github.com/JahadTK/Project-Neo/wiki), with a new
+  [API](https://github.com/JahadTK/Project-Neo/wiki/API) page for the OpenAI and Anthropic APIs, constrained output,
+  logprobs and `/metrics`.
+
 ## 0.6.2
 
 - **Fixed: image prompts could get wrong positions** through the server. The server handed the engine an image's M-RoPE
@@ -35,7 +87,7 @@
   and then nothing of it loads. The encoder runs on the CPU inside the server and serves every card; an image becomes one
   token per 32x32 pixels, at most 480 (larger ones are scaled down), and encodes in 0.8 s (320x240) to 6.7 s (480
   tokens) on a 10-core CPU with AVX-512, 7.6 s with AVX2. Its output agrees with llama.cpp's (final embeddings cosine
-  0.9996 or better; answers as close to llama.cpp's as on text). See [Images](README.md#images).
+  0.9996 or better; answers as close to llama.cpp's as on text). See [Images](https://github.com/JahadTK/Project-Neo/wiki/Images).
 - **An image is encoded once.** A conversation that goes on, comes back after another one, or moves to another card keeps
   its images where they were read; only images in the part of a prompt that is actually read are encoded.
   `timings.images_*` and `timings.image_encode_ms` say what happened.
@@ -44,7 +96,7 @@
   with `--image-fetch`.
 - **Stored conversations with several cards.** `conversations_disk` now works with several cards too: they share one
   place, and a stored conversation continues on whichever card is free.
-- **The web page.** The server's own address in a browser shows a page (see [The web page](README.md#the-web-page)):
+- **The web page.** The server's own address in a browser shows a page (see [Web page](https://github.com/JahadTK/Project-Neo/wiki/Web-Page)):
   Monitor (speed, cards, processor, memory, drives, power and tokens per watt-hour, the queue, the latest requests with
   their details, and a timeline per card), Advanced (the settings, the server log, and a restart that asks first while
   answers run, and can store the parked conversations so they continue after it) and Hardware (card power limits, clock

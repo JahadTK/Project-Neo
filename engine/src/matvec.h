@@ -16,8 +16,10 @@ struct DW {
 };
 
 // y[c][m] = sum_k W[m][k] x[c][k] for c < ncols (x and y column-major: column c at x + c*K, y + c*ldy).
-// mode 0: y = W x; mode 1: y += W x. ncols in 1..8. fp32 activations, fp32 accumulation.
+// mode 0: y = W x; mode 1: y += W x. ncols in 1..matvec_max_cols(). fp32 activations, fp32 accumulation.
 void matvec(const DW& W, const float* x, float* y, int ncols, int ldy, int mode, cudaStream_t st);
+// the most columns one matvec call takes (wider windows are split by the caller)
+int matvec_max_cols();
 
 // rows [r0, r0+nr) only (used for the tied/split output head and tests)
 void matvec_rows(const DW& W, int64_t r0, int64_t nr, const float* x, float* y, int ncols, int ldy, int mode,

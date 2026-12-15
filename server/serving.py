@@ -19,6 +19,9 @@ def allowed(headers, key):
     """Whether a request carries the API key (always true without one). The comparison takes the same time for any wrong key."""
     if not key:
         return True
+    xk = headers.get("x-api-key")  # Anthropic's header; the same key
+    if xk is not None:
+        return hmac.compare_digest(xk.strip().encode("utf-8", "replace"), key.encode())
     got = headers.get("Authorization") or ""
     scheme, _, tok = got.partition(" ")
     ok = hmac.compare_digest(tok.strip().encode("utf-8", "replace"), key.encode())
@@ -91,6 +94,9 @@ class Client:
         self.on_gone = None
         self.progress = None  # a function that gives the next progress chunk, or None
 
+    # the stream's first bytes, its keep-alive, its last bytes (the Anthropic API changes them)
+    HELLO, PING, DONE = b": connected\n\n", b": waiting\n\n", b"data: [DONE]\n\n"
+
     def gone(self):
         if not self.left:
             try:
@@ -112,7 +118,8 @@ class Client:
             self.h.send_header("X-Accel-Buffering", "no")
             self.h.send_header("Transfer-Encoding", "chunked")
             self.h.end_headers()
-            self.write(b": connected\n\n")
+            if self.HELLO:
+                self.write(self.HELLO)
         threading.Thread(target=self._watch, daemon=True).start()
         return self
 
@@ -127,7 +134,7 @@ class Client:
                     if c:
                         self.send(c)
                     elif time.time() - self.last > PING:
-                        self.write(b": waiting\n\n")
+                        self.write(self.PING)
                 except Gone:
                     pass
             if self.gone():
@@ -151,7 +158,8 @@ class Client:
         self.write(b"data: " + json.dumps(obj).encode() + b"\n\n")
 
     def end(self):
-        self.write(b"data: [DONE]\n\n")
+        if self.DONE:
+            self.write(self.DONE)
         self.done.set()
         with self.lock:
             try:

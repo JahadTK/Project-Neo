@@ -4,6 +4,7 @@
 // model itself, draft quality only changes the speed). The recurrent state then commits the accepted prefix, and
 // the MTP block catches up on it.
 #include "gen.h"
+#include "constrain.h"
 #include "util.h"
 
 #include <algorithm>
@@ -407,6 +408,11 @@ bool Generator::loop_pen(const LoopState& s, const int* ext, int p, int* tok, fl
 void Generator::force(int tok) {
     const int pos = (int)seq_.size();
     m_.forward(&last_, 1, pos, nullptr, false);
+    lp_out.clear();
+    if (logprobs_k >= 0) {  // the forced token's probability in the row it now takes
+        lp_out.resize(1);
+        m_.logprobs(1, logprobs_k, lp_out.data(), &tok);
+    }
     if (opt_.mtp && m_.opt.load_mtp) m_.mtp_catchup(&last_, 1, pos);
     if (loop_cfg.mode > 0) {
         const int e = last_;
@@ -414,6 +420,27 @@ void Generator::force(int tok) {
     }
     seq_.push_back(last_);
     last_ = tok;
+    if (constraint) constraint->advance(tok);  // forced: it counts whether the constraint takes it or not
+}
+
+// the row drawn again among the tokens the constraint allows. The mask may be a superset (constrain.cpp, fill): a token it
+// gives that the constraint refuses is taken out and the row drawn again, which with the same noise is still the exact
+// constrained draw. When nothing is left, the first end token in the mask ends the answer.
+int Generator::constrained_draw(int row, uint64_t seed) {
+    const int V = constraint->n_vocab();
+    const uint32_t* allowed = constraint->next_allowed();
+    std::vector<uint32_t> mask(allowed, allowed + (V + 31) / 32);
+    cons_stats.redrawn++;
+    for (int tries = 0; tries < 256; ++tries) {
+        const int t = m_.resample(row, sp_, seed, mask.data());
+        if (t < 0) break;
+        if (constraint->allows(t)) return t;
+        mask[t >> 5] &= ~(1u << (t & 31));
+        cons_stats.extra++;
+    }
+    for (int t : stop_toks)  // the request's end tokens
+        if (t >= 0 && t < V && constraint->allows(t)) return t;
+    return stop_toks.empty() ? 0 : stop_toks[0];
 }
 
 int Generator::prefill(const std::vector<int>& prompt, const SampleParams& sp, uint64_t seed) {
@@ -712,8 +739,21 @@ int Generator::prefill(const std::vector<int>& prompt, const SampleParams& sp, u
     loop_nudged = loop_obs = 0;
     loop_secs = 0;
     int tok;
-    m_.sample(1, sp_, seed_ ^ (++ncall_ * 0x2545F4914F6CDD1Dull), &tok, nullptr);
+    const uint64_t sd = seed_ ^ (++ncall_ * 0x2545F4914F6CDD1Dull);
+    m_.sample(1, sp_, sd, &tok, nullptr);
+    cons_stats = ConstraintStats();
+    if (constraint) {
+        const double t0 = now_s();
+        if (!constraint->allows(tok)) tok = constrained_draw(0, sd);
+        constraint->advance(tok);
+        cons_stats.ms += (now_s() - t0) * 1e3;
+    }
     last_ = tok;
+    lp_out.clear();
+    if (logprobs_k >= 0) {
+        lp_out.resize(1);
+        m_.logprobs(1, logprobs_k, lp_out.data());
+    }
     return computed;
 }
 
@@ -785,6 +825,16 @@ int Generator::step(std::vector<int>& out) {
         d.assign(1 + (pos * 7L) % 15, 0);
         for (size_t k = 0; k < d.size(); ++k) d[k] = 1000 + (int)((pos * 7919L + k * 104729L) % 90000);
     }
+    if (constraint && !d.empty()) {  // drafts end at the first token the constraint refuses: it could never be accepted
+        const double t0 = now_s();
+        const uint64_t s0 = constraint->save();
+        size_t keep = 0;
+        for (; keep < d.size() && constraint->allows(d[keep]); ++keep) constraint->advance(d[keep]);
+        constraint->restore(s0);
+        cons_stats.drafts_cut += d.size() - keep;
+        d.resize(keep);
+        cons_stats.ms += (now_s() - t0) * 1e3;
+    }
     lap(1);
     const int K = (int)d.size();
     std::vector<int> in(1 + K);
@@ -807,14 +857,30 @@ int Generator::step(std::vector<int>& out) {
         loop_secs += now_s() - tg;
     }
     const double tv0 = now_s();
+    const uint64_t sd = seed_ ^ (++ncall_ * 0x2545F4914F6CDD1Dull);
     if (K == 0) {
         m_.forward(in.data(), 1, pos, nullptr, false);
-        m_.sample(1, sp_, seed_ ^ (++ncall_ * 0x2545F4914F6CDD1Dull), s, nullptr, any_pen ? &pen : nullptr);
+        m_.sample(1, sp_, sd, s, nullptr, any_pen ? &pen : nullptr);
     } else {
         m_.forward(in.data(), 1 + K, pos, nullptr, true, true);
-        m_.sample(1 + K, sp_, seed_ ^ (++ncall_ * 0x2545F4914F6CDD1Dull), s, nullptr, any_pen ? &pen : nullptr);
+        m_.sample(1 + K, sp_, sd, s, nullptr, any_pen ? &pen : nullptr);
     }
     const double tv = (now_s() - tv0) * 1e3;
+    if (constraint) {
+        // row j decides the token after the drafts before it: each row's token in the state those drafts lead to, drawn again
+        // if refused; a draft that the (new) token equals is accepted and the next row is checked, as below
+        const double t0 = now_s();
+        const uint64_t s0 = constraint->save();
+        for (int j = 0; j <= K; ++j) {
+            if (!constraint->allows(s[j])) s[j] = constrained_draw(j, sd);
+            if (j == K || s[j] != d[j]) break;
+            constraint->advance(d[j]);
+        }
+        constraint->restore(s0);
+        cons_stats.ms += (now_s() - t0) * 1e3;
+    }
+    TokLogprob lpr[17];
+    if (logprobs_k >= 0) m_.logprobs(1 + K, logprobs_k, lpr);  // every verify row; the accepted ones are kept below
     // online update of the chosen window size only (SOLO_COST_ONLINE=1): entries measured at long context stay
     // stale for sizes that are no longer chosen and skew the choice later (bench.py edits after fresh: -18%); a
     // context-wide scaling of all sizes cancels in best_len, so the calibrated costs are used as they are
@@ -843,6 +909,12 @@ int Generator::step(std::vector<int>& out) {
     for (int k = 0; k < i; ++k) out.push_back(d[k]);
     out.push_back(s[i]);
     last_ = s[i];
+    if (constraint) {
+        for (int k = 0; k < i; ++k) constraint->advance(d[k]);
+        constraint->advance(s[i]);
+    }
+    lp_out.clear();
+    if (logprobs_k >= 0) lp_out.assign(lpr, lpr + n);
     stats.steps++;
     stats.drafted += K;
     stats.accepted += accepted;

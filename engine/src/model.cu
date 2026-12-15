@@ -1175,8 +1175,9 @@ void mm(const DW& w, const float* x, float* y, int T, int ldy, cudaStream_t st, 
         for (int c = 0; c < T; c += cap) gemm(w, x + (size_t)c * w.K, y + (size_t)c * ldy, std::min(cap, T - c), ldy, mode, st);
         return;
     }
-    for (int c = 0; c < T; c += 8) {
-        const int n = std::min(8, T - c);
+    static const int cap = matvec_max_cols();
+    for (int c = 0; c < T; c += cap) {
+        const int n = std::min(cap, T - c);
         matvec(w, x + (size_t)c * w.K, y + (size_t)c * ldy, n, ldy, mode, st);
     }
 }
@@ -1241,6 +1242,9 @@ void Model::forward(const int* tokens, int T, int pos0, float* logits_host, bool
     CK(cudaStreamSynchronize(st));  // the pinned staging buffer is reused
     uint16_t* he = I.h_rows;
     uint16_t* hpl = I.h_rows + (size_t)I.max_T * E;
+#ifdef SOLO_TIMING
+    const double tng0 = now_s();
+#endif
     if (I.ngram_ssd) prefetch_rows(I.history.data(), pos0, T);  // all pages at once, so the copies below wait for one parallel read
     size_t rows[64];
     const bool ov = I.embd_override && I.embd_override_n >= T;
@@ -1249,6 +1253,12 @@ void Model::forward(const int* tokens, int T, int pos0, float* logits_host, bool
         ngram_rows(I.history.data(), pos0 + t, rows);
         for (int h = 0; h < NH; ++h) memcpy(hpl + ((size_t)t * NH + h) * D, ple_table->data + rows[h] * D * 2, D * 2);
     }
+#ifdef SOLO_TIMING
+    if (I.prof && T == I.prof_T) {  // the host's part: token rows and the n-gram table's rows (bench_steps)
+        if (!I.pacc.count("host_rows")) I.porder.push_back("host_rows");
+        I.pacc["host_rows"] += (now_s() - tng0) * 1e3;
+    }
+#endif
     // M-RoPE: four positions per token, by cell (see set_positions). Text-only all four are the cell index, as always.
     fill_positions(pos0, T);
     // four separate blocks of max_ctx, not one contiguous run
@@ -1640,6 +1650,19 @@ void Model::rollback(int pos) {
 
 bool Model::can_park() const { return im->ks.on; }
 
+#ifdef SOLO_TIMING
+void Model::prof_set_T(int T) { im->prof_T = T; }
+std::vector<std::pair<std::string, double>> Model::prof_take(int* calls) {
+    std::vector<std::pair<std::string, double>> out;
+    for (auto& k : im->porder) out.emplace_back(k, im->pacc[k]);
+    *calls = im->pcount;
+    im->pacc.clear();
+    im->porder.clear();
+    im->pcount = 0;
+    return out;
+}
+#endif
+
 std::vector<int> Model::park_seq(int pos) {
     Impl::Stream& K = im->ks;
     // the last block may be open: its rows so far go out with it, its raw index keys are part of the state snapshot
@@ -1966,6 +1989,17 @@ void Model::sample(int rows, const SampleParams& sp, uint64_t seed, int* tok, fl
     if (I.last_draft)
         for (int i = 0; i < rows; ++i) tok[i] = I.dset_map[tok[i]];
     if (top_p) memcpy(top_p, I.h_p, rows * sizeof(float));
+}
+
+void Model::logprobs(int rows, int k, TokLogprob* out, const int* chosen) {
+    Impl& I = *im;
+    if (chosen) CK(cudaMemcpyAsync(I.d_tok, chosen, rows * sizeof(int), cudaMemcpyHostToDevice, I.st));
+    logprob_rows(I.logits, rows, I.last_V, I.d_tok, k, out, I.st);
+}
+
+int Model::resample(int row, const SampleParams& sp, uint64_t seed, const uint32_t* mask) {
+    Impl& I = *im;
+    return sample_row_masked(I.logits, row, I.last_V, sp, seed, mask, I.d_tok, I.h_tok, I.st);
 }
 
 // MTP catch-up after a trunk forward of n tokens at pos0: token k pairs with the residual of position pos0+k-1

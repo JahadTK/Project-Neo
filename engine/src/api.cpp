@@ -1,4 +1,5 @@
 // Project Neo: C API for the server (one model, one sequence at a time).
+#include "constrain.h"
 #include "gen.h"
 #include "mem.h"
 #include "model.h"
@@ -32,7 +33,7 @@ static std::mutex g_load_mu;
 
 // Everything the stored bits of a conversation depend on: the model files, this engine's arithmetic, and the settings that change it.
 // NEO_ARITH: raise it with every change that alters K/V rows, index keys or recurrent state, also in the last bit
-static constexpr int NEO_ARITH = 1;
+static constexpr int NEO_ARITH = 2;  // 2: 0.7.0, k_ls_mvs with 16-product fp16 partials (H16) by default
 extern char** environ;
 static std::string fingerprint(const std::string& model, const ModelOptions& mo, int batch) {
     std::string s = fmt("arith %d batch %d kv8 %d mtp %d\n", NEO_ARITH, batch, mo.kv_int8, mo.load_mtp);
@@ -421,6 +422,103 @@ int solo_force(void* h, int tok) {
         fprintf(stderr, "solo_force: %s\n", e.what());
         return -1;
     }
+}
+
+// logprobs for the next requests: k < 0 off (nothing runs), else the top-k count (at most solo_logprobs_top())
+void solo_logprobs_config(void* h, int k) { ((SoloCtx*)h)->g->logprobs_k = k < 0 ? -1 : std::min(k, LP_TOP); }
+int solo_logprobs_top() { return LP_TOP; }
+int solo_logprobs_size() { return (int)sizeof(TokLogprob); }
+// the logprobs of the tokens the last solo_prefill, solo_step or solo_force decided, in order (TokLogprob, sample.h); returns
+// how many were written
+int solo_logprobs(void* h, void* out, int cap) {
+    const auto& v = ((SoloCtx*)h)->g->lp_out;
+    const int n = std::min<int>((int)v.size(), cap);
+    if (n > 0) memcpy(out, v.data(), n * sizeof(TokLogprob));
+    return n;
+}
+
+// ---- constrained output (constrain.h) ------------------------------------------------------------------------------------
+// The vocabulary once per process: n tokens' bytes in blob, token i at [offs[i], offs[i + 1]); special[i] != 0 for control
+// tokens; n_vocab: the model's (ids from n on are never allowed)
+void* solo_vocab_new(const unsigned char* blob, const long* offs, int n, const unsigned char* special, int n_vocab) {
+    try {
+        std::vector<std::string> t(n);
+        std::vector<uint8_t> sp(special, special + n);
+        for (int i = 0; i < n; ++i) t[i].assign((const char*)blob + offs[i], offs[i + 1] - offs[i]);
+        return new std::shared_ptr<Vocab>(std::make_shared<Vocab>(std::move(t), std::move(sp), n_vocab));
+    } catch (const std::exception& e) {
+        g_open_err = e.what();
+        return nullptr;
+    }
+}
+void solo_vocab_free(void* v) { delete (std::shared_ptr<Vocab>*)v; }
+// a compiled grammar (shared, read-only, by every constraint made from it); null with the message in err
+void* solo_grammar_new(const char* text, char* err, int cap) {
+    try {
+        return new std::shared_ptr<const Grammar>(Grammar::compile(text));
+    } catch (const std::exception& e) {
+        snprintf(err, cap, "%s", e.what());
+        return nullptr;
+    }
+}
+void solo_grammar_free(void* g) { delete (std::shared_ptr<const Grammar>*)g; }
+// one answer's constraint: in_think, the reasoning comes first and is free until think_end; eog: the end tokens; tool_open
+// >= 0: the answer may instead be tool calls that start with it;
+// specials: the control tokens the grammar writes as @0, @1, ...
+void* solo_constraint_new(void* vocab, void* grammar, int in_think, int think_end, const int* eog, int n_eog, int tool_open,
+                          const int* specials, int n_specials, char* err, int cap) {
+    try {
+        Constraint::Options o;
+        o.in_think = in_think != 0;
+        o.think_end = think_end;
+        o.eog.assign(eog, eog + n_eog);
+        o.tool_open = tool_open;
+        o.specials.assign(specials, specials + n_specials);
+        return new Constraint(*(std::shared_ptr<Vocab>*)vocab, *(std::shared_ptr<const Grammar>*)grammar, o);
+    } catch (const std::exception& e) {
+        snprintf(err, cap, "%s", e.what());
+        return nullptr;
+    }
+}
+void solo_constraint_free(void* c) { delete (Constraint*)c; }
+// the constraint of the next requests on this context (null: none; nothing of it runs then)
+void solo_constrain(void* h, void* c) { ((SoloCtx*)h)->g->constraint = (Constraint*)c; }
+// for tests and tools without a card: 1 if tok may come next
+int solo_constraint_allows(void* c, int tok) {
+    try {
+        return ((Constraint*)c)->allows(tok) ? 1 : 0;
+    } catch (const std::exception&) {
+        return -1;
+    }
+}
+int solo_constraint_advance(void* c, int tok) {
+    try {
+        ((Constraint*)c)->advance(tok);
+        return 0;
+    } catch (const std::exception&) {
+        return -1;
+    }
+}
+int solo_constraint_complete(void* c) { return ((Constraint*)c)->complete() ? 1 : 0; }
+// the allowed next tokens as a bitset of (n_vocab + 31) / 32 words; returns the words written
+int solo_constraint_mask(void* c, uint32_t* out, int words) {
+    try {
+        auto* k = (Constraint*)c;
+        const int w = std::min(words, (k->n_vocab() + 31) / 32);
+        memcpy(out, k->next_allowed(), w * 4);
+        return w;
+    } catch (const std::exception&) {
+        return -1;
+    }
+}
+// the constraint's figures: checks, masks, masks from its cache, mask time (us), configurations; and the context's last
+// answer: rows drawn again, extra draws after a superset mask, drafts cut, host time (us)
+void solo_constraint_stats(void* h, void* c, long* s) {
+    auto* k = (Constraint*)c;
+    s[0] = k->counters.checks, s[1] = k->counters.masks, s[2] = k->counters.mask_hits, s[3] = (long)(k->counters.mask_ms * 1e3);
+    s[4] = k->configs();
+    const auto& g = ((SoloCtx*)h)->g->cons_stats;
+    s[5] = g.redrawn, s[6] = g.extra, s[7] = g.drafts_cut, s[8] = (long)(g.ms * 1e3);
 }
 
 // steps, drafted, accepted, emitted

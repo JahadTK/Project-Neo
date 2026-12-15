@@ -48,9 +48,15 @@ set(SOLO_SRC
   src/disk.cpp
   src/sample.cu
   src/gen.cpp
+  src/constrain.cpp
   src/model.cu
 )
 add_library(solo STATIC ${SOLO_SRC})
+# NEO_TIMING=ON: the engine's timing hooks for engine/tests/bench_steps (off by default: not in the server's library)
+option(NEO_TIMING "build the step-cost bench and its timing hooks" OFF)
+if(NEO_TIMING)
+  target_compile_definitions(solo PUBLIC SOLO_TIMING)
+endif()
 # libwebp's decoder (third_party/libwebp, unchanged, decoder files only), for WebP images. Plain C at the baseline of the
 # target (SSE2 on x86-64): its SSE4.1 paths stay off, so the release library still runs on any 64-bit machine.
 file(GLOB WEBP_SRC third_party/libwebp/src/dec/*.c third_party/libwebp/src/dsp/*.c third_party/libwebp/src/utils/*.c)
@@ -126,6 +132,9 @@ target_link_libraries(bench_hc PRIVATE solo)
 # sampler check against the exact softmax (bench/samp_check.py)
 add_executable(test_sample tests/test_sample.cu)
 target_link_libraries(test_sample PRIVATE solo)
+# logprobs against the CPU's log-softmax of the logits
+add_executable(test_logprobs tests/test_logprobs.cu)
+target_link_libraries(test_logprobs PRIVATE solo)
 add_executable(bench_gh tests/bench_gh.cu)
 target_link_libraries(bench_gh PRIVATE solo)
 add_executable(bench_tail tests/bench_tail.cu)
@@ -155,3 +164,17 @@ target_link_libraries(test_vision PRIVATE solo)
 # An image through the encoder into the text model, end to end (compared with llama.cpp's llama-mtmd-cli)
 add_executable(test_vision_text tests/test_vision_text.cpp)
 target_link_libraries(test_vision_text PRIVATE solo ${CMAKE_DL_LIBS})
+
+if(NEO_TIMING)
+  add_executable(bench_steps tests/bench_steps.cu)
+  target_link_libraries(bench_steps PRIVATE solo)
+endif()
+# one dense matrix through the decode kernels at 1..16 columns (kernel tuning)
+add_executable(bench_mvw tests/bench_mvw.cu)
+target_link_libraries(bench_mvw PRIVATE solo)
+# teacher-forced quality of one forward path (window size, switches) against a stored reference path
+add_executable(path_kl tests/path_kl.cu)
+target_link_libraries(path_kl PRIVATE solo)
+# constrained output: the CPU cost of checks and masks, and their consistency (server/tests/test_constrain.py)
+add_executable(bench_constrain tests/bench_constrain.cpp)
+target_link_libraries(bench_constrain PRIVATE solo)

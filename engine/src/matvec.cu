@@ -635,6 +635,219 @@ __global__ void __launch_bounds__(128) k_ls_mvw(const uint8_t* __restrict__ W, s
         sk_tail(cnt, part, nch, NC, nr, R, y, ldy, r0, mode, gw, nw, nunits, [&](long v) { return (int)(v / nch); });
 }
 
+// Warp sums of V values per lane (lane-sliced partial dots), each as the butterfly v += shfl_xor(v, o) for o = 16..1
+// computes it: the same additions of the same partial sums in the same order (fp addition is commutative), so the
+// same bits; but in groups of G = 2^m values, the first m steps exchange half of the group's values instead of all of
+// them (reduce-scatter): G - 1 shuffles for G sums instead of 5 G. out(k, sum) is called once per value, by one lane.
+template <int B, int N, int V, class Fn>
+__device__ __forceinline__ void rs_group(const float (&v)[V], int lane, Fn& out) {
+    if constexpr (N > 0) {
+        constexpr int G = N >= 32 ? 32 : N >= 16 ? 16 : N >= 8 ? 8 : N >= 4 ? 4 : N >= 2 ? 2 : 1;
+        constexpr int M = G == 32 ? 5 : G == 16 ? 4 : G == 8 ? 3 : G == 4 ? 2 : G == 2 ? 1 : 0;
+        float w[G];
+#pragma unroll
+        for (int i = 0; i < G; ++i) w[i] = v[B + i];
+#pragma unroll
+        for (int st = 0; st < M; ++st) {
+            const int o = 16 >> st;
+            const bool up = lane & o;
+            const int h = G >> (st + 1);
+#pragma unroll
+            for (int i = 0; i < (G >> (st + 1)); ++i) {
+                const float send = up ? w[i] : w[i + h], keep = up ? w[i + h] : w[i];
+                w[i] = keep + __shfl_xor_sync(0xffffffffu, send, o);
+            }
+        }
+#pragma unroll
+        for (int st = M; st < 5; ++st) w[0] += __shfl_xor_sync(0xffffffffu, w[0], 16 >> st);
+        if ((lane & ((32 >> M) - 1)) == 0) out(B + (M ? (lane >> (5 - M)) : 0), w[0]);
+        rs_group<B + G, N - G, V>(v, lane, out);
+    }
+}
+
+// Windows of 2..16 columns, half2 path, activations staged in shared memory. The same arithmetic per column as
+// k_ls_mvw<T, NC, R, 1> (the same hq8/hdot8 per 8-value group, the same fp32 update in the same g8 order, the same
+// shuffle tree and partial sums), so every column's output is bit-identical to it; only the loads differ. A block of
+// MVS_WARPS warps takes one batch of MVS_WARPS x R rows of one chunk; the chunk's activations (all NC columns) are
+// staged into shared memory once per block in phases of PG 8-value groups (a whole chunk is NC x 5 KB with the sums),
+// so the reload per row is NC x 5 KB / (MVS_WARPS x R) instead of NC x 5 KB / R per warp from L1/L2.
+constexpr int MVS_WARPS = 8, LS_MAXC = 16;
+template <int NC> __host__ __device__ constexpr int mvs_pg() { return NC <= 4 ? 8 : NC <= 8 ? 4 : 2; }
+// rows per warp, from bench_mvw sweeps (R = 1, 2, 4) on qkv_gate, ssm_out and the output head: 2 nearly everywhere,
+// 1 at 16 columns, 4 for the output head's narrow windows (248,320 rows)
+inline int mvs_rows(int nc, long nr) {
+    if (nc == 16) return 1;
+    if (nr >= 65536 && nc <= 7 && nc != 6) return 4;
+    return 2;
+}
+template <int T, int NC> __host__ __device__ constexpr size_t mvs_smem() {
+    return (size_t)mvs_pg<NC>() * NC * (512 + ((T == T_Q4L || T == T_Q5L) ? 128 : 0)) + (size_t)NC * 8 * 4;
+}
+template <int T, int NC, int R, int HP = 1>
+__global__ void __launch_bounds__(MVS_WARPS * 32, 2) k_ls_mvs(const uint8_t* __restrict__ W, size_t rb, int K, int r0,
+                                                           int nr, const half* __restrict__ xh_g, float* __restrict__ y,
+                                                           int ldy, int mode, float* __restrict__ part,
+                                                           const float* __restrict__ xaux) {
+    constexpr int PG = mvs_pg<NC>();
+    constexpr bool MN = T == T_Q4L || T == T_Q5L;
+    extern __shared__ uint4 mvs_sm[];
+    uint4* sx = mvs_sm;                                       // [PG][NC][32] uint4 (256 halves per group and column)
+    float* ss = (float*)(sx + PG * NC * 32);                  // [PG][NC][32] sums of 8 (Q4L/Q5L)
+    float* si = ss + (MN ? PG * NC * 32 : 0);                 // [NC][8] inverse scales of the chunk's super-blocks
+    const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5, nch = K / 2048, nsb = K / 256;
+    const int c = blockIdx.x % nch, g0 = (blockIdx.x / nch) * (MVS_WARPS * R) + wid * R;
+    I4Tab tb;
+    if constexpr (T == T_I4L) tb = i4_tab();
+    LSRow<T> s[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+        ls_load<T>(W + (size_t)(r0 + min(g0 + r, nr - 1)) * rb + (size_t)c * ls_chunk_bytes<T>(), lane, s[r]);
+    for (int i = tid; i < NC * 8; i += MVS_WARPS * 32) si[i] = __ldg(xaux + (i / 8) * nsb + c * 8 + i % 8);
+    float dA[R][2], mA[R][2];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        if constexpr (MN) {
+            const uint32_t D = s[r].q[T == T_Q4L ? 8 : 10];
+            const float2 dm = ls_dm(D, lane);
+            dA[r][0] = dm.x * (float)(D & 63);
+            mA[r][0] = dm.y * (float)((D >> 6) & 63);
+            dA[r][1] = dm.x * (float)((D >> 12) & 63);
+            mA[r][1] = dm.y * (float)((D >> 18) & 63);
+        } else if constexpr (T == T_Q6L) {
+            dA[r][0] = __half2float(__ushort_as_half((unsigned short)s[r].x));
+            dA[r][1] = mA[r][0] = mA[r][1] = 0.f;
+        } else {
+            const float d = ls_i4_d(s[r].x, lane);
+            dA[r][0] = d * (float)((int)(s[r].x & 63) - 32);
+            dA[r][1] = d * (float)((int)((s[r].x >> 6) & 63) - 32);
+            mA[r][0] = mA[r][1] = 0.f;
+        }
+    }
+    float acc[R][NC];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int cc = 0; cc < NC; ++cc) acc[r][cc] = 0.f;
+    // staging: thread (wid, lane) copies the 16-byte pieces j = lane of the (group, column) slots wid, wid + 8, ...
+    constexpr int NCP = (PG * NC + MVS_WARPS - 1) / MVS_WARPS;  // slots per warp and phase
+    const half* xsrc = xh_g + c * 2048 + lane * 8;
+    const float* ssrc = xaux + NC * nsb + c * 256 + lane;
+    int xo[NCP], so[NCP];
+#pragma unroll
+    for (int k = 0; k < NCP; ++k) {
+        const int slot = wid + MVS_WARPS * k, g = slot / NC, cc = slot % NC;
+        xo[k] = cc * K + g * 256;
+        so[k] = cc * (K / 8) + g * 32;
+    }
+    const int sbl = lane / 4;  // the lane's super-block within the chunk
+#pragma unroll
+    for (int ph = 0; ph < 8 / PG; ++ph) {
+        if (ph) __syncthreads();  // the previous phase's readers are done
+#pragma unroll
+        for (int k = 0; k < NCP; ++k) {
+            const int slot = wid + MVS_WARPS * k;
+            if (PG * NC % MVS_WARPS && slot >= PG * NC) break;
+            sx[slot * 32 + lane] = __ldg((const uint4*)(xsrc + xo[k] + ph * PG * 256));
+            if constexpr (MN) ss[slot * 32 + lane] = __ldg(ssrc + so[k] + ph * PG * 32);
+        }
+        __syncthreads();
+        if constexpr (HP == 1) {
+#pragma unroll
+        for (int g = 0; g < PG; ++g) {
+            const int g8 = ph * PG + g;
+            half2 q[R][4];
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                uint32_t w0, w1;
+                ls_g8<T>(s[r], g8, tb, w0, w1);
+                constexpr float QC = T == T_Q5L ? 16.0f : 8.0f;
+                hq8(w0, w1, __float2half2_rn(1024.0f + (MN ? QC : ls_off<T>())), q[r]);
+            }
+#pragma unroll
+            for (int cc = 0; cc < NC; ++cc) {
+                const uint4 v = sx[(g * NC + cc) * 32 + lane];
+                const half2 xh[1][4] = {{u2h2(v.x), u2h2(v.y), u2h2(v.z), u2h2(v.w)}};
+                const float xi = si[cc * 8 + sbl];
+                const float xs8 = MN ? ss[(g * NC + cc) * 32 + lane] : 0.f;
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    float sq[1];
+                    hdot8<1>(q[r], xh, sq);
+                    if constexpr (MN) {
+                        constexpr float QC = T == T_Q5L ? 16.0f : 8.0f;
+                        const float d1 = dA[r][g8 / 4], m1 = mA[r][g8 / 4];
+                        acc[r][cc] += (d1 * xi) * sq[0] + (QC * d1 - m1) * xs8;
+                    } else {
+                        const float d = T == T_Q6L ? dA[r][0] * (float)(int8_t)(s[r].q[12] >> (8 * (g8 / 2))) : dA[r][g8 / 4];
+                        acc[r][cc] = fmaf(d * xi, sq[0], acc[r][cc]);
+                    }
+                }
+            }
+        }
+        } else {
+        // HP = 2 (SOLO_MVS_H16, default; 0 gives HP = 1, bit-identical to k_ls_mvw): two 8-value groups per fp16 partial, 16 products per half2 (8 per
+        // half) before the fp32 conversion. The pair shares its scale (Q4L/Q5L/I4L: per 32 values; Q6L: per 16).
+        // Bounds per half: 8 |q x| < 8 x 128 x 64 = 65536 only for I4L's extreme |q| = 127 (8128 x 8 = 65024 < 65504).
+#pragma unroll
+        for (int g = 0; g < PG; g += 2) {
+            const int g8 = ph * PG + g;
+            half2 q[R][8];
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    uint32_t w0, w1;
+                    ls_g8<T>(s[r], g8 + h, tb, w0, w1);
+                    constexpr float QC = T == T_Q5L ? 16.0f : 8.0f;
+                    half2 qq[4];
+                    hq8(w0, w1, __float2half2_rn(1024.0f + (MN ? QC : ls_off<T>())), qq);
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) q[r][4 * h + k] = qq[k];
+                }
+#pragma unroll
+            for (int cc = 0; cc < NC; ++cc) {
+                const uint4 va = sx[(g * NC + cc) * 32 + lane], vb = sx[((g + 1) * NC + cc) * 32 + lane];
+                const half2 xh[8] = {u2h2(va.x), u2h2(va.y), u2h2(va.z), u2h2(va.w), u2h2(vb.x), u2h2(vb.y), u2h2(vb.z), u2h2(vb.w)};
+                const float xi = si[cc * 8 + sbl];
+                const float xs16 = MN ? ss[(g * NC + cc) * 32 + lane] + ss[((g + 1) * NC + cc) * 32 + lane] : 0.f;
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    half2 a = __hmul2(q[r][0], xh[0]);
+#pragma unroll
+                    for (int k = 1; k < 8; ++k) a = __hfma2(q[r][k], xh[k], a);
+                    const float sq = __low2float(a) + __high2float(a);
+                    if constexpr (MN) {
+                        constexpr float QC = T == T_Q5L ? 16.0f : 8.0f;
+                        const float d1 = dA[r][g8 / 4], m1 = mA[r][g8 / 4];
+                        acc[r][cc] += (d1 * xi) * sq + (QC * d1 - m1) * xs16;
+                    } else {
+                        const float d = T == T_Q6L ? dA[r][0] * (float)(int8_t)(s[r].q[12] >> (8 * (g8 / 2))) : dA[r][g8 / 4];
+                        acc[r][cc] = fmaf(d * xi, sq, acc[r][cc]);
+                    }
+                }
+            }
+        }
+        }
+    }
+    float flat[R * NC];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int cc = 0; cc < NC; ++cc) flat[r * NC + cc] = acc[r][cc];
+    auto out = [&](int k, float v) {
+        const int r = k / NC, cc = k % NC, row = g0 + r;
+        if (row < nr) {
+            if (nch > 1) {
+                part[((size_t)c * NC + cc) * nr + row] = v;
+            } else {
+                float* dst = y + (size_t)cc * ldy + r0 + row;
+                *dst = mode ? *dst + v : v;
+            }
+        }
+    };
+    rs_group<0, R * NC, R * NC>(flat, lane, out);
+}
+
 template <int T>
 void launch_ls(const DW& W, int64_t r0, int64_t nr, const float* x, float* y, int nc, int ldy, int mode,
                cudaStream_t st) {
@@ -651,12 +864,34 @@ void launch_ls(const DW& W, int64_t r0, int64_t nr, const float* x, float* y, in
     static const int blocks = env_int("SOLO_LS_BLOCKS", LS_BLOCKS);
     // windows keep k_reduce: their finish (up to R x NC outputs x P parts in one lane) measured slower (edits -15%)
     int* cnt = nch > 1 && nc == 1 ? sk_cnt(nr) : nullptr;
+    static const int h2_on = env_int("SOLO_HALF2", 1), h2_minc = env_int("SOLO_HALF2_MINC", 2);
+    static const int mvs_on = env_int("SOLO_LS_MVS", 1);
+    const bool hx = nc > 1 && h2_on && nc >= h2_minc && K <= H2_MAXK && S.mv_xhl;
+    if (nc > 8 && !(hx && mvs_on)) {  // the 8-column kernels in parts (as mm() did before 16-column windows)
+        for (int c0 = 0; c0 < nc; c0 += 8)
+            launch_ls<T>(W, r0, nr, x + (size_t)c0 * K, y + (size_t)c0 * ldy, std::min(8, nc - c0), ldy, mode, st);
+        return;
+    }
     if (nc == 1) {
         k_ls_mv1<T><<<blocks, 128, 0, st>>>(W.d, W.row_bytes, K, (int)r0, (int)nr, x, y, mode, S.part, cnt);
+    } else if (hx && mvs_on && nc == 9) {  // 8 + 1: the 9th column on the fp32 single-column kernel, as before
+        launch_ls<T>(W, r0, nr, x, y, 8, ldy, mode, st);
+        launch_ls<T>(W, r0, nr, x + (size_t)8 * K, y + (size_t)8 * ldy, 1, ldy, mode, st);
+        return;
+    } else if (hx && mvs_on) {
+        k_x_to_h_ls<<<dim3((unsigned)nsb, (unsigned)nc), 32, 0, st>>>(x, K, nc, S.mv_xhl, S.mv_xauxl);
+        // rows per warp: R x NC accumulators; SOLO_MVS_R forces 1, 2 or 4 (4 only up to 8 columns), for tests
+        static const int r_env = env_int("SOLO_MVS_R", 0);
+        static const bool h16 = env_int("SOLO_MVS_H16", 1) != 0;  // 16-product fp16 partials (gated: path_kl, needles, temperature 1)
+        const int R = r_env == 1 || r_env == 2 || (r_env == 4 && nc <= 8) ? r_env : mvs_rows(nc, (long)nr);
+        const unsigned grid = (unsigned)(((nr + MVS_WARPS * R - 1) / (MVS_WARPS * R)) * nch);
+#define C1(n, r) do { if (h16) k_ls_mvs<T, n, r, 2><<<grid, MVS_WARPS * 32, mvs_smem<T, n>(), st>>>(W.d, W.row_bytes, K, (int)r0, (int)nr, S.mv_xhl, y, ldy, mode, S.part, S.mv_xauxl); \
+                 else k_ls_mvs<T, n, r><<<grid, MVS_WARPS * 32, mvs_smem<T, n>(), st>>>(W.d, W.row_bytes, K, (int)r0, (int)nr, S.mv_xhl, y, ldy, mode, S.part, S.mv_xauxl); } while (0)
+#define C(n) case n: if (R == 1) C1(n, 1); else if (R == 2 || n > 8) C1(n, 2); else C1(n, (n <= 8 ? 4 : 2)); break;
+        switch (nc) { C(2) C(3) C(4) C(5) C(6) C(7) C(8) C(10) C(11) C(12) C(13) C(14) C(15) C(16) default: throw std::runtime_error("ls matvec: bad ncols"); }
+#undef C
+#undef C1
     } else {
-        static const int h2_on = env_int("SOLO_HALF2", 1), h2_minc = env_int("SOLO_HALF2_MINC", 2);
-        const bool hx = h2_on && nc >= h2_minc && nc <= H2_MAXC && K <= H2_MAXK && S.mv_xh;
-        if (hx) k_x_to_h_ls<<<dim3((unsigned)nsb, (unsigned)nc), 32, 0, st>>>(x, K, nc, S.mv_xhl, S.mv_xauxl);
         const long units = (nr + 1) / 2 * nch;
         dim3 grid((unsigned)std::min<long>((units + 3) / 4, 4L * LS_BLOCKS));
 #define C(n) case n: if (hx) k_ls_mvw<T, n, 2, 1><<<grid, 128, 0, st>>>(W.d, W.row_bytes, K, (int)r0, (int)nr, (const float*)S.mv_xhl, y, ldy, mode, S.part, S.mv_xauxl, cnt); \
@@ -679,6 +914,13 @@ void launch_mv(const DW& W, int64_t r0, int64_t nr, const float* x, float* y, in
         launch_ls<T>(W, r0, nr, x, y, nc, ldy, mode, st);
         return;
     } else {
+    if (nc > 8) {  // the other layouts take 8 columns per call
+        if (ids || p_out) throw std::runtime_error("matvec: more than 8 columns");
+        for (int c0 = 0; c0 < nc; c0 += 8)
+            launch_mv<T>(W, r0, nr, x + (size_t)c0 * W.K, y + (size_t)c0 * ldy, std::min(8, nc - c0), ldy, mode, ids, Me,
+                         xdiv, st, p_out);
+        return;
+    }
     static const int q8l_mv = env_int("SOLO_Q8L_MV", 1);
     if constexpr (T == T_Q8L) {
         if (q8l_mv && nc == 1 && !ids && W.K % 512 == 0) {
@@ -823,6 +1065,7 @@ void matvec_rows(const DW& W, int64_t r0, int64_t nr, const float* x, float* y, 
 void matvec(const DW& W, const float* x, float* y, int ncols, int ldy, int mode, cudaStream_t st) {
     matvec_rows(W, 0, W.M * W.E, x, y, ncols, ldy, mode, st);
 }
+int matvec_max_cols() { return 16; }
 
 namespace {
 template <int T>
@@ -855,15 +1098,16 @@ void matvec_experts(const DW& W, const int* ids, int nslots, const float* x, int
 namespace solo {
 size_t matvec_vram() {
     const size_t a = (size_t)H2_MAXC * H2_MAXK * 2, b = (size_t)H2_MAXC * (H2_MAXK / 256 + H2_MAXK / 8) * 4;
-    return 2 * (gpu_round(a) + gpu_round(b)) + gpu_round((size_t)4 << 20) + gpu_round((size_t)CNT_N * 4);
+    const size_t al = (size_t)LS_MAXC * H2_MAXK * 2, bl = (size_t)LS_MAXC * (H2_MAXK / 256 + H2_MAXK / 8) * 4;
+    return gpu_round(a) + gpu_round(b) + gpu_round(al) + gpu_round(bl) + gpu_round((size_t)4 << 20) + gpu_round((size_t)CNT_N * 4);
 }
 void matvec_init() {
     Scratch& s = scratch();
     if (!s.mv_xh) {
         s.mv_xh = (half*)gpu_alloc((size_t)H2_MAXC * H2_MAXK * 2, "decode scratch");
         s.mv_xaux = (float*)gpu_alloc((size_t)H2_MAXC * (H2_MAXK / 256 + H2_MAXK / 8) * 4, "decode scratch");
-        s.mv_xhl = (half*)gpu_alloc((size_t)H2_MAXC * H2_MAXK * 2, "decode scratch");
-        s.mv_xauxl = (float*)gpu_alloc((size_t)H2_MAXC * (H2_MAXK / 256 + H2_MAXK / 8) * 4, "decode scratch");
+        s.mv_xhl = (half*)gpu_alloc((size_t)LS_MAXC * H2_MAXK * 2, "decode scratch");
+        s.mv_xauxl = (float*)gpu_alloc((size_t)LS_MAXC * (H2_MAXK / 256 + H2_MAXK / 8) * 4, "decode scratch");
     }
     if (!s.part) {
         s.part_n = (size_t)1 << 20;  // the largest use is 8 parts x 8 columns x 8,192 rows

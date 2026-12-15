@@ -7,6 +7,7 @@
 #include "util.h"
 
 #include <cfloat>
+#include <stdexcept>
 
 namespace solo {
 
@@ -232,7 +233,175 @@ __global__ void __launch_bounds__(NT) k_sample(const float* __restrict__ logits,
     if (threadIdx.x == 0) out_tok[r] = s_bi;
 }
 
+// logprobs: one block per row; the results stay in this module's own buffer (no allocation in the model's VRAM plan)
+__device__ TokLogprob g_lp[LP_ROWS];
+
+__global__ void __launch_bounds__(NT) k_logprob(const float* __restrict__ logits, int V, const int* __restrict__ chosen,
+                                                int k) {
+    const int r = blockIdx.x;
+    const float* l = logits + (size_t)r * V;
+    __shared__ float s_bv;
+    __shared__ int s_bi;
+    float mv = -FLT_MAX;
+    for (int i = threadIdx.x; i < V; i += NT) mv = fmaxf(mv, l[i]);
+    const float lmax = bred(mv, true);
+    float se = 0.f;
+    for (int i = threadIdx.x; i < V; i += NT) se += expf(l[i] - lmax);
+    se = bred(se, false);
+    const float lse = lmax + logf(se);
+    // each thread's k best (value descending, then index ascending: a thread sees its indices in increasing order, so an
+    // equal value never displaces an earlier one), then k rounds of a block argmax over the threads' heads
+    float tv[LP_TOP];
+    int ti[LP_TOP];
+    int n = 0;
+    if (k > 0)
+        for (int i = threadIdx.x; i < V; i += NT) {
+            const float v = l[i];
+            if (n == k && !(v > tv[k - 1])) continue;
+            int j = n < k ? n++ : k - 1;
+            while (j > 0 && tv[j - 1] < v) {
+                tv[j] = tv[j - 1];
+                ti[j] = ti[j - 1];
+                --j;
+            }
+            tv[j] = v;
+            ti[j] = i;
+        }
+    int h = 0;
+    for (int j = 0; j < k; ++j) {
+        bargmax(h < n ? tv[h] : -FLT_MAX, h < n ? ti[h] : 0x7fffffff, &s_bv, &s_bi);
+        if (h < n && ti[h] == s_bi) ++h;
+        if (threadIdx.x == 0) {
+            g_lp[r].top[j] = s_bi;
+            g_lp[r].top_lp[j] = s_bv - lse;
+        }
+    }
+    if (threadIdx.x == 0) {
+        const int t = chosen[r];
+        g_lp[r].tok = t;
+        g_lp[r].lp = (t >= 0 && t < V) ? l[t] - lse : 0.f;
+        g_lp[r].n_top = k;
+    }
+}
+
+// constrained output: the allowed tokens of the row being drawn again (one row at a time, so one buffer)
+__device__ uint32_t g_mask[MASK_MAX_V / 32];
+
+__device__ __forceinline__ bool allowed(int i) { return (g_mask[i >> 5] >> (i & 31)) & 1; }
+
+// k_sample's cut on the logit (keep l >= the result), the same arithmetic, over every token (masked false) or over the
+// allowed ones only; lmax is the largest logit of the same set
+__device__ float cut(const float* __restrict__ l, int V, const SampleParams& sp, float lmax, bool masked) {
+    const float it = 1.0f / sp.temp;
+    float thr = -FLT_MAX;
+    if (sp.top_k > 0 && sp.top_k < V) {
+        float lo = -FLT_MAX, hi = lmax;
+        float mn = FLT_MAX;
+        for (int i = threadIdx.x; i < V; i += NT)
+            if (!masked || allowed(i)) mn = fminf(mn, l[i]);
+        lo = -bred(-mn, true);
+        for (int itn = 0; itn < 40; ++itn) {
+            const float mid = 0.5f * (lo + hi);
+            int c = 0;
+            for (int i = threadIdx.x; i < V; i += NT) c += l[i] >= mid && (!masked || allowed(i));
+            c = bred_count(c);
+            if (c >= sp.top_k) lo = mid;
+            else hi = mid;
+        }
+        thr = lo;
+    }
+    if (sp.min_p > 0.f) thr = fmaxf(thr, lmax + sp.temp * logf(sp.min_p));
+    if (sp.top_p < 1.f) {
+        float z = 0.f;
+        for (int i = threadIdx.x; i < V; i += NT)
+            if (l[i] >= thr && (!masked || allowed(i))) z += expf((l[i] - lmax) * it);
+        z = bred(z, false);
+        float lo = thr == -FLT_MAX ? lmax - 80.f * sp.temp : thr, hi = lmax;
+        for (int itn = 0; itn < 40; ++itn) {
+            const float mid = 0.5f * (lo + hi);
+            float m = 0.f;
+            for (int i = threadIdx.x; i < V; i += NT)
+                if (l[i] >= mid && l[i] >= thr && (!masked || allowed(i))) m += expf((l[i] - lmax) * it);
+            m = bred(m, false);
+            if (m >= sp.top_p * z) lo = mid;
+            else hi = mid;
+        }
+        thr = fmaxf(thr, lo);
+    }
+    return thr;
+}
+
+__global__ void __launch_bounds__(NT) k_sample_masked(const float* __restrict__ logits, int V, SampleParams sp, uint64_t seed,
+                                                      int r, int* __restrict__ out_tok) {
+    const float* l = logits + (size_t)r * V;
+    __shared__ float s_bv;
+    __shared__ double s_bvd;
+    __shared__ int s_bi;
+    float mv = -FLT_MAX;
+    for (int i = threadIdx.x; i < V; i += NT) mv = fmaxf(mv, l[i]);
+    const float lmax = bred(mv, true);
+    // the best allowed token (the greedy answer, and the reference of the fallback)
+    float av = -FLT_MAX;
+    int ai = 0x7fffffff;
+    for (int i = threadIdx.x; i < V; i += NT)
+        if (allowed(i) && l[i] > av) {
+            av = l[i];
+            ai = i;
+        }
+    bargmax(av, ai, &s_bv, &s_bi);
+    const float amax = s_bv;
+    const int aidx = s_bi;
+    if (aidx == 0x7fffffff || sp.temp <= 0.f) {  // nothing allowed (-1), or greedy
+        if (threadIdx.x == 0) out_tok[r] = aidx == 0x7fffffff ? -1 : aidx;
+        return;
+    }
+    float thr = cut(l, V, sp, lmax, false);
+    float kv = -FLT_MAX;  // the best allowed token the cut keeps
+    for (int i = threadIdx.x; i < V; i += NT)
+        if (allowed(i) && l[i] >= thr) kv = fmaxf(kv, l[i]);
+    kv = bred(kv, true);
+    float ref = lmax;  // the noise is added to l - ref, as in k_sample, so the same tokens compare the same way
+    if (kv == -FLT_MAX) {
+        thr = cut(l, V, sp, amax, true);  // nothing allowed survives the cut: the cut again, over the allowed tokens
+        kv = amax;
+        ref = amax;
+    }
+    double bv = -DBL_MAX;
+    int bi = aidx;
+    const double itd = (double)(1.0f / sp.temp);
+    for (int i = threadIdx.x; i < V; i += NT) {
+        if (!allowed(i) || l[i] < thr || (double)(l[i] - kv) * itd < -40.5) continue;
+        const uint64_t h = mix64(seed * 0x9E3779B97F4A7C15ull + (uint64_t)r * 0x100000001B3ull + (uint64_t)i);
+        const double u = ((double)(h >> 12) + 0.5) * (1.0 / 4503599627370496.0);
+        const double g = (double)(l[i] - ref) * itd - log(-log(u));
+        if (g > bv) {
+            bv = g;
+            bi = i;
+        }
+    }
+    bargmax_d(bv, bi, &s_bvd, &s_bi);
+    if (threadIdx.x == 0) out_tok[r] = s_bi;
+}
+
 }  // namespace
+
+int sample_row_masked(const float* logits, int row, int V, const SampleParams& sp, uint64_t seed, const uint32_t* mask,
+                      int* out_tok, int* host_tok, cudaStream_t st) {
+    if (V > MASK_MAX_V) throw std::runtime_error("the vocabulary is too large for constrained output");
+    CK(cudaMemcpyToSymbolAsync(g_mask, mask, (size_t)(V + 31) / 32 * 4, 0, cudaMemcpyHostToDevice, st));
+    k_sample_masked<<<1, NT, 0, st>>>(logits, V, sp, seed, row, out_tok);
+    CK(cudaMemcpyAsync(host_tok + row, out_tok + row, sizeof(int), cudaMemcpyDeviceToHost, st));
+    CK(cudaStreamSynchronize(st));
+    return host_tok[row];
+}
+
+void logprob_rows(const float* logits, int rows, int V, const int* chosen, int k, TokLogprob* out_host, cudaStream_t st) {
+    rows = rows < LP_ROWS ? rows : LP_ROWS;
+    k = k < 0 ? 0 : (k > LP_TOP ? LP_TOP : k);
+    k_logprob<<<rows, NT, 0, st>>>(logits, V, chosen, k);
+    CK(cudaMemcpyFromSymbolAsync(out_host, g_lp, rows * sizeof(TokLogprob), 0, cudaMemcpyDeviceToHost, st));
+    CK(cudaStreamSynchronize(st));
+}
 
 __global__ void k_penalize(float* logits, int rows, int V, RowPen p) {
     const int r = threadIdx.x;

@@ -9,6 +9,7 @@ rendered with reasoning_effort (off / low / high / xhigh).
 usage: solo_server.py MODEL.gguf [--port 8094] [--ctx 65536] [--reasoning-effort xhigh] [--no-mtp] [--no-lookup]
 """
 import argparse
+import collections
 import contextlib
 import ctypes
 import hashlib
@@ -26,7 +27,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import jinja2
 import jinja2.ext
 import jinja2.nodes
+import anthropic_api
+import constrain
 import images
+import logprobs
+import metrics
 import monitor
 import pool
 import serving
@@ -215,6 +220,27 @@ class Engine:
         if self.can_images:
             L.solo_prefill_pos.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int]
             L.solo_prefill_images.argtypes = [ctypes.c_void_p, images.PREP_FN, images.ROW_FN, ctypes.c_void_p]
+        # logprobs (0.7.0): the engine's log-softmax of the rows it sampled
+        self.can_logprobs = hasattr(L, "solo_logprobs") and L.solo_logprobs_size() == ctypes.sizeof(logprobs.Entry)
+        if self.can_logprobs:
+            L.solo_logprobs_config.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            L.solo_logprobs.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+            self.lp_buf = (logprobs.Entry * 64)()
+        # constrained output (0.7.0): response_format, strict tools
+        self.can_constrain = hasattr(L, "solo_constrain")
+        if self.can_constrain:
+            L.solo_vocab_new.restype = ctypes.c_void_p
+            L.solo_vocab_new.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_long), ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+            L.solo_grammar_new.restype = ctypes.c_void_p
+            L.solo_grammar_new.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int]
+            L.solo_grammar_free.argtypes = [ctypes.c_void_p]
+            L.solo_constraint_new.restype = ctypes.c_void_p
+            L.solo_constraint_new.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int),
+                                              ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_char_p,
+                                              ctypes.c_int]
+            L.solo_constraint_free.argtypes = [ctypes.c_void_p]
+            L.solo_constrain.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            L.solo_constraint_stats.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_long)]
 
     def request(self, stop, budget, mark):
         """Before prefill: where the answer will stop, and the tokens that start a reply."""
@@ -254,6 +280,29 @@ class Engine:
         if n < -1:
             raise EngineError("decode step failed (see the server log)")
         return list(self.out[:n]) if n > 0 else None
+
+    def logprobs_config(self, k):
+        """For the next requests: k < 0 off (the engine runs nothing for it), else the top-k count."""
+        if self.can_logprobs:
+            self.L.solo_logprobs_config(self.h, k)
+        elif k >= 0:
+            raise EngineError("the engine library has no logprobs (it belongs to an older version)")
+
+    def constrain(self, c):
+        """The constraint of the next prefill and steps (a handle of solo_constraint_new), or None."""
+        if self.can_constrain:
+            self.L.solo_constrain(self.h, c)
+
+    def constraint_stats(self, c):
+        s = (ctypes.c_long * 9)()
+        self.L.solo_constraint_stats(self.h, c, s)
+        return {"checks": s[0], "masks": s[1], "masks_cached": s[2], "mask_ms": round(s[3] / 1e3, 2), "states": s[4],
+                "redrawn": s[5], "redrawn_again": s[6], "drafts_cut": s[7], "ms": round(s[8] / 1e3, 2)}
+
+    def logprobs(self):
+        """The entries of the tokens the last prefill, step or force decided."""
+        n = self.L.solo_logprobs(self.h, self.lp_buf, 64)
+        return [logprobs.read(self.lp_buf[i]) for i in range(n)]
 
     def kv(self):
         s = (ctypes.c_long * 7)()
@@ -342,6 +391,7 @@ VOCAB_N = 0  # the text model's vocabulary: ids from here on are image tokens
 VISION = None  # the image encoder (images.Vision), or None: no image input
 IMAGE_OPT = images.Options()
 IMAGE_PAD = None  # the id of <|image_pad|>
+TOKENS = None  # logprobs.Tokens: every token's bytes
 
 
 def render(messages, effort, tools=None, add_generation_prompt=True):
@@ -445,6 +495,9 @@ def generate(prompt_ids, p, on_text=None, client=None, worker=None):
     pos4 = images.positions(len(prompt_ids), found) if found else None
     lmode = lg["mode"]
     loop_info = {"mode": lmode, "action": None, "action_token": None}
+    col = p.get("_lp")  # logprobs.Collector, or None: the request asks for none, and the engine computes none
+    if col is not None:
+        col.start(in_think)
     with (worker.queue if worker is not None else WORKER.queue).turn(client):
         ENGINE.set_device()
         ENGINE.cancel(False)
@@ -453,6 +506,10 @@ def generate(prompt_ids, p, on_text=None, client=None, worker=None):
         ENGINE.request(set(eog) | set(ends), max_tokens, p.get("_mark") or [])
         client.on_gone = lambda: ENGINE.cancel(True)
         ENGINE.loop_config(LOOP_MODES[lmode], lg)
+        if col is not None or ENGINE.can_logprobs:
+            ENGINE.logprobs_config(col.k if col is not None else -1)
+        cons = p.get("_constraint")  # a constraint handle (constrained output), or None
+        ENGINE.constrain(cons)
         s0 = ENGINE.stats()
         t0 = time.time()
         mon = p.get("_mon")
@@ -483,11 +540,13 @@ def generate(prompt_ids, p, on_text=None, client=None, worker=None):
         full = ""
         reasoning, content = "", ""
         finish = "length"
+        stop_hit = None
         pending = [first]
+        lps = ENGINE.logprobs() if col is not None else None  # one entry per pending token
         while True:
             client.check()
             stop_now = False
-            for t in pending:
+            for j, t in enumerate(pending):
                 if t in eog:
                     finish = "stop"
                     stop_now = True
@@ -497,6 +556,8 @@ def generate(prompt_ids, p, on_text=None, client=None, worker=None):
                     stop_now = True
                     break
                 ids.append(t)
+                if lps is not None:
+                    col.add(t, lps[j] if j < len(lps) else None)
                 if mon is not None:
                     mon.n_gen = len(ids)
                 if len(ids) >= max_tokens:
@@ -515,6 +576,7 @@ def generate(prompt_ids, p, on_text=None, client=None, worker=None):
                         k = window.find(s)
                         if k >= 0 and (hit is None or k < hit):
                             hit = k
+                            stop_hit = tool_calls.plain(s)
                     if hit is not None:
                         cut = hit - len(full[-maxstop:])
                         tail = tail[:max(cut, 0)]
@@ -565,13 +627,20 @@ def generate(prompt_ids, p, on_text=None, client=None, worker=None):
                 if act == "end_reasoning" and THINK_END is not None and ENGINE.force(THINK_END) == 0:
                     loop_info.update(action="end_reasoning", action_token=len(ids))
                     pending = [THINK_END]
+                    lps = ENGINE.logprobs() if col is not None else None
                     continue
             pending = ENGINE.step()
             if pending is None:
                 finish = "length"
                 break
+            if col is not None:
+                lps = ENGINE.logprobs()
         client.on_gone = None
         t2 = time.time()
+        cstats = None
+        if cons is not None:
+            cstats = ENGINE.constraint_stats(cons)
+            ENGINE.constrain(None)
         s1 = ENGINE.stats()
         if lmode != "off":
             ls = ENGINE.loop_status()
@@ -580,7 +649,7 @@ def generate(prompt_ids, p, on_text=None, client=None, worker=None):
                              positions_checked=ls[7], guard_us=round(ls[8] / 1e3, 1))
     n_gen = len(ids)
     return {
-        "loop": loop_info,
+        "loop": loop_info, "stop_hit": stop_hit,  # the stop string that ended the answer, if one did
         "reasoning": reasoning, "content": content, "finish": finish, "n_prompt": len(prompt_ids), "n_gen": n_gen,
         "ids": list(ids),
         "timings": {
@@ -589,6 +658,7 @@ def generate(prompt_ids, p, on_text=None, client=None, worker=None):
             "predicted_n": n_gen, "predicted_ms": (t2 - t1) * 1e3,
             "predicted_per_second": max(n_gen - 1, 0) / max(t2 - t1, 1e-9),
             "draft_n": s1[1] - s0[1], "draft_n_accepted": s1[2] - s0[2], "steps": s1[0] - s0[0],
+            **({"constraint": cstats} if cstats else {}),
             **({"images": len(found), "images_encoded": feed.encoded, "images_cached": feed.cached,
                 "images_reused": feed.reused(), "image_encode_ms": round(feed.encode_ms, 1)} if found else {}),
         },
@@ -611,7 +681,9 @@ def chat_prompt(p):
     try:
         tools, choice = tool_calls.read_request(p)
         try:
-            msgs, imgs = images.extract(p.get("messages"), VISION, VOCAB_N, IMAGE_OPT)
+            # constrained output: the model is told the schema (constrain.instruction)
+            asked = constrain.with_instruction(p.get("messages"), constrain.instruction(p))
+            msgs, imgs = images.extract(asked, VISION, VOCAB_N, IMAGE_OPT)
         except images.ImageError as e:
             raise RequestError(str(e), "invalid_image")
         messages = tool_calls.history(msgs)
@@ -658,8 +730,101 @@ def check_fields(p):
         raise RequestError("stop: must be a string or a list of strings")
     if p.get("n") not in (None, 1):
         raise RequestError("n: only one answer per request is supported")
-    if p.get("logprobs"):
-        raise RequestError("logprobs are not supported")
+
+
+def logprob_k(p, chat):
+    """The request's top-k count for logprobs, or None (none asked for)."""
+    try:
+        k = logprobs.parse(p, chat)
+    except ValueError as e:
+        raise RequestError(str(e))
+    if k is not None and not WORKER.engine.can_logprobs:
+        raise RequestError("logprobs: the engine library belongs to an older version (run ./neo setup)")
+    return k
+
+
+CONSTRAIN = {"vocab": None, "grammars": collections.OrderedDict(), "lock": threading.Lock()}
+
+
+def grammar_handle(L, text):
+    """The compiled grammar for text (kept for the next requests with the same one). Raises RequestError."""
+    G = CONSTRAIN["grammars"]
+    with CONSTRAIN["lock"]:
+        if CONSTRAIN["vocab"] is None:  # the vocabulary's bytes and trie, once (about 0.2 s)
+            n = len(TOKENS.bytes)
+            blob = b"".join(TOKENS.bytes)
+            offs, at = [0], 0
+            for b in TOKENS.bytes:
+                at += len(b)
+                offs.append(at)
+            CONSTRAIN["vocab"] = L.solo_vocab_new(blob, (ctypes.c_long * (n + 1))(*offs), n, bytes(TOKENS.special), VOCAB_N)
+            if not CONSTRAIN["vocab"]:
+                raise EngineError("constrained output: " + L.solo_open_error().decode("utf-8", "replace"))
+        g = G.get(text)
+        if g is None:
+            err = ctypes.create_string_buffer(1024)
+            g = L.solo_grammar_new(text.encode("utf-8"), err, 1024)
+            if not g:
+                raise RequestError("response_format: " + err.value.decode("utf-8", "replace"), "invalid_response_format")
+            G[text] = g
+            while len(G) > 64:  # constraints keep their own reference, so a grammar can go while one still runs
+                L.solo_grammar_free(G.popitem(last=False)[1])
+        else:
+            G.move_to_end(text)
+        return g
+
+
+def constraint_for(p, in_think, tools, choice, forced=None):
+    """The constraint of this request's answer (a handle; the caller frees it), or None. Raises RequestError.
+
+    response_format holds the answer to its grammar; strict tools (strict: true) hold their calls' arguments to their
+    schemas, and with both the answer is either. forced: the name of the tool whose call the server has opened (tool_choice);
+    only that call's arguments are constrained then, and only if the tool is strict."""
+    try:
+        spec = constrain.from_request(p)
+        strict = tools if choice != "none" and constrain.strict_tools(tools) else None
+        if forced is not None:
+            if not strict or not any(t["function"]["name"] == forced and t["function"].get("strict") for t in strict):
+                return None
+            text = constrain.tool_grammar(strict, one=p.get("parallel_tool_calls") is False, forced=forced)
+        elif choice == "required" or isinstance(choice, dict):
+            return None  # the server opens the call itself (forced_call), and constrains it there
+        elif strict:
+            answer = None
+            if spec is not None:  # the grammar of the answer when it is not a call: its root's expression, as a rule
+                answer = "answer"
+            text = constrain.tool_grammar(strict, one=p.get("parallel_tool_calls") is False, answer=answer)
+            if spec is not None:
+                text += spec[1].replace("root ::=", "answer ::=", 1)
+                text = constrain.dedupe(text)
+        elif spec is not None:
+            text = spec[1]
+        else:
+            return None
+    except constrain.SchemaError as e:
+        raise RequestError(str(e), "invalid_response_format")
+    L = WORKER.engine.L
+    if not WORKER.engine.can_constrain:
+        raise RequestError("response_format: the engine library belongs to an older version (run ./neo setup)")
+    g = grammar_handle(L, text)
+    eog = sorted(EOG)
+    opening = [t for t, m in MARKS.items() if m == tool_calls.OPEN]
+    closing = [t for t, m in MARKS.items() if m == tool_calls.CLOSE]
+    specials = opening[:1] + closing[:1]  # @0 and @1 in the tool grammar
+    tool_open = opening[0] if tools and opening and choice != "none" and not strict else -1
+    err = ctypes.create_string_buffer(1024)
+    c = L.solo_constraint_new(CONSTRAIN["vocab"], g, 1 if in_think else 0, THINK_END if THINK_END is not None else -1,
+                              (ctypes.c_int * len(eog))(*eog), len(eog), tool_open, (ctypes.c_int * max(1, len(specials)))(*specials),
+                              len(specials), err, 1024)
+    if not c:
+        raise RequestError("response_format: " + err.value.decode("utf-8", "replace"), "invalid_response_format")
+    return c
+
+
+def free_constraint(p):
+    c = p.pop("_constraint", None)
+    if c:
+        WORKER.engine.L.solo_constraint_free(c)
 
 
 def merge(a, b, prompt_n):
@@ -688,7 +853,7 @@ def pick_tool(ids, p, names, client, worker=None):
     def text(kind, t):
         got[0] += t
         return ">" in got[0] or "\n" in got[0] or not any(n.startswith(got[0]) for n in names)
-    r = generate(ids, dict(p, _in_think=False, _marks=None, _progress=None, max_tokens=48), text, client, worker)
+    r = generate(ids, dict(p, _in_think=False, _marks=None, _progress=None, _lp=None, max_tokens=48), text, client, worker)
     wrote = got[0].split(">")[0].strip()
     return (wrote if wrote in names else max(names, key=lambda n: len(os.path.commonprefix([n, wrote])))), r
 
@@ -714,7 +879,11 @@ def forced_call(ids, p, reply, client, names, worker=None):
     limit = p.get("max_tokens") or p.get("max_completion_tokens") or p.get("n_predict")
     if limit:
         q.update(max_tokens=max(1, int(limit) - (parts[0]["n_gen"] if p["_in_think"] else 0)))
-    r = generate(ids + opening + TOK.encode(start, add_special_tokens=False).ids, q, reply.text, client, worker)
+    q["_constraint"] = constraint_for(p, False, p.get("tools"), "auto", forced=name)  # a strict tool: its arguments
+    try:
+        r = generate(ids + opening + TOK.encode(start, add_special_tokens=False).ids, q, reply.text, client, worker)
+    finally:
+        free_constraint(q)
     for a in reversed(parts):
         r = merge(a, r, n)
     return dict(r, n_prompt=n)
@@ -752,19 +921,29 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b)
 
+    _anth = False  # the request speaks Anthropic's API: its errors take Anthropic's shape
+
     def _fail(self, code, msg, kind="invalid_request_error", what=None):
         self.log_message("%d: %s", code, msg)
+        if self._anth:  # 503 (loading, stopping) is Anthropic's 529 overloaded_error
+            code = 529 if code == 503 else 413 if what == "too_large" else code
+            return self._json(code, anthropic_api.error(code, msg))
         return self._json(code, serving.error(msg, kind, what))
+
+    def _which(self, path):
+        self._anth = path.startswith("/v1/messages") or (path.startswith("/v1/models") and "anthropic-version" in self.headers)
 
     def _allowed(self):
         if serving.allowed(self.headers, ARGS.api_key):
             return True
         self.close_connection = True  # the body, if any, is not read
-        self._fail(401, "This server needs an API key: send the header 'Authorization: Bearer KEY'.", what="invalid_api_key")
+        self._fail(401, "This server needs an API key: send the header 'Authorization: Bearer KEY' (or 'x-api-key: KEY').",
+                   what="invalid_api_key")
         return False
 
     def do_GET(self):
         path = self.path.split("?")[0].rstrip("/")
+        self._which(path)
         if (path == "" or path.startswith("/web/")) and monitor.static(self, path):
             return None
         if path == "/health":
@@ -774,11 +953,25 @@ class Handler(BaseHTTPRequestHandler):
                                     "images": VISION is not None})
         if not self._allowed():
             return None
+        if self._anth:  # Anthropic's model list (and one model), for a request with anthropic-version
+            if path == "/v1/models":
+                return self._json(200, anthropic_api.models(ARGS.alias))
+            if path == "/v1/models/" + ARGS.alias:
+                return self._json(200, anthropic_api.model(ARGS.alias))
+            return self._fail(404, f"There is no model {path[len('/v1/models/'):]}; this server has {ARGS.alias}.")
         if path in ("/v1/models", "/models"):
             return self._json(200, {"object": "list", "data": [{"id": ARGS.alias, "object": "model", "created": 0,
                                                                  "owned_by": "solo-p100"}]})
         if path.startswith("/neo/") and MON is not None:
             return self._neo_get(path)
+        if path == "/metrics" and MON is not None:  # Prometheus
+            b = metrics.render(MON).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", metrics.CONTENT_TYPE)
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+            return None
         if path == "/stats":  # cumulative decode steps, drafted, accepted, emitted tokens
             if not ready():
                 return self._fail(503, "The model is still loading.", "server_error", "model_loading")
@@ -830,12 +1023,14 @@ class Handler(BaseHTTPRequestHandler):
         return self._fail(404, f"There is nothing at {path}.", what="not_found")
 
     def do_POST(self):
+        self._which(self.path.split("?")[0].rstrip("/"))
         if not self._allowed():
             return None
         try:
             n = int(self.headers["Content-Length"])
             if not 0 <= n <= 1 << 28:
-                raise ValueError
+                self.close_connection = True
+                return self._fail(413, "The request is larger than 256 MB.", what="too_large")
         except (TypeError, ValueError):
             self.close_connection = True
             return self._fail(411, "The request needs a valid Content-Length header.")
@@ -851,6 +1046,8 @@ class Handler(BaseHTTPRequestHandler):
             path = self.path.split("?")[0].rstrip("/")
             if path.startswith("/neo/") and MON is not None:
                 return self._neo_post(path, p)
+            if path in ("/v1/messages", "/v1/messages/count_tokens"):
+                return self.messages(p, path.endswith("count_tokens"))
             chat = path in ("/v1/chat/completions", "/chat/completions")
             if not chat and path not in ("/v1/completions", "/completions", "/completion"):
                 return self._fail(404, f"There is nothing at {path or '/'}.", what="not_found")
@@ -879,7 +1076,80 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:  # noqa
             import traceback
             traceback.print_exc()
+            if self._anth:
+                return self._json(500, anthropic_api.error(500, str(e)))
             return self._json(500, serving.error(str(e), "server_error"))
+
+    # ---- Anthropic's Messages API (anthropic_api.py) ------------------------------------------------------------------
+
+    def messages(self, body, count=False):
+        """POST /v1/messages and /v1/messages/count_tokens: the request becomes a chat request, and its answer a Message."""
+        if count and "max_tokens" not in body:
+            body = dict(body, max_tokens=1)  # counting needs no limit
+        try:
+            p, opt = anthropic_api.to_chat(body)
+        except anthropic_api.ApiError as e:
+            return self._fail(e.status, str(e))
+        if not ready():
+            return self._fail(503, "The model is still loading; try again in a moment.")
+        if POOL.closed and not count:
+            return self._fail(503, "The server is stopping.")
+        check_fields(p)
+        ids, p["_in_think"], tools, choice = chat_prompt(p)
+        if count:
+            return self._json(200, {"input_tokens": len(ids)})
+        key = conversation_key(ids, p.get("_sys_end") or 0, self.headers.get("X-Conversation-Id"))
+        check_length(ids, POOL.workers[0].engine.n_ctx)
+        loop_settings(p)
+        stream = p["stream"]
+        mid, model = anthropic_api.new_id(), opt["model"] or ARGS.alias
+        client = anthropic_api.Client(self, stream) if stream else serving.Client(self, False)
+        ev = anthropic_api.Events(client, opt["show_thinking"]) if stream else None
+        one = p.get("parallel_tool_calls") is False
+        forced = choice == "required" or isinstance(choice, dict)
+        names = [t["function"]["name"] for t in tools] if forced else []
+        if isinstance(choice, dict):
+            names = [choice["name"]]
+            one = one or not choice.get("more")
+        reply = tool_calls.Reply(tools, ev.emit if stream else None, one)
+        if tools:
+            p["_marks"] = MARKS
+        p["_lp"] = None
+        p["_constraint"] = constraint_for(p, p["_in_think"], tools, choice)
+        mon = MON.begin(key, len(ids), len({t for t in ids if t >= VOCAB_N})) if MON is not None else None
+        p["_mon"] = mon
+        result = {}
+        try:
+            with client:
+                if stream:
+                    ev.start(mid, model, len(ids))  # first, before the queue: pings may follow while it waits
+                with POOL.turn(key or "", client, ids) as worker:
+                    try:
+                        r = forced_call(ids, p, reply, client, names, worker) if forced else generate(ids, p, reply.text, client, worker)
+                        result["r"] = r
+                        finish = reply.finish(r["finish"])
+                        if forced and not reply.calls and finish != "length":
+                            raise EngineError("tool_choice asked for a tool call, but the model did not write a valid one")
+                    except serving.Gone:
+                        raise
+                    except Exception as e:  # noqa
+                        if not stream:
+                            raise
+                        import traceback
+                        traceback.print_exc()  # the stream has begun: the error goes into it
+                        ev.fail(400 if isinstance(e, (RequestError, images.ImageError)) else 500, str(e))
+                        return client.end()
+                    if stream:
+                        ev.finish(r, finish)
+                        return client.end()
+            return self._json(200, anthropic_api.message(mid, model, reply, r, finish, opt["show_thinking"]))
+        except BaseException as e:
+            result["error"] = e
+            raise
+        finally:
+            free_constraint(p)
+            if mon is not None:
+                MON.end(mon, result.get("r"), result.get("error"))
 
     def respond(self, p, ids, chat, tools=None, choice="auto", key=None):
         rid = ("chatcmpl-" if chat else "cmpl-") + uuid.uuid4().hex[:24]
@@ -890,16 +1160,30 @@ class Handler(BaseHTTPRequestHandler):
         base = {"id": rid, "object": ("chat.completion.chunk" if chat else "text_completion") if stream else
                 ("chat.completion" if chat else "text_completion"), "created": created, "model": ARGS.alias}
         client = serving.Client(self, stream)
+        k = logprob_k(p, chat)
+        col = logprobs.Collector(k, TOKENS, THINK_END) if k is not None else None
+        p["_lp"] = col
 
         def chunk(delta, finish=None):
             return dict(base, choices=[{"index": 0, "delta": delta, "finish_reason": finish} if chat else
                                        {"index": 0, "text": delta, "finish_reason": finish}])
 
+        def with_lp(c, kind):
+            """A stream chunk with the logprobs of the tokens it is the first to carry."""
+            if col is not None:
+                if not chat:
+                    c["choices"][0]["logprobs"] = col.completion(rest=True)
+                elif kind == "reasoning":
+                    c["choices"][0]["logprobs"] = {"content": [], "reasoning_content": col.take("reasoning")}
+                else:
+                    c["choices"][0]["logprobs"] = {"content": col.take("content")}
+            return c
+
         def emit(kind, *v):
             if kind == "call":
-                client.send(chunk({"tool_calls": [dict(v[1], index=v[0])]}))
+                client.send(with_lp(chunk({"tool_calls": [dict(v[1], index=v[0])]}), "content"))
             elif v[0]:
-                client.send(chunk({"reasoning_content" if kind == "reasoning" else "content": v[0]} if chat else v[0]))
+                client.send(with_lp(chunk({"reasoning_content" if kind == "reasoning" else "content": v[0]} if chat else v[0]), kind))
 
         def progress(t0):
             """return_progress, as llama-server has it: chunks with prompt_progress while the prompt is read."""
@@ -927,6 +1211,7 @@ class Handler(BaseHTTPRequestHandler):
             p["_marks"] = MARKS
         if stream and p.get("return_progress"):
             p["_progress"] = progress
+        p["_constraint"] = constraint_for(p, chat and p.get("_in_think"), tools, choice)
         mon = MON.begin(key, len(ids), len({t for t in ids if t >= VOCAB_N})) if MON is not None else None
         p["_mon"] = mon
         result = {}
@@ -936,6 +1221,7 @@ class Handler(BaseHTTPRequestHandler):
             result["error"] = e
             raise
         finally:
+            free_constraint(p)
             if mon is not None:
                 MON.end(mon, result.get("r"), result.get("error"))
 
@@ -966,8 +1252,12 @@ class Handler(BaseHTTPRequestHandler):
                 more["loop_stats"] = r["loop"]
             if p.get("return_token_ids"):  # generated token ids (draft-vocabulary building)
                 more["token_ids"] = r["ids"]
+            col = p.get("_lp")
             if stream:
-                client.send(dict(chunk({} if chat else "", finish), **more))
+                last = dict(chunk({} if chat else "", finish), **more)
+                if col is not None:
+                    last["choices"][0]["logprobs"] = col.chat(rest=True) if chat else col.completion(rest=True)
+                client.send(last)
                 if (p.get("stream_options") or {}).get("include_usage"):
                     client.send(dict(base, choices=[], usage=usage))
                 return client.end()
@@ -975,6 +1265,8 @@ class Handler(BaseHTTPRequestHandler):
             choice = {"index": 0, "message": reply.message(), "finish_reason": finish}
         else:
             choice = {"index": 0, "text": reply.reasoning + reply.content, "finish_reason": finish}
+        if col is not None:
+            choice["logprobs"] = col.chat() if chat else col.completion()
         return self._json(200, dict(base, choices=[choice], **more))
 
 
@@ -1307,6 +1599,8 @@ def main(gpus=None):
     MARKS.update({TOK.token_to_id(t): m for t, m in ((tool_calls.T_OPEN, tool_calls.OPEN), (tool_calls.T_CLOSE, tool_calls.CLOSE))
                   if TOK.token_to_id(t) is not None})
     TEMPLATE = make_template(kv)
+    global TOKENS
+    TOKENS = logprobs.Tokens(kv["tokenizer.ggml.tokens"], kv["tokenizer.ggml.token_type"])
     IMAGE_PAD = TOK.token_to_id("<|image_pad|>")
     IMAGE_OPT.fetch = ARGS.image_fetch
     IMAGE_OPT.max_bytes = int(ARGS.image_max_mb * (1 << 20))

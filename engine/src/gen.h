@@ -15,6 +15,8 @@
 
 namespace solo {
 
+struct TokenConstraint;  // constrain.h
+
 struct GenOptions {
     bool mtp = true;          // draft with the MTP block
     int mtp_max = 3;          // MTP chain length
@@ -144,6 +146,18 @@ public:
     std::vector<int> stop_toks;
     int budget = -1;
     bool draft = true;  // false: one token per step (the MTP block still follows, so drafting can resume)
+    // logprobs for the next requests: < 0 off (nothing runs), else the top-k count (0..LP_TOP). lp_out: one entry per token
+    // the last prefill, step or force decided, in order (a step: the verify rows of the accepted drafts and the next token)
+    int logprobs_k = -1;
+    std::vector<TokLogprob> lp_out;
+    // constrained output for the next requests (constrain.h), or null: nothing of it runs. Not owned. Drafts are cut at the
+    // first token it refuses; a sampled token it refuses is drawn again with its mask (the same noise, so the draw is the
+    // exact constrained sample); the decided tokens advance it.
+    TokenConstraint* constraint = nullptr;
+    struct ConstraintStats {
+        long redrawn = 0, extra = 0, drafts_cut = 0;  // rows drawn again, again after a superset mask, drafts cut
+        double ms = 0;                                 // host time in the constraint and its draws
+    } cons_stats;  // since the last prefill
     int sys_end = 0;  // the system prompt's end in the next prompt (0: none): long ones get a snapshot there, for conversations that share it
     int reused = 0, restored = -1;  // the last prefill: tokens not read again; the snapshot's position if one was used
 
@@ -192,6 +206,7 @@ public:
     void calibrate();
 private:
     void learn(bool lookup, int K, int i);
+    int constrained_draw(int row, uint64_t seed);  // row drawn again among the allowed tokens
     // measured verify cost per window size (ms; prior: a single row 25, each extra row +40%)
     double cost_[17] = {0, 25, 35, 45, 55, 65, 75, 85, 95, 105, 115, 125, 135, 145, 155, 165, 175};
     double acc_s_[2] = {6, 5}, acc_t_[2] = {10, 10};  // per-token acceptance counts: [mtp, lookup]

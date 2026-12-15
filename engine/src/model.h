@@ -104,6 +104,10 @@ public:
     // sample rows of the last call's logits on the GPU (tok: ids; top_p: top probability at temperature 1)
     // pen (optional): loop guard penalties per row, applied to the logits before sampling (trunk logits only)
     void sample(int rows, const SampleParams& sp, uint64_t seed, int* tok, float* top_p, const RowPen* pen = nullptr);
+    // logprobs of the rows the last sample() drew (trunk logits only); chosen (host, optional): other tokens than the drawn ones
+    void logprobs(int rows, int k, TokLogprob* out, const int* chosen = nullptr);
+    // constrained output: row `row` of the last sample() drawn again among the tokens of mask (host bitset); -1: none allowed
+    int resample(int row, const SampleParams& sp, uint64_t seed, const uint32_t* mask);
     void reset();  // clear the sequence state
     // Snapshot of everything that cannot be rolled back to an earlier token: GDN and PLE state, the indexer's open block, the MTP
     // input row, and the last logits. K/V rows and index keys below the position stay in place. save_state returns at once
@@ -126,6 +130,11 @@ public:
     std::shared_ptr<SlabStore> store;
     // run every kernel path once at full size (the driver sizes its own buffers then), seal the GPU memory (mem.h)
     void warm_up();
+#ifdef SOLO_TIMING
+    // bench_steps (built with -DSOLO_TIMING, SOLO_PROF=1): the profile of the calls of T tokens, by part, taken and cleared
+    void prof_set_T(int T);
+    std::vector<std::pair<std::string, double>> prof_take(int* calls);
+#endif
     struct KvStats { int window, ring; size_t host_bytes; long long fetched, unslotted, hits, staged; };
     KvStats kv_stats();  // window 0: streaming is off; block counts since the last reset
     size_t vram_free_ready = 0;  // free VRAM after warm_up()
