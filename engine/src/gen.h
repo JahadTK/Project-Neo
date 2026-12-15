@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <list>
 #include <mutex>
 #include <unordered_map>
@@ -56,6 +57,7 @@ public:
     // shares the longest start with it, if any. Needs K/V streaming. 0 = off
     // set_store_budget false: several cards share one store and the pool sets its one budget (solo_store_budget)
     void set_parking(size_t budget_bytes, bool set_store_budget = true);
+    bool parking() const { return parking_; }
     struct ParkStats { long hits = 0, partial = 0, misses = 0, parked = 0, evicted = 0; double park_ms = 0, resume_ms = 0; };
     ParkStats park_stats;
     struct ConvInfo { int tokens; size_t bytes; double age_s; int snaps; };
@@ -95,8 +97,24 @@ public:
     // Prompt: continues the current sequence if prompt extends it, else starts over. Samples the first token.
     // Returns the number of prompt tokens actually computed.
     // cancel (set from another thread) stops the read after the current chunk: returns -1. What was read is kept, so the same
-    // prompt sent again continues there
+    // prompt sent again continues there. -2: an image the prompt needs could not be had (set_image_source)
     int prefill(const std::vector<int>& prompt, const SampleParams& sp, uint64_t seed);
+    // Image rows for the next prefill: fp32 [n][n_embd], host, one row per prompt token from index 0. Empty: the token
+    // table is used, as always. See Model::set_embed_override.
+    void set_embed_override(const float* rows, int n_rows);
+    // M-RoPE positions for the next prefill: four blocks of n ints (t, h, w, sequential), one per prompt token from index 0.
+    void set_pos_override(const int* pos4, int n);
+    // Image rows on demand, for the next prefill only: the server's way (set_embed_override is the whole-prompt way of the
+    // tools). An image token is an id >= n_vocab (it carries the image's content hash). Once the prefill knows how much of the
+    // prompt it reuses (the running sequence, a parked or stored conversation), it calls prepare(from) with the first index
+    // it will compute, if an image token lies at or after it; images before that point are never asked for. row(i, &run)
+    // then gives image token i's row (n_embd floats) and how many consecutive rows follow it in the same buffer. prepare
+    // returning false, or row returning null, fails the prefill (it returns -2) with what was read kept, as a cancel does.
+    struct ImageSource {
+        std::function<bool(int from)> prepare;
+        std::function<const float*(int i, int* run)> row;
+    };
+    void set_image_source(ImageSource s) { img_src_ = std::move(s); }
     std::atomic<bool> cancel{false};
     std::atomic<long> read_pos{0}, read_total{0};  // progress of prefill, for other threads: prompt tokens in place, all of them
     // One verify step: appends the newly decided tokens (1 or more) to out.
@@ -131,6 +149,12 @@ private:
     int file_pages_ = 0;
     std::vector<Snap> snaps_;  // of the running sequence, by position
     int n_turn_ = 0;
+    const float* embd_override_ = nullptr;  // image rows for the next prefill (see set_embed_override)
+    const int* pos_override_ = nullptr;     // its M-RoPE positions (see set_pos_override)
+    int pos_override_n_ = 0;
+    int embd_override_n_ = 0;
+    ImageSource img_src_;
+    std::vector<float> img_chunk_;  // one chunk's image rows, gathered from img_src_
     bool parking_ = false;
     bool set_store_budget_ = true;  // false: the pool owns the one budget of a shared store
     std::list<Conv> parked_;  // least recently used first

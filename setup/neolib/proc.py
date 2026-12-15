@@ -1,13 +1,16 @@
 """Start, stop and look at the server. Only processes that this installation started are ever stopped."""
+import base64
 import glob
 import json
 import os
 import shlex
 import signal
+import struct
 import subprocess
 import time
 import urllib.error
 import urllib.request
+import zlib
 
 from . import conf, engine, models, system as S, ui
 from .ui import Stop
@@ -100,6 +103,9 @@ def need(c):
         raise Stop("Missing or incomplete: " + "; ".join(f"{models.NAME[n]}" + (f" ({conf.tilde(f[n])})" if n in f else "") for n in miss) + ".",
                    ["If its drive is not connected, connect it.", "If it moved:            ./neo config model /new/folder   (or: ngram_file)",
                     "To download it:         ./neo setup"])
+    if c["images"] == "on" and not models.projector(c):
+        raise Stop("Image input is on, but the image projector (" + models.PROJECTOR + ") is missing.",
+                   ["To get it:        ./neo config images on", "To go without:    ./neo config images off"])
     return e
 
 
@@ -142,6 +148,15 @@ def command(c, e):
     script = SCRIPT if len(cards) == 1 else MULTI_SCRIPT
     cmd = [engine.python(), "-B", os.path.join(conf.ROOT, "server", script), models.engine_path(c), "--host", c["host"], "--port", c["port"],
            "--ctx", c["context"], "--reasoning-effort", c["reasoning"], "--lib", e["path"], *shlex.split(c["extra_args"])]
+    cmd += ["--loop-guard", c["loop_guard"], "--loop-escalate", c["loop_escalate"], "--alias", c["alias"], "--stop-grace", c["stop_grace"]]
+    cmd += ["--no-mtp"] * (c["draft_mtp"] == "off") + ["--no-lookup"] * (c["draft_lookup"] == "off")
+    if c["batch"] != "auto":
+        cmd += ["--batch", c["batch"]]
+    if conf.open_without_key(c):  # the user's choice; start and status say so
+        cmd += ["--no-key-on-network"]
+    if c["images"] == "on":  # off: nothing of the encoder loads
+        cmd += ["--mmproj", models.projector(c), "--image-max-mb", c["image_max_mb"], "--image-cache-mb", c["image_cache_mb"]]
+        cmd += ["--image-fetch"] * (c["image_fetch"] == "on")
     env = dict(os.environ)
     env.pop("PYTHONPATH", None)
     env.pop("PYTHONHOME", None)
@@ -153,6 +168,10 @@ def command(c, e):
     env.setdefault("SOLO_DRAFT_VOCAB", "65536")
     env.update(TABLE_ENV[models.table_place(c)[0]])
     env.setdefault("SOLO_KV_STREAM", "1")  # one memory layout for every context size; conversations can be set aside
+    env["SOLO_NGRAM_WARM"] = "1" if c["ngram_warm"] == "on" else "0"
+    env["SOLO_VISION_MAX_TOKENS"] = c["image_max_tokens"]
+    if c["image_threads"] != "auto":
+        env["SOLO_VIS_THREADS"] = c["image_threads"]
     if c["conversations_ram"] != "auto":
         env["SOLO_PARK_GB"] = c["conversations_ram"]
     if float(c["conversations_disk"]) > 0:
@@ -203,6 +222,11 @@ def preflight(c):
         raise Stop(f"A server of this folder is already running; it was started by hand (process {hand[0]}).",
                    [f"Keep using it, or end it with  kill {hand[0]}  and run ./neo start again."])
     free, why = S.port_free(c["host"], c["port"])
+    for _ in range(30 if not free and "in use" in why else 0):  # a server that just stopped can hold it a few seconds longer
+        time.sleep(0.5)
+        free, why = S.port_free(c["host"], c["port"])
+        if free:
+            break
     if not free:
         who = S.port_holder(c["port"])
         by = f"by {who[1]} (process {who[0]})" if who else "by another program"
@@ -287,7 +311,10 @@ def wait_ready(c, w, p=None):
     say.line(f"  ready after {time.time() - t0:.0f} s")
     say.done()
     ui.say(f"The server is running: {url(w)}/v1")
-    if not conf.is_local(c["host"]):
+    if conf.open_without_key(c):
+        ui.say("Other computers reach it at this computer's address, same port. It has no API key, so anyone on the network can use it"
+               " (set one:  ./neo config api_key SOME-LONG-SECRET).")
+    elif not conf.is_local(c["host"]):
         ui.say("Other computers reach it at this computer's address, same port, with the API key from neo.conf.")
     return True
 
@@ -363,6 +390,7 @@ def status():
             ui.say("The server is not running. Start it:  ./neo start")
         ui.say(f"  model     {models.which(c)}")
         ui.say(f"  models    {models.where(c)}")
+        ui.say(f"  images    {models.images_line(c)}")
         for pid in by_hand():
             ui.say(f"One was started by hand: process {pid}")
         return 1
@@ -376,6 +404,13 @@ def status():
         ui.say(f"  model     {models.which(c)}")
         ui.say(f"  models    {models.where(c)}; n-gram table " + ("in memory" if w.get("table") != "drive" else "read from the drive"))
         ui.say(f"  context   {w['context']} tokens" + (f", prompts read {s['batch']} at a time" if st2 == 200 else ""))
+        if st == 200 and "images" in h:  # what the running server does; neo.conf may have changed since
+            img = "on, PNG and JPEG" if h["images"] else "off"
+            if h["images"] != (c["images"] == "on"):
+                img += f" (neo.conf says {c['images']}: ./neo restart)"
+        else:
+            img = models.images_line(c)
+        ui.say(f"  images    {img}")
         if len(gpus) > 1:
             # one line per card: what each is doing, and how many conversations moved between them
             per = {x["gpu"]: x for x in (s.get("cards", {}).get("cards") or [])} if st2 == 200 else {}
@@ -454,6 +489,14 @@ TOOL = {"type": "function", "function": {"name": "get_weather", "description": "
     "type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}}, "required": ["city", "days"]}}}
 
 
+def red_png(w=64, h=48):
+    """A small red PNG, made here (zlib only), for the image test."""
+    def chunk(t, d):
+        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+    rows = b"".join(b"\x00" + b"\xdc\x14\x14" * w for _ in range(h))
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
+
+
 def quick_test():
     """A few requests to the running server. Returns True if all is well."""
     c = conf.load(quiet=True)
@@ -489,5 +532,10 @@ def quick_test():
     except (IndexError, KeyError, ValueError, TypeError):
         fine = False
     result(fine, "a tool call (what agents need)", "" if fine else why or "the model did not call the tool")
+    if c["images"] == "on":
+        r, why = chat([{"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(red_png()).decode()}},
+                       {"type": "text", "text": "What colour fills this image? One word."}], max_tokens=10)
+        a = r["choices"][0]["message"]["content"].strip() if r else why
+        result(bool(r) and "red" in a.lower(), "an image", f"{a}, encoded in {r['timings'].get('image_encode_ms', 0) / 1e3:.1f} s" if r else a)
     ui.say("All good." if good else "Something is wrong. Look at ./neo logs, and open a GitHub issue with ./neo doctor's output.")
     return good

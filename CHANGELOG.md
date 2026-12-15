@@ -1,5 +1,46 @@
 # Changes
 
+## 0.6.0
+
+- **Images.** The model reads PNG and JPEG images in chat messages, OpenAI style (`image_url` parts with base64 data
+  URLs), several per message and per conversation. Turn it on in setup or with `./neo config images on`, which downloads
+  the image projector (0.9 GB, from the ISTA-DASLab release at the pinned revision, SHA-256 checked); off is the default,
+  and then nothing of it loads. The encoder runs on the CPU inside the server and serves every card; an image becomes one
+  token per 32x32 pixels, at most 480 (larger ones are scaled down), and encodes in 0.8 s (320x240) to 6.7 s (480
+  tokens) on a 10-core CPU with AVX-512, 7.6 s with AVX2. Its output agrees with llama.cpp's (final embeddings cosine
+  0.9996 or better; answers as close to llama.cpp's as on text). See [Images](README.md#images).
+- **An image is encoded once.** A conversation that goes on, comes back after another one, or moves to another card keeps
+  its images where they were read; only images in the part of a prompt that is actually read are encoded.
+  `timings.images_*` and `timings.image_encode_ms` say what happened.
+- **Bad images fail clearly:** WebP, GIF and other formats, cut-off or damaged files, decompression bombs and very long
+  strips get a 400 that names the image. An image is never dropped silently. The server fetches http(s) image URLs only
+  with `--image-fetch`.
+- **Stored conversations with several cards.** `conversations_disk` now works with several cards too: they share one
+  place, and a stored conversation continues on whichever card is free.
+- **The web page.** The server's own address in a browser shows a page (see [The web page](README.md#the-web-page)):
+  Monitor (speed, cards, processor, memory, drives, power and tokens per watt-hour, the queue, the latest requests with
+  their details, and a timeline per card), Advanced (the settings, the server log, and a restart that asks first while
+  answers run, and can store the parked conversations so they continue after it) and Hardware (card power limits, clock
+  cap and idle clocks, the processor's boost, governor and power limit, and fan curves). It works on a phone. With an API
+  key, the page asks for it first.
+- **Hardware controls** need a root helper, off by default: `sudo ./neo hardware enable` (`--dry-run` changes nothing;
+  `disable` removes it and gives the fans back to the board).
+- **New settings** (`./neo config` and the page): `draft_mtp`, `draft_lookup`, `loop_guard`, `loop_escalate`, `batch`,
+  `alias`, `stop_grace`, `ngram_warm`, `image_fetch`, `image_max_mb`, `image_cache_mb`, `image_max_tokens`,
+  `image_threads`. The model name, the loop guard, `image_fetch` and `image_max_mb` apply without a restart.
+- **A server open to the network without an API key** is now allowed, with a warning, instead of refused; setup keeps
+  that choice when it is run again.
+- **Updating from 0.5.1 needs one line first:** `echo '* -text' >> .git/info/attributes` in the Project-Neo folder, then
+  `./neo update`. 0.5.1 stored five files with Windows line endings while its `.gitattributes` asks for Linux ones, so
+  0.5.1's updater sees them as changed by hand and stops. 0.6.0 stores them with Linux line endings, and its updater
+  ignores differences in line endings alone.
+- Fixed: `./neo start` right after a stop could fail with "port already used" while the old server's port was still
+  being released; it now waits up to 15 s.
+- Text answers are byte-identical to 0.5.1's (ISTA and Swift).
+- Known: with MTP drafting on, a repeated image prompt can keep the wording of an earlier drafted answer instead of the
+  greedy one; the answers stay correct and only the wording differs (text is not affected). Found while testing, to be
+  fixed in a later version; `draft_mtp off` avoids it.
+
 ## 0.5.1
 
 - **A correction: the several-card figure.** 0.5.0 said three cards gave 275 tokens/s together. That number was tokens

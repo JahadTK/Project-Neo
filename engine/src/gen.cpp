@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace solo {
 
@@ -262,6 +263,16 @@ bool Generator::park() {
     return true;
 }
 
+void Generator::set_embed_override(const float* rows, int n_rows) {
+    embd_override_ = rows;
+    embd_override_n_ = rows ? n_rows : 0;
+}
+
+void Generator::set_pos_override(const int* pos4, int n) {
+    pos_override_ = pos4;
+    pos_override_n_ = pos4 ? n : 0;
+}
+
 void Generator::reset() {
     drop_snaps(snaps_, -1);
     file_.reset();
@@ -305,7 +316,7 @@ int Generator::lookup_draft(int ctx_last, int maxlen, std::vector<int>& d) {
     if (best < 0 || best_m < std::max(3, opt_.lookup_min)) return 0;
     // longer matches earn longer drafts
     const int len = std::min({maxlen, n - 1 - best, 2 * best_m});
-    for (int i = 1; i <= len; ++i) d.push_back(seq_[best + i]);
+    for (int i = 1; i <= len && seq_[best + i] < m_.hp.n_vocab; ++i) d.push_back(seq_[best + i]);  // never an image token
     return (int)d.size();
 }
 
@@ -374,6 +385,7 @@ bool Generator::loop_pen(const LoopState& s, const int* ext, int p, int* tok, fl
     if (c.mode < 2 || !s.active || s.m < c.allowed) return false;
     const int n = (int)seq_.size(), q = p + 1 - s.period;
     *tok = q < n ? seq_[q] : ext[q - n];
+    if (*tok >= m_.hp.n_vocab) return false;  // an image token: nothing to penalise
     *val = c.mult * powf(c.base, (float)(std::min(s.m, c.cap) - c.allowed));
     return true;
 }
@@ -394,6 +406,22 @@ int Generator::prefill(const std::vector<int>& prompt, const SampleParams& sp, u
     sp_ = sp;
     seed_ = seed;
     ncall_ = 0;
+    // M-RoPE positions for every cell of this prompt (an image's 2-D grid, and the shift of the text after it), and for the
+    // answer after it; without an image every cell is its index, as text has always been
+    if (pos_override_ && pos_override_n_ == (int)prompt.size() && !prompt.empty()) {
+        const int n = pos_override_n_;
+        m_.set_positions(pos_override_, n, pos_override_[n - 1] + 1 - n);
+    } else {
+        m_.set_positions(nullptr, 0, 0);
+    }
+    pos_override_ = nullptr;  // one request only
+    pos_override_n_ = 0;
+    const float* img_rows = embd_override_;  // the same: image rows, by prompt index, for this prefill only
+    const int img_rows_n = embd_override_n_;
+    embd_override_ = nullptr;
+    embd_override_n_ = 0;
+    ImageSource src = std::move(img_src_);  // the same: image rows on demand, for this prefill only
+    img_src_ = ImageSource();
     // per-request acceptance priors (SOLO_ACC_RESET=0 keeps them across requests), also when a conversation goes on: the draft
     // lengths, and with them the last bits of the logits, must not depend on what the server did before: acceptance learned on one task
     // (fresh reasoning) cut the next task's lookup drafts (bench.py edits after fresh: 124/130 -> 102/101 tok/s)
@@ -582,6 +610,25 @@ int Generator::prefill(const std::vector<int>& prompt, const SampleParams& sp, u
                 lcp, had, differ[0], differ[1], restored >= 0 ? "continuing from a snapshot, " : "", (int)keep, prompt.size(), 10);
     read_total = (long)prompt.size();
     read_pos = (long)keep;
+    // What is read stays read, and the next prompt continues there, as after a cancel; -2 says why.
+    auto stop_at = [&](size_t c) {
+        seq_.assign(prompt.begin(), prompt.begin() + c);
+        last_ = prompt[c];
+        return -2;
+    };
+    // The images of the part still to read, and only those: a resumed or parked conversation keeps its images' K/V, so they
+    // are never asked for (and never encoded) again. Without rows for them the prompt is not read: an image token would
+    // otherwise go in as the plain <|image_pad|> row, a silent drop of the image.
+    const int V = m_.hp.n_vocab;
+    bool img_ahead = false;
+    for (size_t i = keep; i < prompt.size() && !img_ahead; ++i) img_ahead = prompt[i] >= V;
+    if (img_ahead && !img_rows) {
+        if (!src.prepare || !src.row) {
+            fprintf(stderr, "solo: the prompt has image tokens but no image rows%c", 10);
+            return stop_at(keep);
+        }
+        if (!src.prepare((int)keep)) return stop_at(keep);
+    }
     // chunk ends: every max_batch tokens from the last turn mark or the start of the read, and at the turn marks themselves
     const int nm = (int)turn_mark.size();
     auto mark_at = [&](size_t e) {  // a turn mark ends at token e
@@ -611,7 +658,25 @@ int Generator::prefill(const std::vector<int>& prompt, const SampleParams& sp, u
         const size_t stop = im < marks.size() ? marks[im] : prompt.size();
         const int n = (int)std::min<size_t>(B, stop - c);
         if (c + n < prompt.size()) m_.prefetch_rows(prompt.data(), (int)c + n, (int)std::min<size_t>(B, prompt.size() - c - n));
+        if (img_rows && (size_t)img_rows_n >= c + n) m_.set_embed_override(img_rows + c * m_.hp.n_embd, n);
+        else if (img_ahead && !img_rows) {
+            // this chunk's image rows, gathered (the model reads the override only at image tokens)
+            const int E = m_.hp.n_embd;
+            bool any = false;
+            for (int t = 0; t < n; ++t) {
+                if (prompt[c + t] < V) continue;
+                if (!any) img_chunk_.resize((size_t)n * E), any = true;
+                int run = 0;
+                const float* r = src.row((int)(c + t), &run);
+                if (!r || run < 1) return stop_at(c);
+                int k = 0;
+                for (; k < run && t + k < n && prompt[c + t + k] >= V; ++k) memcpy(img_chunk_.data() + (size_t)(t + k) * E, r + (size_t)k * E, (size_t)E * 4);
+                t += k - 1;
+            }
+            if (any) m_.set_embed_override(img_chunk_.data(), n);
+        }
         m_.forward(prompt.data() + c, n, (int)c, nullptr, false);
+        m_.set_embed_override(nullptr, 0);  // one chunk only: the rows are indexed from the prompt's start
         if (opt_.mtp && m_.opt.load_mtp) m_.mtp_catchup(prompt.data() + c, n, (int)c);
         computed += n;
         c += n;

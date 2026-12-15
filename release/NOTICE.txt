@@ -19,4 +19,7 @@ What is in it, and under whose terms:
 4. The GCC 13 runtime libraries (libstdc++, libgcc), linked statically: GPL version 3 with the GCC Runtime Library
    Exception 3.1 (https://www.gnu.org/licenses/gcc-exception-3.1.html), which permits this.
 
+5. stb_image v2.30 (Sean Barrett and contributors), which decodes the PNG and JPEG images of image input: public domain,
+   or MIT at the user's choice (engine/third_party/stb/ in the repository).
+
 NVIDIA, CUDA and Tesla are trademarks of NVIDIA Corporation. Project Neo is not affiliated with NVIDIA.

@@ -17,6 +17,9 @@ namespace solo {
 struct HParams {
     int n_embd = 2048, hc = 4, hc_lr = 256, n_layer = 40, n_vocab = 248320;
     int n_head = 16, n_kv = 2, head_dim = 256, n_rot = 64;
+    // M-RoPE: how the rotated pairs are split between the t, h and w positions (qwen4exp.rope.dimension_sections).
+    // Text-only the four positions are equal, so these change nothing; an image makes them diverge.
+    int rope_sections[4] = {0, 0, 0, 0};
     float rope_base = 1e7f, eps = 1e-6f;
     int n_expert = 256, n_used = 8, n_ff = 512, n_ff_sh = 512;
     int ssm_conv = 4, ssm_state = 128, ssm_kh = 16, ssm_vh = 32;  // GDN: 16 key heads, 32 value heads of 128
@@ -75,6 +78,17 @@ public:
     // T tokens if all_logits (host buffer, T*n_vocab floats).
     // deferred: draft verification, the recurrent state is not advanced until commit(n) (n <= T <= 8)
     void forward(const int* tokens, int T, int pos0, float* logits_host, bool all_logits, bool deferred = false);
+    // Image input: the next forward call takes the token embedding rows from here (fp32, [T][n_embd], host) instead of from
+    // the token table. Used for the positions of an image, whose rows are the vision encoder's output; the tokens at those
+    // positions are still the image token, so the n-gram table and the K/V pages see what they expect. Cleared after use.
+    void set_embed_override(const float* rows, int n_rows);
+    // M-RoPE positions by cell: cells [0, n) take pos4 (four blocks of n: t, h, w, and the fourth, which no section uses),
+    // later cells their index plus delta (for the text after the last image: its last given position + 1 - n). Null pos4:
+    // every cell its index, which is what text-only has always been. Call before each request's prefill.
+    void set_positions(const int* pos4, int n, int delta);
+    // Ids at or above n_vocab stand for an image token, with the image's content hash in them, so prefix matching and
+    // parking tell images apart. The model itself sees hp.ple_image there (its rows come from set_embed_override).
+    int real_tok(int t) const { return t >= hp.n_vocab ? hp.ple_image : t; }
     // SOLO_NGRAM=ssd: ask the disk for the n-gram rows of tokens [pos, pos + T) of a sequence (returns at once)
     void prefetch_rows(const int* seq, int pos, int T);
     void ngram_rows(const int* seq, int p, size_t* rows) const;  // the table rows of token p: hp.ple_heads of them
@@ -142,6 +156,7 @@ public:
     std::unique_ptr<Impl> im;
 
 private:
+    void fill_positions(int pos0, int T);
     size_t alloc_buffers(int n_attn, int n_recr, int ctx, int batch, size_t pool, bool dry);
     KVView kv_base(int ai);
     void need_pages(int n);

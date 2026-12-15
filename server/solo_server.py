@@ -9,6 +9,7 @@ rendered with reasoning_effort (off / low / high / xhigh).
 usage: solo_server.py MODEL.gguf [--port 8094] [--ctx 65536] [--reasoning-effort xhigh] [--no-mtp] [--no-lookup]
 """
 import argparse
+import contextlib
 import ctypes
 import hashlib
 import json
@@ -25,6 +26,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import jinja2
 import jinja2.ext
 import jinja2.nodes
+import images
+import monitor
 import pool
 import serving
 import tool_calls
@@ -151,6 +154,7 @@ class Engine:
         L.solo_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_long)]
         L.solo_n_ctx.argtypes = [ctypes.c_void_p]
         L.solo_n_batch.argtypes = [ctypes.c_void_p]
+        L.solo_n_vocab.argtypes = [ctypes.c_void_p]
         L.solo_open_error.restype = ctypes.c_char_p
         L.solo_vram.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_long)]
         L.solo_sys_end.argtypes = [ctypes.c_void_p, ctypes.c_int]
@@ -193,6 +197,21 @@ class Engine:
             L.solo_cancel.argtypes = [ctypes.c_void_p, ctypes.c_int]
         if self.can_progress:
             L.solo_progress.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_long)]
+        # storage switched on while running, and shared by several cards (0.6.0)
+        self.can_store = hasattr(L, "solo_storage_attach")
+        if self.can_store:
+            L.solo_storage_attach.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_double]
+            L.solo_disk_new.restype = ctypes.c_void_p
+            L.solo_disk_new.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_double, ctypes.c_char_p]
+            L.solo_disk_attach.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            L.solo_store_all.argtypes = [ctypes.c_void_p]
+            L.solo_fingerprint.restype = ctypes.c_char_p
+            L.solo_fingerprint.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
+        # image input (0.6.0): positions and image rows for the next prefill
+        self.can_images = hasattr(L, "solo_prefill_images")
+        if self.can_images:
+            L.solo_prefill_pos.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int]
+            L.solo_prefill_images.argtypes = [ctypes.c_void_p, images.PREP_FN, images.ROW_FN, ctypes.c_void_p]
 
     def request(self, stop, budget, mark):
         """Before prefill: where the answer will stop, and the tokens that start a reply."""
@@ -200,9 +219,16 @@ class Engine:
         self.L.solo_request(self.h, (ctypes.c_int * max(1, len(s)))(*s), len(s), budget, (ctypes.c_int * max(1, len(mark)))(*mark),
                             len(mark))
 
-    def prefill(self, ids, temp, top_k, top_p, min_p, seed):
+    def prefill(self, ids, temp, top_k, top_p, min_p, seed, imgs=None):
+        """imgs: (positions, images.Feed) for a prompt with images; both hold for this prefill only."""
         arr = (ctypes.c_int * len(ids))(*ids)
         comp = ctypes.c_int(0)
+        if imgs:
+            if not self.can_images:
+                raise EngineError("the engine library has no image input (it belongs to an older version)")
+            pos, feed = imgs
+            self.L.solo_prefill_pos(self.h, (ctypes.c_int * len(pos))(*pos), len(ids))
+            self.L.solo_prefill_images(self.h, feed.prep, feed.row, None)
         t = self.L.solo_prefill(self.h, arr, len(ids), temp, top_k, top_p, min_p, seed, ctypes.byref(comp))
         return t, comp.value
 
@@ -292,6 +318,8 @@ class Engine:
 
 
 ARGS = None
+MON = None    # monitor.Monitor: the web page's figures
+KEEP_CONVERSATIONS = True  # False: a restart from the page drops them
 POOL = None   # pool.Pool: the cards, one worker each; one card is a pool of one
 WORKER = None  # the only worker, for the paths that do not route (a single card)
 ENCODE = None  # rendered template text to ids (tool_calls.PromptEncoder)
@@ -302,6 +330,10 @@ VOCAB = None
 EOG = set()
 TEMPLATE = None
 DEFAULTS = {}
+VOCAB_N = 0  # the text model's vocabulary: ids from here on are image tokens
+VISION = None  # the image encoder (images.Vision), or None: no image input
+IMAGE_OPT = images.Options()
+IMAGE_PAD = None  # the id of <|image_pad|>
 
 
 def render(messages, effort, tools=None, add_generation_prompt=True):
@@ -400,6 +432,9 @@ def generate(prompt_ids, p, on_text=None, client=None, worker=None):
         stops = stops + [s.replace(t, m) for s in stops if t in s]
     max_tokens = min(max_tokens, check_length(prompt_ids, ENGINE.n_ctx))
     lg = loop_settings(p)
+    # images: where they are and the positions they give (before the queue, so a malformed prompt fails at once)
+    found = images.runs(prompt_ids, VOCAB_N, p.get("_images") or {}) if any(t >= VOCAB_N for t in prompt_ids) else []
+    pos4 = images.positions(len(prompt_ids), found) if found else None
     lmode = lg["mode"]
     loop_info = {"mode": lmode, "action": None, "action_token": None}
     with (worker.queue if worker is not None else WORKER.queue).turn(client):
@@ -412,17 +447,28 @@ def generate(prompt_ids, p, on_text=None, client=None, worker=None):
         ENGINE.loop_config(LOOP_MODES[lmode], lg)
         s0 = ENGINE.stats()
         t0 = time.time()
+        mon = p.get("_mon")
+        if mon is not None:
+            mon.reading(worker if worker is not None else WORKER)
         if p.get("_progress"):
             client.progress = p["_progress"](t0)
-        first, computed = ENGINE.prefill(prompt_ids, temp, top_k, top_p, min_p, seed)
+        feed, img_in = None, None
+        if found:
+            feed = images.Feed(VISION, found)
+            img_in = (pos4, feed)
+        first, computed = ENGINE.prefill(prompt_ids, temp, top_k, top_p, min_p, seed, img_in)
         client.progress = None
         while first == -3:
             client.check()
             ENGINE.cancel(False)  # meant for an earlier request; what was read is kept
-            first, computed = ENGINE.prefill(prompt_ids, temp, top_k, top_p, min_p, seed)
+            first, computed = ENGINE.prefill(prompt_ids, temp, top_k, top_p, min_p, seed, img_in)
+        if first == -4:  # an image could not be read: the request fails, never without the image
+            raise images.ImageError((feed.error if feed and feed.error else "an image of the prompt could not be read"))
         if first < 0:
             raise EngineError("reading the prompt failed (see the server log)")
         t1 = time.time()
+        if mon is not None:
+            mon.writing(computed, feed.encode_ms if feed else 0.0, feed.encoded if feed else 0)
         ids = []
         done = 0
         maxstop = max([len(s) for s in stops] + [0])
@@ -443,6 +489,8 @@ def generate(prompt_ids, p, on_text=None, client=None, worker=None):
                     stop_now = True
                     break
                 ids.append(t)
+                if mon is not None:
+                    mon.n_gen = len(ids)
                 if len(ids) >= max_tokens:
                     stop_now = True
                     break
@@ -533,6 +581,8 @@ def generate(prompt_ids, p, on_text=None, client=None, worker=None):
             "predicted_n": n_gen, "predicted_ms": (t2 - t1) * 1e3,
             "predicted_per_second": max(n_gen - 1, 0) / max(t2 - t1, 1e-9),
             "draft_n": s1[1] - s0[1], "draft_n_accepted": s1[2] - s0[2], "steps": s1[0] - s0[0],
+            **({"images": len(found), "images_encoded": feed.encoded, "images_cached": feed.cached,
+                "images_reused": feed.reused(), "image_encode_ms": round(feed.encode_ms, 1)} if found else {}),
         },
     }
 
@@ -552,7 +602,11 @@ def chat_prompt(p):
         raise RequestError(f"reasoning_effort: '{effort}' is not one of off, low, high, xhigh")
     try:
         tools, choice = tool_calls.read_request(p)
-        messages = tool_calls.history(p.get("messages"))
+        try:
+            msgs, imgs = images.extract(p.get("messages"), VISION, VOCAB_N, IMAGE_OPT)
+        except images.ImageError as e:
+            raise RequestError(str(e), "invalid_image")
+        messages = tool_calls.history(msgs)
         if choice == "none":
             tools = None  # the model does not see the tools, so it cannot call them
         text = render(messages, effort, tool_calls.guard(tools))
@@ -561,6 +615,12 @@ def chat_prompt(p):
     except jinja2.TemplateError as e:
         raise RequestError(f"messages: {e}")
     ids = ENCODE(text)
+    if imgs:
+        try:
+            ids = images.expand(ids, imgs, IMAGE_PAD)
+        except images.ImageError as e:
+            raise RequestError(str(e), "invalid_image")
+        p["_images"] = {img.id: img for img in imgs}
     # how this prompt asks for a reply: the same tokens end every earlier prompt of the conversation
     k = text.rfind("<|im_start|>")
     p["_mark"] = ENCODE(text[k:]) if k >= 0 else []
@@ -599,6 +659,10 @@ def merge(a, b, prompt_n):
     t, u = a["timings"], b["timings"]
     for k in ("prompt_ms", "predicted_n", "predicted_ms", "draft_n", "draft_n_accepted", "steps"):
         u[k] += t[k]
+    if "images" in t:  # the first part read the images; the second continued from it
+        for k in ("images", "images_encoded", "images_cached", "image_encode_ms"):
+            u[k] = t[k] + (u.get(k, 0) if k != "images" else 0)
+        u["images_reused"] = t["images_reused"]
     u["reread_n"] = u["prompt_n"]
     u["prompt_n"], u["prompt_per_second"] = t["prompt_n"], t["prompt_per_second"]
     u["predicted_per_second"] = max(u["predicted_n"] - 1, 0) / max(u["predicted_ms"] / 1e3, 1e-9)
@@ -693,15 +757,20 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = self.path.split("?")[0].rstrip("/")
+        if (path == "" or path.startswith("/web/")) and monitor.static(self, path):
+            return None
         if path == "/health":
             if not ready():
                 return self._json(503, {"status": "loading", "loaded": False})
-            return self._json(200, {"status": "ok", "loaded": True, "busy": POOL.busy, "waiting": POOL.waiting()})
+            return self._json(200, {"status": "ok", "loaded": True, "busy": POOL.busy, "waiting": POOL.waiting(),
+                                    "images": VISION is not None})
         if not self._allowed():
             return None
         if path in ("/v1/models", "/models"):
             return self._json(200, {"object": "list", "data": [{"id": ARGS.alias, "object": "model", "created": 0,
                                                                  "owned_by": "solo-p100"}]})
+        if path.startswith("/neo/") and MON is not None:
+            return self._neo_get(path)
         if path == "/stats":  # cumulative decode steps, drafted, accepted, emitted tokens
             if not ready():
                 return self._fail(503, "The model is still loading.", "server_error", "model_loading")
@@ -716,6 +785,38 @@ class Handler(BaseHTTPRequestHandler):
                                     "conversations": e.parked(), "storage": e.stored(),
                                     "cards": POOL.stats()})
         return self._fail(404, f"There is nothing at {path or '/'}.", what="not_found")
+
+    def _neo_get(self, path):
+        q = dict(x.split("=", 1) for x in (self.path.split("?", 1)[1].split("&") if "?" in self.path else []) if "=" in x)
+        try:
+            if path == "/neo/stats":
+                return self._json(200, MON.stats(q))
+            if path == "/neo/settings":
+                return self._json(200, MON.settings())
+            if path == "/neo/log":
+                return self._json(200, MON.log(min(max(int(q.get("n", 200)), 10), 2000)))
+            if path == "/neo/restart-plan":
+                return self._json(200, MON.restart_plan())
+            if path.startswith("/neo/hardware"):
+                code, obj = MON.hardware("GET", path[len("/neo/hardware"):] or "/state")
+                return self._json(code, obj)
+        except ValueError as e:
+            return self._fail(400, str(e))
+        return self._fail(404, f"There is nothing at {path}.", what="not_found")
+
+    def _neo_post(self, path, p):
+        if path == "/neo/settings":
+            changes = p.get("changes")
+            if not isinstance(changes, dict):
+                return self._fail(400, "changes: an object of setting: value")
+            return self._json(200, {"results": MON.change(changes)})
+        if path == "/neo/restart":
+            code, obj = MON.restart(p.get("when", "after"), bool(p.get("keep", True)), p.get("attach_gb"))
+            return self._json(code, obj)
+        if path.startswith("/neo/hardware"):
+            code, obj = MON.hardware("POST", path[len("/neo/hardware"):] or "/apply", p)
+            return self._json(code, obj)
+        return self._fail(404, f"There is nothing at {path}.", what="not_found")
 
     def do_POST(self):
         if not self._allowed():
@@ -737,6 +838,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._fail(400, "The request body must be a JSON object.", what="invalid_json")
             p = {k: v for k, v in p.items() if not k.startswith("_")}
             path = self.path.split("?")[0].rstrip("/")
+            if path.startswith("/neo/") and MON is not None:
+                return self._neo_post(path, p)
             chat = path in ("/v1/chat/completions", "/chat/completions")
             if not chat and path not in ("/v1/completions", "/completions", "/completion"):
                 return self._fail(404, f"There is nothing at {path or '/'}.", what="not_found")
@@ -757,6 +860,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond(p, ids, False, key=key)
         except RequestError as e:
             return self._fail(400, str(e), what=e.code)
+        except images.ImageError as e:
+            return self._fail(400, str(e), what="invalid_image")
         except (serving.Gone, BrokenPipeError, ConnectionResetError, TimeoutError):
             self.close_connection = True
             return self.log_message("the client closed the connection")
@@ -811,11 +916,25 @@ class Handler(BaseHTTPRequestHandler):
             p["_marks"] = MARKS
         if stream and p.get("return_progress"):
             p["_progress"] = progress
+        mon = MON.begin(key, len(ids), len({t for t in ids if t >= VOCAB_N})) if MON is not None else None
+        p["_mon"] = mon
+        result = {}
+        try:
+            return self._respond(p, ids, chat, stream, client, chunk, reply, forced, names, key, base, result)
+        except BaseException as e:
+            result["error"] = e
+            raise
+        finally:
+            if mon is not None:
+                MON.end(mon, result.get("r"), result.get("error"))
+
+    def _respond(self, p, ids, chat, stream, client, chunk, reply, forced, names, key, base, result):
         with client, POOL.turn(key or "", client, ids) as worker:
             if stream and chat:
                 client.send(chunk({"role": "assistant", "content": ""}))
             try:
                 r = forced_call(ids, p, reply, client, names, worker) if forced else generate(ids, p, reply.text, client, worker)
+                result["r"] = r
                 finish = reply.finish(r["finish"])
                 if forced and not reply.calls and finish != "length":
                     raise EngineError("tool_choice asked for a tool call, but the model did not write a valid one")
@@ -862,16 +981,56 @@ class Nobody:
 NOBODY = Nobody()
 
 
+DISK = None  # the DiskStore the cards share, when several cards store conversations (solo_disk_new)
+
+
+def storage_on(folder, gb):
+    """From now on, conversations that do not fit in memory are stored in `folder`, up to `gb` GB, on every card (several
+    cards share one store of them, so a stored conversation resumes on any card); what an earlier run with the same model and
+    settings stored there is found again. Waits until every card is between requests. Conversations of fewer than 2,048
+    tokens are never stored. Raises EngineError."""
+    global DISK
+    if POOL is None or not POOL.loaded():
+        raise EngineError("the model is not loaded yet")
+    es = [w.engine for w in POOL.workers]
+    if not all(e.can_store for e in es):
+        raise EngineError("this engine library cannot switch storage on while it runs (it is older than 0.6.0)")
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    with contextlib.ExitStack() as hold:  # every card idle: a card must not read its list while it changes
+        for w in POOL.workers:
+            hold.enter_context(w.queue.turn(NOBODY))
+        if POOL.store is None:
+            if es[0].L.solo_storage_attach(es[0].h, folder.encode(), float(gb)) != 0:
+                raise EngineError(es[0].L.solo_open_error().decode("utf-8", "replace"))
+            return
+        L = es[0].L
+        fp = L.solo_fingerprint(ARGS.model.encode(), es[0].n_batch, 0 if ARGS.no_mtp else 1)
+        d = L.solo_disk_new(POOL.store, folder.encode(), float(gb), fp)
+        if not d:
+            raise EngineError(L.solo_open_error().decode("utf-8", "replace"))
+        for e in es:
+            if L.solo_disk_attach(e.h, d) != 0:
+                raise EngineError("a card does not park conversations (SOLO_PARK_GB=0?), so it cannot store them")
+        DISK = d
+
+
+def stop_and_store(grace=8.0):
+    """End the server: new requests are refused, the answers being written get `grace` seconds, then every card's
+    conversations (the running one and the parked ones, 2,048 tokens or more) go to storage, if it is on, and the process
+    ends. With storage_on() first, what is in RAM and on the cards survives the restart."""
+    POOL.drain(grace)
+    try:
+        for w in POOL.workers if KEEP_CONVERSATIONS else ():  # the web page's restart may drop them instead
+            if w.engine is not None and w.engine.stored():  # parked conversations survive a restart when storage is on
+                w.engine.close()
+    finally:
+        os._exit(0)
+
+
 def stopper(grace):
     """SIGTERM: new requests are refused, the current answer gets `grace` seconds, then the process ends."""
     def run():
-        POOL.drain(grace)
-        try:
-            for w in POOL.workers:
-                if w.engine is not None and w.engine.stored():  # parked conversations survive a restart when storage is on
-                    w.engine.close()
-        finally:
-            os._exit(0)
+        stop_and_store(grace)
 
     def handle(sig, frame):
         if POOL is None or POOL.closed:
@@ -962,7 +1121,7 @@ def park_budget():
 def main(gpus=None):
     """Serve. gpus: the cards to use (None: the one this process was given, as 0.4.0 did). Several cards share one
     conversation store and one port (docs/UNITY-PLAN.md); multi_gpu_server.py passes the list."""
-    global ARGS, POOL, WORKER, TOK, VOCAB, EOG, TEMPLATE
+    global ARGS, POOL, WORKER, TOK, VOCAB, EOG, TEMPLATE, VISION, IMAGE_PAD, VOCAB_N
     ap = argparse.ArgumentParser()
     ap.add_argument("model")
     ap.add_argument("--host", default="127.0.0.1")
@@ -986,6 +1145,14 @@ def main(gpus=None):
     ap.add_argument("--no-key-on-network", action="store_true",
                     help="allow --host with a network address without an API key: anyone who reaches the port can use the server")
     ap.add_argument("--stop-grace", type=float, default=8, help="seconds the current answer gets when the server is stopped")
+    ap.add_argument("--mmproj", default=os.environ.get("NEO_MMPROJ", ""),
+                    help="the image projector (mmproj-*.gguf, env NEO_MMPROJ): image input; unset: text only")
+    ap.add_argument("--image-fetch", action="store_true", default=os.environ.get("NEO_IMAGE_FETCH", "") == "1",
+                    help="fetch http(s) image URLs (env NEO_IMAGE_FETCH=1); without it only base64 data URLs are read")
+    ap.add_argument("--image-max-mb", type=float, default=float(os.environ.get("NEO_IMAGE_MAX_MB") or 20),
+                    help="the largest image file accepted, in MB (default 20)")
+    ap.add_argument("--image-cache-mb", type=float, default=float(os.environ.get("NEO_IMAGE_CACHE_MB") or 256),
+                    help="system memory for the rows of recently encoded images (default 256 MB)")
     ap.add_argument("--lib", default=os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                                   "../engine/build/libsolo_api.so"))
     ARGS = ap.parse_args()
@@ -997,6 +1164,8 @@ def main(gpus=None):
         srv = Server((ARGS.host, ARGS.port), Handler)
     except OSError as e:
         sys.exit(f"solo: cannot start: cannot listen on {ARGS.host}:{ARGS.port}: {e.strerror}")
+    global MON
+    MON = monitor.Monitor(sys.modules[__name__])
     th = threading.Thread(target=srv.serve_forever, daemon=True)
     th.start()
     kv = read_gguf_kv(ARGS.model)
@@ -1007,10 +1176,22 @@ def main(gpus=None):
     MARKS.update({TOK.token_to_id(t): m for t, m in ((tool_calls.T_OPEN, tool_calls.OPEN), (tool_calls.T_CLOSE, tool_calls.CLOSE))
                   if TOK.token_to_id(t) is not None})
     TEMPLATE = make_template(kv)
+    IMAGE_PAD = TOK.token_to_id("<|image_pad|>")
+    IMAGE_OPT.fetch = ARGS.image_fetch
+    IMAGE_OPT.max_bytes = int(ARGS.image_max_mb * (1 << 20))
     DEFAULTS["temp"] = float(kv.get("general.sampling.temp", 1.0))
     DEFAULTS["top_p"] = float(kv.get("general.sampling.top_p", 1.0))
     DEFAULTS["top_k"] = int(kv.get("general.sampling.top_k", 0))
     cards = list(gpus) if gpus else [conf_gpu()]
+    if ARGS.mmproj:  # one encoder for every card, in this process; nothing of it loads without --mmproj
+        if IMAGE_PAD is None:
+            sys.exit("solo: cannot start: the model has no <|image_pad|> token, so it takes no images (drop --mmproj)")
+        try:
+            VISION = images.Vision(ARGS.lib, ARGS.mmproj, ARGS.image_cache_mb)
+        except (OSError, AttributeError) as e:
+            sys.exit(f"solo: cannot start: {e}")
+        print(f"solo: image input on ({os.path.basename(ARGS.mmproj)}, at most {VISION.max_tokens} tokens an image"
+              f"{', http(s) URLs fetched' if ARGS.image_fetch else ''})", file=sys.stderr, flush=True)
     store = make_store(cards, ARGS)  # one store for every card, so a conversation can move between them
     got = [None] * len(cards)
 
@@ -1033,8 +1214,17 @@ def main(gpus=None):
             print(f"solo: cannot start: card {cards[i]}: {got[i]}", file=sys.stderr, flush=True)
             os._exit(1)
     workers = [pool.Worker(i, cards[i], got[i]) for i in range(len(cards))]
+    VOCAB_N = got[0].L.solo_n_vocab(got[0].h)  # ids from here on are image tokens (images.py)
     POOL = pool.Pool(workers, store)
     WORKER = workers[0]  # the paths that do not route (one card)
+    # several cards store parked conversations in one place, made here (one card does it itself at load)
+    pd, pg = os.environ.get("SOLO_PARK_DIR"), float(os.environ.get("SOLO_PARK_DISK_GB") or 0)
+    if store is not None and pd and pg > 0:
+        try:
+            storage_on(pd, pg)
+        except EngineError as e:
+            print(f"solo: cannot start: storage in {pd}: {e}", file=sys.stderr, flush=True)
+            os._exit(1)
     print(f"solo-p100 server on {ARGS.host}:{ARGS.port} (ctx {WORKER.engine.n_ctx}, batch {WORKER.engine.n_batch}, "
           f"effort {ARGS.reasoning_effort})", flush=True)
     while True:

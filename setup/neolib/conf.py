@@ -18,15 +18,31 @@ KEYS = {  # name: (default, what)
     "model": ("", "The model file (split 1 of 2)."),
     "ngram_file": ("", "The n-gram table's file, if it is not next to the model (or in ngram/ there). It may be on another drive."),
     "ngram": ("auto", "Where the 41 GB n-gram table is read from: ram (kept in memory), drive, or auto (ram if it fits). Same answers either way."),
+    "images": ("off", "Image input: on (PNG and JPEG in chat messages; the 0.9 GB image projector, about 2 GB of memory) or off. Text answers are the same either way."),
+    "projector_file": ("", "The image projector's file, if it is not next to the model."),
     "gpus": ("0", "Which cards, by the numbers nvidia-smi shows: one (0) or as many as the computer has (0,1,2,...). They share one port and one model."),
     "context": ("65536", "Context in tokens: 64K (65536), 128K, 256K, 512K or 768K (786432). What does not fit on the card stays in memory."),
     "conversations_ram": ("auto", "Memory for conversations that are set aside, in GB: auto, 0 (off) or a number."),
     "conversations_disk": ("0", "Drive space for conversations that do not fit there, in GB. 0: off. The files hold their text."),
     "conversations_folder": ("", "Where those files go (default: .neo/conversations)."),
     "port": ("8094", "The port the server listens on."),
-    "host": ("127.0.0.1", "127.0.0.1: only this computer. 0.0.0.0: the whole network (needs api_key)."),
+    "host": ("127.0.0.1", "127.0.0.1: only this computer. 0.0.0.0: the whole network (an api_key is advised)."),
     "api_key": ("", "Clients must send it as 'Authorization: Bearer KEY'. Empty: no key."),
     "reasoning": ("xhigh", "Default reasoning effort: off, low, high or xhigh. A request can choose its own."),
+    # drafting, the loop guard, prompt reading, images and the server (0.6.0: also on the web page's Advanced tab)
+    "draft_mtp": ("on", "Drafting with the model's own MTP head: on or off. Only the speed changes."),
+    "draft_lookup": ("on", "Drafting from the n-gram table: on or off. Only the speed changes."),
+    "loop_guard": ("nudge", "When the model starts repeating itself: off, report, nudge, end_reasoning or stop."),
+    "loop_escalate": ("8192", "With nudge: tokens a loop may go on after the nudge before the reasoning is ended; 0: never."),
+    "batch": ("auto", "Prompt tokens read per step: auto, 2048, 1024 or 512. Smaller leaves more VRAM for context, and reads more slowly."),
+    "alias": ("qwen4-35b-a3b", "The model name the API reports."),
+    "stop_grace": ("8", "Seconds a running answer gets to finish when the server stops."),
+    "ngram_warm": ("on", "With the n-gram table in memory: load it in the background at start (on), or as it is needed (off)."),
+    "image_fetch": ("off", "Images given as http(s) addresses: on fetches them, off accepts only images sent with the request."),
+    "image_max_mb": ("20", "The largest image file accepted, in MB."),
+    "image_cache_mb": ("256", "Memory for recently read images, in MB, so a repeated image is not read again."),
+    "image_max_tokens": ("480", "The most tokens one image becomes (64 to 768); larger images are scaled down. Fewer reads faster, more keeps detail."),
+    "image_threads": ("auto", "Processor threads for reading images: auto (one per core) or a number."),
     "extra_args": ("", "More options for server/solo_server.py (see its --help)."),
 }
 RENAMED = {"gpu": "gpus", "ctx": "context", "effort": "reasoning"}  # old name: new name
@@ -112,7 +128,40 @@ def check(k, v):
     elif k == "api_key":
         if v and not re.fullmatch(r"[\x21-\x7e]{8,}", v):
             raise ValueError("an API key is 8 or more letters, digits or symbols, without spaces")
-    elif k in ("model", "ngram_file"):
+    elif k == "images":
+        v = {"yes": "on", "true": "on", "1": "on", "no": "off", "false": "off", "0": "off"}.get(v.lower(), v.lower())
+        if v not in ("on", "off"):
+            raise ValueError("images is on or off")
+    elif k in ("draft_mtp", "draft_lookup", "ngram_warm", "image_fetch"):
+        v = {"yes": "on", "true": "on", "1": "on", "no": "off", "false": "off", "0": "off"}.get(v.lower(), v.lower())
+        if v not in ("on", "off"):
+            raise ValueError(f"{k} is on or off")
+    elif k == "loop_guard":
+        v = v.lower().replace("-", "_")
+        if v not in ("off", "report", "nudge", "end_reasoning", "stop"):
+            raise ValueError("loop_guard is off, report, nudge, end_reasoning or stop")
+    elif k == "batch":
+        v = v.lower()
+        if v not in ("auto", "512", "1024", "2048"):
+            raise ValueError("batch is auto, 2048, 1024 or 512")
+    elif k == "image_threads":
+        v = v.lower()
+        if v != "auto" and not (v.isdigit() and 1 <= int(v) <= 256):
+            raise ValueError("image_threads is auto or a number of threads")
+    elif k in ("loop_escalate", "image_max_tokens"):
+        if not v.isdigit():
+            raise ValueError(f"{k} is a whole number")
+        if k == "image_max_tokens" and not 64 <= int(v) <= 768:
+            raise ValueError("image_max_tokens is 64 to 768")
+    elif k in ("stop_grace", "image_max_mb", "image_cache_mb"):
+        if not re.fullmatch(r"\d+(\.\d+)?", v) or float(v) > 100000:
+            raise ValueError(f"{k} is a number")
+        if k == "image_max_mb" and not 1 <= float(v) <= 200:
+            raise ValueError("image_max_mb is 1 to 200")
+    elif k == "alias":
+        if not re.fullmatch(r"[\w.:/-]{1,64}", v):
+            raise ValueError("alias is a name of letters, digits and . : / - _")
+    elif k in ("model", "ngram_file", "projector_file"):
         v = os.path.abspath(os.path.expanduser(v)) if v else v
     if "\n" in v:
         raise ValueError("a setting is one line")
@@ -133,11 +182,12 @@ def validate(c):
             c[k] = check(k, c[k])
         except ValueError as e:
             raise Stop(f"neo.conf: {k} = {c[k]}: {e}", "Fix it with ./neo config, or in the file itself.")
-    if not is_local(c["host"]) and not c["api_key"]:
-        raise Stop("The server is set to answer the whole network, but there is no API key.",
-                   ["Set one:            ./neo config api_key SOME-LONG-SECRET",
-                    "Or keep it local:   ./neo config host 127.0.0.1"])
     return c
+
+
+def open_without_key(c):
+    """True when the server answers the network and asks no key: allowed, with a warning (start, status, the page)."""
+    return not is_local(c["host"]) and not c["api_key"]
 
 
 def write_atomic(path, text, mode=0o600):

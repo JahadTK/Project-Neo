@@ -37,9 +37,10 @@ void gdn_out_norm(const float* o, const float* z, int ldz, const float* w, float
 
 // QSA attention. K/V cache per layer: [ctx][n_kv][256] as f16, or q8_0 blocks (Hadamard-rotated) when int8.
 // KVView: kvs.h
+// dpos: four positions per token (t, h, w, sequential), one block of max_T each; sect: the rope sections (M-RoPE)
 void qsa_prep(const float* qf, const float* kin, const float* vin, const float* q_norm, const float* k_norm,
               float* q_out, KVView kv, const int* dpos, int T, int n_head, int n_kv, float eps, float rope_base,
-              int n_rot, cudaStream_t st);
+              int n_rot, int max_T, const int* sect, cudaStream_t st);
 // cells/ncell (optional): per token a list of cache positions to attend (QSA selection), ncell[t] < 0 = dense.
 // dpos: device position of the first token; pos0 (host) sizes the grid unless nch_force > 0.
 void qsa_attend(const float* q, KVView kv, float* out, float* part, int pos0, const int* dpos, int T, int n_head,
@@ -52,13 +53,15 @@ void qsa_attend(const float* q, KVView kv, float* out, float* part, int pos0, co
 // (p+1)%4-cell tail; when it sees more than top_blocks blocks it attends to the top_blocks best plus the tail.
 // kraw [T][128]: raw keys of this chunk; ring [4][128]: raw keys of the not yet pooled cells; pk [blocks][128].
 // kst: floats between groups of 1,024 blocks in pk
+// dpos: four positions per token (t, h, w, sequential), one block of max_T each; sect: the rope sections (M-RoPE)
+// dpos_all: the four positions per sequence position (max_ctx each), for a pooled block whose first member is older
 void idx_pool(const float* kraw, float* ring, float* pk, size_t kst, const float* k_norm, const int* dpos, int T, float eps,
-              float rope_base, int n_rot, cudaStream_t st);
+              float rope_base, int n_rot, int max_T, const int* dpos_all, int max_ctx, const int* sect, cudaStream_t st);
 // q [T][heads][128] normalized+roped in place; cells [T][lmax], ncell [T]. scores: scratch of score_cap floats; the tokens are
 // scored in as many groups as fit. pos0 < 0: not known to the host (graph capture), the whole context is covered
 void idx_select(float* q, const float* q_norm, const float* pk, size_t kst, float* scores, size_t score_cap, int nvmax, int* cells, int* ncell,
                 const int* dpos, int pos0, int T, int heads, int top_blocks, int lmax, float eps, float rope_base, int n_rot,
-                cudaStream_t st);
+                int max_T, const int* sect, cudaStream_t st);
 void gate_sigmoid_mul(float* o, const float* qf, int T, int n_head, int head_dim, cudaStream_t st);
 
 // MoE

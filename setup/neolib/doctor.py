@@ -111,6 +111,16 @@ def doctor():
         spots.setdefault((os.stat(S.existing(p)).st_dev, d["kind"], d["fs"], d["free"]), []).append(n)
         if f and n not in miss:
             ui.ok(f"{models.NAME[n]} is there" + ("" if models.verified(p, n) else " (size right, contents not checked yet)"))
+    if c and c.get("images") == "on":
+        pj = models.projector(c)
+        if pj:
+            ui.ok(f"image input is on; {models.NAME[models.PROJECTOR]} is there" + ("" if models.verified(pj, models.PROJECTOR) else
+                                                                                   " (size right, contents not checked yet)"))
+        else:
+            fail(f"Image input is on, but {models.NAME[models.PROJECTOR]} ({models.PROJECTOR}) is missing.",
+                 ["To get it:      ./neo config images on", "To go without:  ./neo config images off"])
+    elif c:
+        ui.info("image input is off; ./neo config images on adds it (a 0.9 GB download)")
     kind = "unknown drive"
     for (_, k, fs, free), names in spots.items():
         kind = k if k in ("hard disk", "network drive") else kind

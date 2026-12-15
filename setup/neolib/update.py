@@ -29,6 +29,12 @@ def check_repo():
                    ["Get a clone next to it; the models are reused, not downloaded again:",
                     "git clone https://github.com/JahadTK/Project-Neo.git neo-new && cd neo-new && ./neo setup"])
     mine = git("status", "--porcelain", "--untracked-files=no")
+    # a file that differs only in its line endings (CRLF in the repository, LF asked for by .gitattributes, as five files
+    # were in 0.5.1) was not changed by anyone, and the update may replace it
+    def eol_only(line):
+        flag, _, path = line.strip().partition(" ")
+        return set(flag) <= {"M"} and git("diff", "--ignore-cr-at-eol", "--quiet", "HEAD", "--", path.strip(), ok=False)[0] == 0
+    mine = "\n".join(x for x in mine.splitlines() if not eol_only(x))
     if mine:
         raise Stop("These files were changed by hand, and an update would overwrite them:\n" + "\n".join("    " + x for x in mine.splitlines()[:20]),
                    ["Put your changes aside:     git stash        (later: git stash pop)", "Or throw them away:         git checkout -- .",

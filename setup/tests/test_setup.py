@@ -558,6 +558,15 @@ class Settings(Base):
         for k, v in (("context", "1M"), ("port", "80"), ("port", "x"), ("gpus", "a"), ("reasoning", "lots"), ("api_key", "short"), ("host", "a b")):
             with self.assertRaises(ValueError):
                 conf.check(k, v)
+        # the engine options of 0.6.0 (the web page's "More engine options")
+        for k, v, want in (("draft_mtp", "no", "off"), ("loop_guard", "end-reasoning", "end_reasoning"), ("batch", "1024", "1024"),
+                           ("image_threads", "AUTO", "auto"), ("image_max_tokens", "768", "768"), ("stop_grace", "2.5", "2.5"),
+                           ("alias", "my-model:v1", "my-model:v1"), ("image_fetch", "1", "on")):
+            self.assertEqual(conf.check(k, v), want)
+        for k, v in (("draft_lookup", "maybe"), ("loop_guard", "loud"), ("batch", "4096"), ("image_max_tokens", "2000"),
+                     ("image_max_tokens", "32"), ("image_max_mb", "500"), ("image_threads", "0"), ("alias", "a b"), ("stop_grace", "-1")):
+            with self.assertRaises(ValueError):
+                conf.check(k, v)
 
     def test_table_place(self):
         c = {k: v[0] for k, v in conf.KEYS.items()}
@@ -575,9 +584,94 @@ class Settings(Base):
         self.assertEqual(conf.gpus(dict(c, gpus="0,1")), [0, 1])
         with self.assertRaisesRegex(ValueError, "a card is a number"):
             conf.check("gpus", "0,x")
-        with self.assertRaisesRegex(Stop, "no API key"):
-            conf.validate(dict(c, host="0.0.0.0"))
-        conf.validate(dict(c, host="0.0.0.0", api_key="long-enough"))
+        # the network without a key is the user's choice (0.6.0): allowed, and flagged for a warning
+        self.assertTrue(conf.open_without_key(conf.validate(dict(c, host="0.0.0.0"))))
+        self.assertFalse(conf.open_without_key(conf.validate(dict(c, host="0.0.0.0", api_key="long-enough"))))
+        self.assertFalse(conf.open_without_key(conf.validate(dict(c, host="127.0.0.1"))))
+
+
+class Images(Base):
+    """./neo config images on|off and the setup question: the projector found or downloaded with its pinned hash; off loads nothing."""
+
+    def installed(self, with_projector):
+        d = os.path.join(self.dir, "models")
+        os.makedirs(os.path.join(d, "ngram"))
+        open(os.path.join(d, models.SPLIT1), "wb").write(b"a" * 10)
+        open(os.path.join(d, models.NGRAM), "wb").write(b"t" * 12)
+        os.symlink(models.NGRAM, os.path.join(d, models.SPLIT2))
+        if with_projector:
+            open(os.path.join(d, models.PROJECTOR), "wb").write(b"p" * 9)
+        c = {k: v[0] for k, v in conf.KEYS.items()}
+        c.update(model=os.path.join(d, models.SPLIT1))
+        return d, c, mock.patch.object(models, "SIZE", {**models.SIZE, models.SPLIT1: 10, models.NGRAM: 12, models.PROJECTOR: 9})
+
+    def test_values(self):
+        self.assertEqual(conf.KEYS["images"][0], "off")  # off unless chosen
+        for v, want in (("on", "on"), ("YES", "on"), ("off", "off"), ("0", "off")):
+            self.assertEqual(conf.check("images", v), want)
+        with self.assertRaises(ValueError):
+            conf.check("images", "maybe")
+
+    def test_pinned(self):
+        """The projector comes from the release that carries the n-gram table, at its pinned revision, with its SHA-256."""
+        for v in models.VARIANTS.values():
+            u = v.url(models.PROJECTOR)
+            self.assertIn(f"{models.NGRAM_REPO}/resolve/{models.NGRAM_REV}/{models.PROJECTOR}", u)
+        self.assertEqual(models.SHA[models.PROJECTOR], "93d26db1c905ea7fe0635cd85ff7622c477b94dc5d6fbe3f9926a14ad123d69a")
+        self.assertEqual(models.SIZE[models.PROJECTOR], 902822048)
+
+    def test_off_loads_nothing(self):
+        d, c, size = self.installed(True)
+        with size:
+            self.assertIsNone(models.projector(c))
+            self.assertIn("off", models.images_line(c))
+            with mock.patch.object(engine, "python", lambda: "py"):
+                cmd, _ = proc.command(c, {"path": "lib.so"})
+                self.assertNotIn("--mmproj", cmd)
+                cmd, _ = proc.command(dict(c, images="on"), {"path": "lib.so"})
+                self.assertEqual(cmd[cmd.index("--mmproj") + 1], os.path.join(d, models.PROJECTOR))
+
+    def test_on_with_the_file_there(self):
+        d, c, size = self.installed(True)
+        with size, mock.patch.object(models.net, "fetch", lambda *a: self.fail("downloaded")):
+            n, _ = quiet(models.images_on, c, check=False)
+            self.assertEqual((n["images"], n["projector_file"]), ("on", ""))
+            self.assertEqual(models.projector(n), os.path.join(d, models.PROJECTOR))
+            self.assertIn("on, PNG and JPEG", models.images_line(n))
+
+    def test_on_downloads_only_the_projector(self):
+        d, c, size = self.installed(False)
+        got = []
+
+        def fetch(url, path, sha, n, name):
+            got.append((url, sha))
+            open(path, "wb").write(b"p" * n)
+        with size, mock.patch.object(models.net, "fetch", fetch), mock.patch.object(models, "look", lambda c: []), \
+                mock.patch.object(ui, "yes", lambda *a, **k: True), mock.patch.object(S, "drive", lambda p: {"free": 10**13}):
+            n, _ = quiet(models.images_on, c, check=False)
+            self.assertEqual(models.projector(n), os.path.join(d, models.PROJECTOR))
+        self.assertEqual(len(got), 1)
+        self.assertTrue(got[0][0].endswith(models.PROJECTOR) and got[0][1] == models.PROJECTOR_SHA)
+
+    def test_on_without_a_terminal_changes_nothing(self):
+        d, c, size = self.installed(False)
+        with size, mock.patch.object(models.net, "fetch", lambda *a: self.fail("downloaded")), mock.patch.object(models, "look", lambda c: []), \
+                mock.patch.object(S, "drive", lambda p: {"free": 10**13}):
+            r, _ = quiet(models.images_on, c, check=False)
+        self.assertIsInstance(r, Stop)
+        self.assertIn("./neo setup --images on", " ".join(r.todo))
+
+    def test_missing_projector_stops_the_start(self):
+        d, c, size = self.installed(False)
+        with size:
+            self.assertIn("missing", models.images_line(dict(c, images="on")))
+
+    def test_memory(self):
+        """With images on the encoder's 2 GB count before the table is kept in memory."""
+        c = {k: v[0] for k, v in conf.KEYS.items()}
+        need = models.TABLE + models.SPARE
+        self.assertEqual(models.table_place(c, need + 1e8)[0], "ram")
+        self.assertEqual(models.table_place(dict(c, images="on"), need + 1e8)[0], "drive")
 
 
 class Engines(Base):

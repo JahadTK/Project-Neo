@@ -31,6 +31,9 @@ set(SOLO_SRC
   src/gguf.cpp
   src/mem.cpp
   src/scratch.cpp
+  src/vision.cpp
+  src/vision_kernels.cpp
+  src/vision_kernels512.cpp
   src/matvec.cu
   src/ops.cu
   src/gemm.cu
@@ -48,6 +51,12 @@ set(SOLO_SRC
   src/model.cu
 )
 add_library(solo STATIC ${SOLO_SRC})
+# The vision encoder is the one part that wants AVX2: it is plain CPU code, and the rest of the engine is CUDA. The library
+# stays generic x86-64 (the release file must run on any 64-bit machine), so the AVX2 kernels live in their own translation
+# unit, compiled with -mavx2 -mfma, and vision.cpp picks them at run time when the CPU has them.
+set_source_files_properties(src/vision_kernels.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-O3")
+# and at AVX-512, used only when the CPU has it (picked at run time too)
+set_source_files_properties(src/vision_kernels512.cpp PROPERTIES COMPILE_OPTIONS "-mavx512f;-mfma;-O3")
 target_include_directories(solo PUBLIC src)
 if(NEO_PORTABLE)
   target_link_libraries(solo PUBLIC CUDA::cudart_static)
@@ -73,6 +82,19 @@ if(LLAMA_DIR AND EXISTS "${LLAMA_DIR}/build/bin/libggml-base.so")
   target_link_directories(ref_llama PRIVATE ${LLAMA_DIR}/build/bin)
   target_link_libraries(ref_llama PRIVATE llama ggml ggml-base)
   set_target_properties(ref_llama PROPERTIES BUILD_RPATH "${LLAMA_DIR}/build/bin;${CUDAToolkit_LIBRARY_DIR}")
+  # the image references: llama.cpp's encoder stage by stage, and its text model on an image prompt
+  foreach(t ref_mtmd dump_tensors)
+    if(t STREQUAL ref_mtmd)
+      add_executable(${t} tools/ref_mtmd.cpp)
+    else()
+      add_executable(${t} tests/dump_tensors.cpp)
+    endif()
+    target_include_directories(${t} PRIVATE ${LLAMA_DIR}/include ${LLAMA_DIR}/ggml/include ${LLAMA_DIR}/tools/mtmd
+                               ${LLAMA_DIR}/tools/mtmd/debug)
+    target_link_directories(${t} PRIVATE ${LLAMA_DIR}/build/bin)
+    target_link_libraries(${t} PRIVATE mtmd llama ggml ggml-base)
+    set_target_properties(${t} PROPERTIES BUILD_RPATH "${LLAMA_DIR}/build/bin;${CUDAToolkit_LIBRARY_DIR}")
+  endforeach()
 endif()
 
 add_executable(bench_mv tests/bench_mv.cu)
@@ -115,3 +137,11 @@ target_link_libraries(cmp_lib PRIVATE ${CMAKE_DL_LIBS})
 # The store sizes computed from the model file must be exactly what the loaded model uses (the pool makes the store first)
 add_executable(test_store_sizes tests/test_store_sizes.cu)
 target_link_libraries(test_store_sizes PRIVATE ${CMAKE_DL_LIBS})
+
+# The CPU vision encoder on its own: token grid, time, and a checksum to compare against llama.cpp's mtmd
+add_executable(test_vision tests/test_vision.cpp)
+target_link_libraries(test_vision PRIVATE solo)
+
+# An image through the encoder into the text model, end to end (compared with llama.cpp's llama-mtmd-cli)
+add_executable(test_vision_text tests/test_vision_text.cpp)
+target_link_libraries(test_vision_text PRIVATE solo ${CMAKE_DL_LIBS})

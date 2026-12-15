@@ -4,6 +4,7 @@
 // (q8_0 here); this engine keeps the raw keys of the open block and the pooled keys in fp32.
 #include "ops.h"
 #include "util.h"
+#include "mrope.cuh"
 #include "bscan.cuh"
 
 #include <algorithm>
@@ -51,9 +52,30 @@ __device__ float norm_rope(float x, const float* w, int d, int pos, float eps, f
     return x;
 }
 
+// the same, with the position of each pair taken from the token's four (see mrope_pos)
+__device__ float norm_rope4(float x, const float* w, int d, const Pos4& p, const int* sect, float eps, float base, int n_rot) {
+    __shared__ float buf[ID];
+    const float ss = bsum128(x * x);
+    x = (x * rsqrtf(ss / ID + eps)) * w[d];
+    buf[d] = x;
+    __syncthreads();
+    const int half = n_rot / 2;
+    if (d < n_rot) {
+        const int i = d < half ? d : d - half;
+        const float theta = (float)mrope_pos(p, i, sect) * powf(powf(base, -2.0f / n_rot), (float)i);
+        const float c = cosf(theta), s = sinf(theta);
+        const float x0 = buf[i], x1 = buf[i + half];
+        x = d < half ? x0 * c - x1 * s : x0 * s + x1 * c;
+    }
+    __syncthreads();
+    return x;
+}
+
 __global__ void k_idx_pool(const float* __restrict__ kraw, const float* __restrict__ ring, float* __restrict__ pk, size_t kst,
-                           const float* __restrict__ w, const int* __restrict__ dpos, int T, float eps, float base, int n_rot) {
-    const int pos0 = *dpos;
+                           const float* __restrict__ w, const int* __restrict__ dpos, int T, float eps, float base, int n_rot,
+                           int max_T, const int* dpos_all, int max_ctx, int s0, int s1, int s2, int s3) {
+    const int pos0 = dpos[3 * max_T];  // the sequential position of the window's first token
+    const int sect[4] = {s0, s1, s2, s3};
     const int b_hi = (pos0 + T - 4) >= 0 ? (pos0 + T - 4) / 4 : -1;
     const int b = pos0 / 4 + blockIdx.x;
     if (b > b_hi) return;
@@ -65,27 +87,34 @@ __global__ void k_idx_pool(const float* __restrict__ kraw, const float* __restri
         v[i] = p >= pos0 ? kraw[(size_t)(p - pos0) * ID + d] : ring[(p % 8) * ID + d];
     }
     const float mean = (((v[0] + v[1]) + v[2]) + v[3]) * 0.25f;
-    pk[pk_at(b, kst) + d] = norm_rope(mean, w, d, 4 * b, eps, base, n_rot);
+    // A pooled key is rotated to the M-RoPE position of its first member, cell 4*b (llama.cpp: planes t, y, x, t of that
+    // cell). Text-only all of them are 4*b, which is exactly what this did before M-RoPE.
+    const int f = 4 * b;
+    const Pos4 p4{dpos_all[f], dpos_all[max_ctx + f], dpos_all[2 * max_ctx + f], f};
+    pk[pk_at(b, kst) + d] = norm_rope4(mean, w, d, p4, sect, eps, base, n_rot);
 }
 
-__global__ void k_idx_ring(const float* __restrict__ kraw, float* __restrict__ ring, const int* __restrict__ dpos, int T) {
-    const int pos0 = *dpos;
+__global__ void k_idx_ring(const float* __restrict__ kraw, float* __restrict__ ring, const int* __restrict__ dpos, int T, int max_T) {
+    const int pos0 = dpos[3 * max_T];
     const int d = threadIdx.x;
     for (int p = max(pos0, pos0 + T - 8); p < pos0 + T; ++p) ring[(p % 8) * ID + d] = kraw[(size_t)(p - pos0) * ID + d];
 }
 
-__global__ void k_idx_q(float* __restrict__ q, const float* __restrict__ w, const int* __restrict__ dpos, float eps, float base, int n_rot) {
+__global__ void k_idx_q(float* __restrict__ q, const float* __restrict__ w, const int* __restrict__ dpos, float eps, float base, int n_rot,
+                        int max_T, int s0, int s1, int s2, int s3) {
     const int t = blockIdx.x, h = blockIdx.y, heads = gridDim.y;
     const int d = threadIdx.x;
+    const int sect[4] = {s0, s1, s2, s3};
+    const Pos4 p4{dpos[t], dpos[max_T + t], dpos[2 * max_T + t], dpos[3 * max_T + t]};
     float* r = q + ((size_t)t * heads + h) * ID;
-    const float x = norm_rope(r[d], w, d, *dpos + t, eps, base, n_rot);
+    const float x = norm_rope4(r[d], w, d, p4, sect, eps, base, n_rot);
     r[d] = x;
 }
 
 // score[t][b] = sum_h relu(q_th . pk_b) / sqrt(128), b < nv_t; one warp per (t, b), 4 dims per lane
 __global__ void k_idx_score(const float* __restrict__ q, const float* __restrict__ pk, size_t kst, float* __restrict__ sc,
-                            const int* __restrict__ dpos, int t1, int heads, int nvmax) {
-    const int pos0 = *dpos + t1;
+                            const int* __restrict__ dpos, int t1, int heads, int nvmax, int max_T) {
+    const int pos0 = dpos[3 * max_T] + t1;
     const int t = blockIdx.y;
     const int lane = threadIdx.x & 31;
     const int nv = (pos0 + t + 1) / 4;
@@ -114,9 +143,9 @@ __global__ void k_idx_score(const float* __restrict__ q, const float* __restrict
 // 128 products of a score are added in dim order instead of as 32 lane sums (a regrouping).
 __global__ void __launch_bounds__(256, 1) k_idx_score_t(const float* __restrict__ q, const float* __restrict__ pk, size_t kst,
                                                         float* __restrict__ sc, const int* __restrict__ dpos, int t1, int T,
-                                                        int nvmax) {
+                                                        int nvmax, int max_T) {
     constexpr int DS = 16, SP = DS + 4, RQ = 8, RK = 8, NX = 16, NY = 16;  // SP: the uint4 of neighbour rows on other banks
-    const int pos0 = *dpos + t1, t0 = blockIdx.y * 32, b0 = blockIdx.x * 128, tid = threadIdx.x;
+    const int pos0 = dpos[3 * max_T] + t1, t0 = blockIdx.y * 32, b0 = blockIdx.x * 128, tid = threadIdx.x;
     if (b0 >= (pos0 + min(T, t0 + 32)) / 4) return;
     __shared__ __align__(16) float Q[2][128][SP], P[2][128][SP];
     const int tx = tid % NX, ty = tid / NX;  // blocks tx + 16 j, query rows 8 ty + i (tokens 2 ty, 2 ty + 1)
@@ -246,8 +275,8 @@ __device__ __forceinline__ void put_tail(int* cl, int* ncell, int p, int nv, int
 
 // one block per token; sc, cells, ncell start at token t1 of the chunk
 __global__ void __launch_bounds__(1024) k_idx_select(const float* __restrict__ sc, int* __restrict__ cells, int* __restrict__ ncell,
-                                                     const int* __restrict__ dpos, int t1, int stride, int top, int lmax) {
-    const int t = blockIdx.x, p = *dpos + t1 + t, nv = (p + 1) / 4;
+                                                     const int* __restrict__ dpos, int t1, int stride, int top, int lmax, int max_T) {
+    const int t = blockIdx.x, p = dpos[3 * max_T] + t1 + t, nv = (p + 1) / 4;
     if (nv <= top) {
         if (threadIdx.x == 0) ncell[t] = -1;
         return;
@@ -264,8 +293,8 @@ __global__ void __launch_bounds__(1024) k_idx_select(const float* __restrict__ s
 // best `top` overall are among their tiles' best, and the lower index still wins ties.
 constexpr int TS = 8192;
 __global__ void __launch_bounds__(1024) k_idx_sel1(const float* __restrict__ sc, int2* __restrict__ cand, const int* __restrict__ dpos,
-                                                   int stride, int top) {
-    const int g = blockIdx.x, t = blockIdx.y, nv = (*dpos + t + 1) / 4, n = max(0, min(TS, nv - g * TS));
+                                                   int stride, int top, int max_T) {
+    const int g = blockIdx.x, t = blockIdx.y, nv = (dpos[3 * max_T] + t + 1) / 4, n = max(0, min(TS, nv - g * TS));
     const float* s = sc + (size_t)t * stride + g * TS;
     int2* c = cand + ((size_t)t * gridDim.x + g) * top;
     const int k = select_top(n, top, [&](int i, unsigned* u) { *u = __float_as_uint(fmaxf(s[i], 0.f)); return true; },
@@ -274,8 +303,8 @@ __global__ void __launch_bounds__(1024) k_idx_sel1(const float* __restrict__ sc,
         if (i >= k) c[i] = make_int2(0, -1);
 }
 __global__ void __launch_bounds__(1024) k_idx_sel2(const int2* __restrict__ cand, int tiles, int* __restrict__ cells,
-                                                   int* __restrict__ ncell, const int* __restrict__ dpos, int top, int lmax) {
-    const int t = blockIdx.x, p = *dpos + t, nv = (p + 1) / 4;
+                                                   int* __restrict__ ncell, const int* __restrict__ dpos, int top, int lmax, int max_T) {
+    const int t = blockIdx.x, p = dpos[3 * max_T] + t, nv = (p + 1) / 4;
     if (nv <= top) {
         if (threadIdx.x == 0) ncell[t] = -1;
         return;
@@ -293,14 +322,14 @@ __global__ void k_coarse(const float* __restrict__ s, float* __restrict__ o, siz
 }
 
 // test (SOLO_SEL_CHECK): the one-block selection on the same scores must give the same lists; counts threshold ties
-void idx_sel_check(const float* scores, int nv, const int* cl, const int* nc, const int* dpos, int T, int top, int lmax, cudaStream_t st) {
+void idx_sel_check(const float* scores, int nv, const int* cl, const int* nc, const int* dpos, int T, int top, int lmax, int max_T, cudaStream_t st) {
     static int *d = nullptr, *dn = nullptr;
     static long calls = 0, rows = 0, ties = 0, tied_rows = 0;
     if (!d) {
         CK(cudaMalloc(&d, (size_t)16 * lmax * 4));
         CK(cudaMalloc(&dn, 64));
     }
-    k_idx_select<<<T, 1024, 0, st>>>(scores, d, dn, dpos, 0, nv, top, lmax);
+    k_idx_select<<<T, 1024, 0, st>>>(scores, d, dn, dpos, 0, nv, top, lmax, max_T);
     std::vector<int> a((size_t)T * lmax), b(a.size()), na(T), nb(T);
     std::vector<float> s((size_t)T * nv);
     CK(cudaStreamSynchronize(st));
@@ -330,17 +359,18 @@ void idx_sel_check(const float* scores, int nv, const int* cl, const int* nc, co
 }  // namespace
 
 void idx_pool(const float* kraw, float* ring, float* pk, size_t kst, const float* k_norm, const int* dpos, int T, float eps,
-              float rope_base, int n_rot, cudaStream_t st) {
+              float rope_base, int n_rot, int max_T, const int* dpos_all, int max_ctx, const int* sect, cudaStream_t st) {
     // a chunk of T tokens completes at most T/4 + 1 blocks; blocks past the last complete one return at once
-    k_idx_pool<<<T / 4 + 1, ID, 0, st>>>(kraw, ring, pk, kst, k_norm, dpos, T, eps, rope_base, n_rot);
-    k_idx_ring<<<1, ID, 0, st>>>(kraw, ring, dpos, T);
+    k_idx_pool<<<T / 4 + 1, ID, 0, st>>>(kraw, ring, pk, kst, k_norm, dpos, T, eps, rope_base, n_rot, max_T, dpos_all, max_ctx,
+                                         sect[0], sect[1], sect[2], sect[3]);
+    k_idx_ring<<<1, ID, 0, st>>>(kraw, ring, dpos, T, max_T);
 }
 
 void idx_select(float* q, const float* q_norm, const float* pk, size_t kst, float* scores, size_t score_cap, int nvmax, int* cells, int* ncell,
                 const int* dpos, int pos0, int T, int heads, int top_blocks, int lmax, float eps, float rope_base, int n_rot,
-                cudaStream_t st) {
+                int max_T, const int* sect, cudaStream_t st) {
     if (heads != 4) throw std::runtime_error("indexer: 4 heads expected");
-    k_idx_q<<<dim3(T, heads), ID, 0, st>>>(q, q_norm, dpos, eps, rope_base, n_rot);
+    k_idx_q<<<dim3(T, heads), ID, 0, st>>>(q, q_norm, dpos, eps, rope_base, n_rot, max_T, sect[0], sect[1], sect[2], sect[3]);
     const int nv = pos0 >= 0 ? std::min(nvmax, (pos0 + T) / 4 + 1) : nvmax;  // blocks in use: the score rows' length
     const int wb = 8;  // warps per block
     const int gx = std::min(std::max(1, (nv + wb - 1) / wb), 256);
@@ -354,18 +384,18 @@ void idx_select(float* q, const float* q_norm, const float* pk, size_t kst, floa
         const float* qq = q + (size_t)t1 * heads * ID;
         int *cl = cells + (size_t)t1 * lmax, *nc = ncell + t1;
         if (tiled && T > 16)
-            k_idx_score_t<<<dim3((nv + 127) / 128, (m + 31) / 32), 256, 0, st>>>(qq, pk, kst, scores, dpos, t1, m, nv);
+            k_idx_score_t<<<dim3((nv + 127) / 128, (m + 31) / 32), 256, 0, st>>>(qq, pk, kst, scores, dpos, t1, m, nv, max_T);
         else
-            k_idx_score<<<dim3(gx, m), wb * 32, 0, st>>>(qq, pk, kst, scores, dpos, t1, heads, nv);
+            k_idx_score<<<dim3(gx, m), wb * 32, 0, st>>>(qq, pk, kst, scores, dpos, t1, heads, nv, max_T);
         const int tiles = (nv + TS - 1) / TS;
         const size_t so = ((size_t)T * nv + 3) / 4 * 4;
         if (two > 0 && nv >= two && n == T && T <= 16 && so + (size_t)T * tiles * top_blocks * 2 <= score_cap) {
             int2* cand = (int2*)(scores + so);
-            k_idx_sel1<<<dim3(tiles, T), 1024, 0, st>>>(scores, cand, dpos, nv, top_blocks);
-            k_idx_sel2<<<T, 1024, 0, st>>>(cand, tiles, cl, nc, dpos, top_blocks, lmax);
+            k_idx_sel1<<<dim3(tiles, T), 1024, 0, st>>>(scores, cand, dpos, nv, top_blocks, max_T);
+            k_idx_sel2<<<T, 1024, 0, st>>>(cand, tiles, cl, nc, dpos, top_blocks, lmax, max_T);
             static const int chk = env_int("SOLO_SEL_CHECK", 0);  // test: both selections on the same scores
             if (chk) {
-                idx_sel_check(scores, nv, cl, nc, dpos, T, top_blocks, lmax, st);
+                idx_sel_check(scores, nv, cl, nc, dpos, T, top_blocks, lmax, max_T, st);
                 // the same on rounded copies of the scores (3 steps), which tie at the cut nearly always
                 static float* co = nullptr;
                 static int2* ca = nullptr;
@@ -378,13 +408,13 @@ void idx_select(float* q, const float* q_norm, const float* pk, size_t kst, floa
                 }
                 for (float step : {0.01f, 0.25f, 4.f}) {
                     k_coarse<<<256, 256, 0, st>>>(scores, co, (size_t)T * nv, step);
-                    k_idx_sel1<<<dim3(tiles, T), 1024, 0, st>>>(co, ca, dpos, nv, top_blocks);
-                    k_idx_sel2<<<T, 1024, 0, st>>>(ca, tiles, c2, n2, dpos, top_blocks, lmax);
-                    idx_sel_check(co, nv, c2, n2, dpos, T, top_blocks, lmax, st);
+                    k_idx_sel1<<<dim3(tiles, T), 1024, 0, st>>>(co, ca, dpos, nv, top_blocks, max_T);
+                    k_idx_sel2<<<T, 1024, 0, st>>>(ca, tiles, c2, n2, dpos, top_blocks, lmax, max_T);
+                    idx_sel_check(co, nv, c2, n2, dpos, T, top_blocks, lmax, max_T, st);
                 }
             }
         } else {
-            k_idx_select<<<m, 1024, 0, st>>>(scores, cl, nc, dpos, t1, nv, top_blocks, lmax);
+            k_idx_select<<<m, 1024, 0, st>>>(scores, cl, nc, dpos, t1, nv, top_blocks, lmax, max_T);
         }
     }
 }

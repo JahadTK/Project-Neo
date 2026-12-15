@@ -461,8 +461,11 @@ def history(messages):
             raise ToolError(f"messages[{i}]: the role '{m['role']}' is not supported (system, developer, user, assistant, tool)")
         c = m.get("content")
         for part in c if isinstance(c, list) else []:
+            # an image is {"type": "image"} by now (images.extract has read it), and only in user messages
+            if isinstance(part, dict) and part.get("type") == "image" and m["role"] == "user" and len(part) == 1:
+                continue
             if not isinstance(part, (dict, str)) or (isinstance(part, dict) and part.get("type") != "text"):
-                raise ToolError(f"messages[{i}]: only text is supported, no {part.get('type') if isinstance(part, dict) else type(part).__name__}")
+                raise ToolError(f"messages[{i}]: only text and images are supported, no {part.get('type') if isinstance(part, dict) else type(part).__name__}")
         if not m.get("tool_calls"):
             out.append({k: guard(v) if k in TEXT else v for k, v in m.items() if k != "tool_calls"})
             continue

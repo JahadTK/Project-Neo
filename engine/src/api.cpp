@@ -4,6 +4,7 @@
 #include "model.h"
 #include "scratch.h"
 #include "util.h"
+#include "vision.h"
 
 #include <algorithm>
 #include <cstring>
@@ -20,6 +21,8 @@ struct SoloCtx {
     std::vector<int> buf;
     std::string err;
     int device = 0;  // the card this context runs on, for solo_set_device
+    std::string path;   // the model file and the options, for the fingerprint of storage switched on later
+    ModelOptions mo;
 };
 
 static std::string g_open_err;
@@ -79,6 +82,8 @@ void* solo_open_dev(const char* path, int ctx, int batch, int mtp, int lookup, i
         go.lookup = lookup != 0;
         go.mtp_max = env_int("SOLO_MTP_MAX", 3);
         if (const char* v = getenv("SOLO_MTP_GATE")) go.mtp_gate = (float)atof(v);
+        c->path = path;
+        c->mo = mo;
         c->g.reset(new Generator(*c->m, go, env_int("SOLO_SNAPSHOTS", 3)));  // state snapshots, 67 MB of pinned memory each
         if (env_int("SOLO_CALIBRATE", 1)) c->g->calibrate();  // =0: prior costs (repeatable drafting, for A/B of outputs)
         c->m->warm_up();  // no GPU allocation after this point
@@ -102,7 +107,7 @@ void* solo_open_dev(const char* path, int ctx, int batch, int mtp, int lookup, i
             const char *dir = getenv("SOLO_PARK_DIR"), *lim = getenv("SOLO_PARK_DISK_GB");
             if (b > 0 && dir && *dir && lim && atof(lim) > 0) {
                 if (store)
-                    fprintf(stderr, "solo: SOLO_PARK_DIR is ignored: several cards share one conversation store, which the pool sets up%c", 10);
+                    fprintf(stderr, "solo: several cards share one conversation store, so the server sets up their storage once, for all of them%c", 10);
                 else {
                     c->g->set_storage(dir, (size_t)(atof(lim) * GB), fingerprint(path, mo, c->m->opt.max_batch));
                     fprintf(stderr, "solo: conversations that do not fit there go to %s, up to %.0f GB%c", dir, atof(lim), 10);
@@ -244,7 +249,81 @@ void solo_vram(void* h, long* s) {
     s[1] = (long)((SoloCtx*)h)->m->vram_free_ready;
 }
 
-// returns the first sampled token, -1 on error, -3 when cancelled (solo_cancel); *computed: prompt tokens actually run (prefix reuse)
+// Image rows for the next solo_prefill: fp32 [n][n_embd], host, one row per prompt token from index 0; n = 0 clears it.
+// Only the rows at image tokens are read (the image token id, or an id >= n_vocab carrying the image's content hash, which
+// is how prefix matching and parked conversations tell images apart); every other token takes its row from the table.
+// The n-gram table sees the image token there, as llama.cpp does. Used by the next prefill only.
+void solo_prefill_embd(void* h, const float* rows, int n) { ((SoloCtx*)h)->g->set_embed_override(rows, n); }
+// M-RoPE positions for the next solo_prefill: four blocks of n ints (t, h/y, w/x, and a fourth that is ignored: the engine
+// keeps the cell index there), n = the whole prompt from index 0. An image's tokens take (t = pos_0, pos_0 + row,
+// pos_0 + column), and the text after it continues at pos_0 + max(nx, ny), as llama.cpp's mtmd does; the answer continues
+// from the last one. Without it (or for the next request) every position is the token's index, as text has always been.
+void solo_prefill_pos(void* h, const int* pos4, int n) { ((SoloCtx*)h)->g->set_pos_override(pos4, n); }
+// Image rows on demand for the next solo_prefill (the server's way). prepare(user, from): the prefill reuses the prompt up to
+// `from` (the running sequence, or a parked or stored conversation) and an image token (an id >= n_vocab) lies at or after it;
+// get the images from there on ready, 0 on success. row(user, i, &run): image token i's row (n_embd floats), and how many
+// consecutive rows follow it in the same buffer. A nonzero prepare or a null row fails the prefill with -4. Images in the
+// reused part are never asked for, which is what keeps a resumed conversation from encoding its images again. Called on the
+// thread that called solo_prefill.
+typedef int (*solo_img_prepare_fn)(void* user, int from);
+typedef const float* (*solo_img_row_fn)(void* user, int i, int* run);
+void solo_prefill_images(void* h, solo_img_prepare_fn prepare, solo_img_row_fn row, void* user) {
+    Generator::ImageSource s;
+    if (prepare && row) {
+        s.prepare = [=](int from) { return prepare(user, from) == 0; };
+        s.row = [=](int i, int* run) { return row(user, i, run); };
+    }
+    ((SoloCtx*)h)->g->set_image_source(std::move(s));
+}
+
+// ---- the vision encoder (vision.h): one per process, on the CPU, shared by every card; encodes are serialised inside it.
+// Errors: solo_vis_error, per thread.
+static thread_local std::string t_vis_err;
+const char* solo_vis_error() { return t_vis_err.c_str(); }
+// the projector file (mmproj-*.gguf); null on error (solo_vis_error)
+void* solo_vis_open(const char* mmproj) {
+    try {
+        return new VisionEncoder(mmproj);
+    } catch (const std::exception& e) {
+        t_vis_err = e.what();
+        return nullptr;
+    }
+}
+void solo_vis_close(void* v) { delete (VisionEncoder*)v; }
+// floats per image token (the text model's width), and the most tokens one image becomes
+int solo_vis_dim(void* v) { return ((VisionEncoder*)v)->params().proj_dim; }
+int solo_vis_max_tokens(void* v) { return ((VisionEncoder*)v)->params().max_tokens; }
+// From the header alone: info = width, height, resized width, height, tokens across, down. 0, or -1 (solo_vis_error).
+int solo_vis_probe(void* v, const unsigned char* data, long n, int* info) {
+    try {
+        const auto r = ((VisionEncoder*)v)->probe(data, (size_t)std::max(0L, n));
+        info[0] = r.w, info[1] = r.h, info[2] = r.rw, info[3] = r.rh, info[4] = r.nx, info[5] = r.ny;
+        return 0;
+    } catch (const std::exception& e) {
+        t_vis_err = e.what();
+        return -1;
+    }
+}
+// Encode: out gets nx*ny rows of solo_vis_dim floats (cap: floats it has room for), info as solo_vis_probe, ms = preprocess
+// and encode milliseconds. 0, or -1 (solo_vis_error).
+int solo_vis_encode(void* v, const unsigned char* data, long n, float* out, long cap, int* info, double* ms) {
+    try {
+        const VisionResult r = ((VisionEncoder*)v)->encode_bytes(data, (size_t)std::max(0L, n));
+        if ((long)r.embd.size() > cap) throw std::runtime_error("vision: the output buffer is too small");
+        memcpy(out, r.embd.data(), r.embd.size() * 4);
+        info[0] = info[1] = 0, info[2] = r.width, info[3] = r.height, info[4] = r.nx, info[5] = r.ny;
+        ms[0] = r.preprocess_ms, ms[1] = r.encode_ms;
+        return 0;
+    } catch (const std::exception& e) {
+        t_vis_err = e.what();
+        return -1;
+    }
+}
+
+// the text model's width, so the caller knows how many floats a row is
+int solo_n_embd(void* h) { return ((SoloCtx*)h)->m->hp.n_embd; }
+// returns the first sampled token, -1 on error, -3 when cancelled (solo_cancel), -4 when an image could not be had
+// (solo_prefill_images; what was read is kept, as with -3); *computed: prompt tokens actually run (prefix reuse)
 int solo_prefill(void* h, const int* toks, int n, float temp, int top_k, float top_p, float min_p,
                  unsigned long long seed, int* computed) {
     auto* c = (SoloCtx*)h;
@@ -257,6 +336,7 @@ int solo_prefill(void* h, const int* toks, int n, float temp, int top_k, float t
         sp.min_p = min_p;
         std::vector<int> p(toks, toks + n);
         const int k = c->g->prefill(p, sp, seed);
+        if (k == -2) return -4;
         if (k < 0) return -3;
         if (computed) *computed = k;
         return c->g->last();
@@ -348,6 +428,59 @@ void solo_close(void* h) {
     }
     delete c;
 }
+// ---- storage for parked conversations (disk.h), switched on here rather than by SOLO_PARK_DIR at load: by the pool for
+// several cards, which share one DiskStore as they share one SlabStore, and by a running server that turns it on. Either way,
+// conversations of fewer than 2,048 tokens are never stored, and what is stored survives a restart (it is matched by the
+// fingerprint of the model file and the settings).
+
+// One card, while it serves (call it between requests): conversations that do not fit in RAM go to dir, up to gb GB; what is
+// stored there from an earlier run with the same model and settings is found again. 0; -1: this context does not park
+// conversations, or the folder cannot be used (solo_open_error).
+int solo_storage_attach(void* h, const char* dir, double gb) {
+    auto* c = (SoloCtx*)h;
+    try {
+        if (!c->g->parking() || gb <= 0 || !dir || !*dir) throw std::runtime_error("conversations are not parked here, so none can be stored");
+        c->g->set_storage(dir, (size_t)(gb * 1e9), fingerprint(c->path, c->mo, c->m->opt.max_batch));
+        fprintf(stderr, "solo: conversations that do not fit in memory go to %s, up to %.0f GB%c", dir, gb, 10);
+        return 0;
+    } catch (const std::exception& e) {
+        g_open_err = e.what();
+        return -1;
+    }
+}
+// Several cards: one DiskStore over the shared store (solo_store_new), for every card (solo_disk_attach). fp: solo_fingerprint's,
+// the same for every card. Null on error (solo_open_error). The handle keeps it; solo_disk_free gives the handle's reference back
+// (the cards keep theirs until they close).
+void* solo_disk_new(void* store, const char* dir, double gb, const char* fp) {
+    try {
+        auto* st = (SlabStore*)store;
+        if (!st || gb <= 0 || !dir || !*dir) throw std::runtime_error("storage needs a store, a folder and a size");
+        auto d = std::make_shared<DiskStore>(*st, dir, (size_t)(gb * 1e9), fp ? fp : "", st->slab_bytes(SlabStore::PAGE), st->slab_bytes(SlabStore::SNAP));
+        fprintf(stderr, "solo: conversations that do not fit in memory go to %s, up to %.0f GB, for every card%c", dir, gb, 10);
+        return new std::shared_ptr<DiskStore>(std::move(d));
+    } catch (const std::exception& e) {
+        g_open_err = e.what();
+        return nullptr;
+    }
+}
+// give the shared DiskStore to a card (between requests); 0, or -1 if the card does not park conversations
+int solo_disk_attach(void* h, void* disk) {
+    auto* c = (SoloCtx*)h;
+    if (!c->g->parking() || !disk) return -1;
+    c->g->set_storage(*(std::shared_ptr<DiskStore>*)disk);
+    return 0;
+}
+void solo_disk_free(void* disk) { delete (std::shared_ptr<DiskStore>*)disk; }
+// The running conversation and every parked one of this card to storage (those of 2,048 tokens or more), and wait until it is
+// written: what solo_close does first. Call it between requests; the card goes on serving afterwards.
+void solo_store_all(void* h) {
+    try {
+        ((SoloCtx*)h)->g->store_all();
+    } catch (const std::exception& e) {
+        fprintf(stderr, "solo_store_all: %s%c", e.what(), 10);
+    }
+}
+
 // stored conversations: how many, bytes, limit, bytes written and read since the start, stored, loaded, evicted, refused, damaged; the last
 // write and read, milliseconds
 void solo_disk_stats(void* h, long* s) {

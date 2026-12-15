@@ -10,7 +10,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from neolib import conf, engine, models, proc, system as S, ui, update  # noqa: E402
+from neolib import conf, engine, hardware, models, proc, system as S, ui, update  # noqa: E402
 from neolib.doctor import doctor  # noqa: E402
 from neolib.ui import Stop  # noqa: E402
 
@@ -20,15 +20,17 @@ HELP = """Project Neo: Qwen4-35B-A3B on one Tesla P100.
   ./neo start              start the server in the background (--foreground to stay)
   ./neo stop               stop it
   ./neo restart            stop and start
-  ./neo status             is it running, where, and what is free on the card
+  ./neo status             is it running, where, and what is free on the card; the web page is at the same address
   ./neo test               a quick test of the running server
   ./neo chat               a small chat in the terminal
   ./neo logs [-f]          the server's log
   ./neo doctor             check this computer (changes nothing)
   ./neo config             show the settings;  ./neo config context 256K  changes one
   ./neo config variant swift   the other model file (ista or swift); only its 15.5 GB are downloaded
+  ./neo config images on       image input (PNG, JPEG); downloads the 0.9 GB image projector
   ./neo update             get the newest version;  --rollback goes back to the one before
   ./neo service on|off     start automatically with the computer (off by default)
+  sudo ./neo hardware enable   the web page's Hardware tab: power limits, clocks, fans (disable, status)
   ./neo uninstall          remove what setup made
 
 ./neo setup --help lists its options for scripts."""
@@ -77,6 +79,7 @@ def pick_cards(a, c):
 def setup(a):
     c = conf.load()
     c = dict(c or {k: v[0] for k, v in conf.KEYS.items()}, set=c is not None)
+    open_by_choice = c["set"] and conf.open_without_key(c)  # set up before as open to the network with no key: kept so
     ui.say(f"Project Neo {conf.version()} setup. Press Enter to take the suggestion in [brackets].")
     if conf.state("update"):
         ui.say("(An update was interrupted earlier; nothing had been replaced. ./neo update starts it again.)")
@@ -114,27 +117,45 @@ def setup(a):
     if a.network or a.local:
         c["host"] = "0.0.0.0" if a.network else "127.0.0.1"
     else:
-        net = ui.yes("Should other computers on your network be able to use it? (needs an API key)", not conf.is_local(c["host"]))
+        net = ui.yes("Should other computers on your network be able to use it? (an API key is advised)", not conf.is_local(c["host"]))
         c["host"] = ("0.0.0.0" if conf.is_local(c["host"]) else c["host"]) if net else "127.0.0.1"
     if a.api_key is not None:
         c["api_key"] = arg("api_key", a.api_key)
-    elif not conf.is_local(c["host"]) and not c["api_key"]:
-        c["api_key"] = ui.ask("API key (Enter takes this random one)", "neo-" + secrets.token_urlsafe(24),
-                              lambda v: conf.check("api_key", v) or no_key())
+    elif not conf.is_local(c["host"]) and not c["api_key"] and not open_by_choice:
+        c["api_key"] = ui.ask("API key (Enter takes this random one; - for none, so anyone on the network can use it)",
+                              "neo-" + secrets.token_urlsafe(24), lambda v: "" if v.strip() == "-" else conf.check("api_key", v) or no_key())
     if a.ngram_in is not None:
         c["ngram"] = arg("ngram", a.ngram_in)
+    if a.images is not None:
+        c["images"] = arg("images", a.images)
+    else:
+        c["images"] = "on" if ui.yes("Image input (PNG and JPEG in chat messages)? It needs the image projector, a 0.9 GB download, and "
+                                     "about 2 GB of memory; text answers are the same either way.", c["images"] == "on") else "off"
     was = c.pop("set")
     f = {**plan["have"], **plan["get"]}
     c["model"], c["ngram_file"] = f[v.model], f[models.NGRAM]
     if os.path.dirname(c["ngram_file"]) in (os.path.dirname(c["model"]), os.path.join(os.path.dirname(c["model"]), "ngram")):
         c["ngram_file"] = ""
+    if c["images"] == "on":  # the projector: found, or downloaded beside the model with the rest
+        got = next((p for p in models.projector_places(c, models.look(c) if a.models is None else []) if models.good(p, models.PROJECTOR)), None)
+        if got:
+            plan["have"][models.PROJECTOR] = got
+        elif models.NO_DOWNLOAD:
+            raise Stop(f"Image input is on, but {models.PROJECTOR} is not here (--no-download was given).",
+                       ["Leave --no-download out to download it (0.9 GB), or --images off"])
+        else:
+            got = plan["get"][models.PROJECTOR] = os.path.join(os.path.dirname(c["model"]), models.PROJECTOR)
+        c["projector_file"] = "" if os.path.dirname(got) == os.path.dirname(c["model"]) else got
     conf.validate(c)
     conf.save(c)
     ui.head("Summary")
     ui.say(f"  card{'s' if ',' in c['gpus'] else ''} {c['gpus']}, context {int(c['context']) // 1024}K, port {c['port']}, "
-           + ("this computer only" if conf.is_local(c["host"]) else "open to the network, with an API key"))
+           + ("this computer only" if conf.is_local(c["host"]) else "open to the network, with an API key" if c["api_key"]
+              else "open to the network, without an API key: anyone on it can use the server"))
     ui.say(f"  models: {models.where(c)} ({models.variant_of(c).title})")
     ui.say(f"  {models.table_line(c)}")
+    ui.say("  image input " + ("on (the image projector " + ("to download, 0.9 GB)" if models.PROJECTOR in plan["get"] else "is there)")
+                              if c["images"] == "on" else "off (./neo config images on adds it later)"))
     if c["ngram"] == "auto":
         ui.say("  (that is decided at each start; ./neo config ngram ram or drive fixes it)")
     ui.ok(f"saved in neo.conf{' (updated)' if was else ''}; if setup is interrupted, run it again and it continues")
@@ -143,7 +164,8 @@ def setup(a):
 
     ui.head("Model files")
     models.carry_out(plan, check=not a.skip_verify, v=v)
-    ui.ok("both files are complete" + ("" if a.skip_verify else " and their SHA-256 is right"))
+    ui.ok(("the files are" if models.PROJECTOR in {**plan["have"], **plan["get"]} else "both files are") + " complete"
+          + ("" if a.skip_verify else " and their SHA-256 is right"))
 
     if a.service:
         proc.service(True)
@@ -221,7 +243,7 @@ def config(a):
             v = c[k]
             if k == "api_key" and v:
                 v = v[:4] + "... (in neo.conf)"
-            ui.say(f"  {k:<11}= {conf.tilde(v)}")
+            ui.say(f"  {k:<17}= {conf.tilde(v)}")
         ui.say("\nChange one:  ./neo config NAME VALUE     The file: neo.conf")
         return 0
     k = conf.RENAMED.get(a.name, a.name)
@@ -242,6 +264,24 @@ def config(a):
         if proc.workers():
             ui.say("It takes effect with:  ./neo restart")
         return 0
+    if k == "images":  # on: the projector found, or downloaded beside the model, and checked; off: it is just not loaded
+        try:
+            on = conf.check(k, a.value) == "on"
+        except ValueError as e:
+            raise Stop(f"{k}: {e}")
+        c = models.images_on(c) if on else dict(c, images="off")
+        conf.validate(c)
+        conf.save(c)
+        ui.ok(f"images = {c['images']}" + (f": {conf.tilde(models.projector(c))}" if on else " (nothing of the image encoder is loaded)"))
+        if proc.workers():
+            ui.say("It takes effect with:  ./neo restart")
+        return 0
+    if k == "projector_file" and a.value:
+        p = models.clean(a.value)
+        p = p if os.path.isfile(p) else os.path.join(p, models.PROJECTOR)
+        if not models.good(p, models.PROJECTOR):
+            raise Stop(f"{conf.tilde(p)} is not the image projector this version uses ({models.PROJECTOR}, {ui.size(models.PROJECTOR_SIZE)}).")
+        a.value = p
     if k in ("model", "ngram_file") and a.value:  # a folder or a file; nothing is moved
         n = models.variant_of(c).model if k == "model" else models.NGRAM
         p = models.clean(a.value)
@@ -381,7 +421,7 @@ def main():
     ap = argparse.ArgumentParser(prog="./neo", add_help=False)
     sub = ap.add_subparsers(dest="cmd")
     p = {n: sub.add_parser(n, prog=f"./neo {n}") for n in ("setup", "start", "stop", "restart", "status", "test", "chat", "logs", "doctor",
-                                                         "config", "update", "service", "uninstall", "help", "_prepare", "_try", "_paths")}
+                                                         "config", "update", "service", "hardware", "uninstall", "help", "_prepare", "_try", "_paths")}
     s = p["setup"]
     s.add_argument("--variant", metavar="ista|swift", choices=list(models.VARIANTS),
                    help="which model file: ista (the original, the default) or swift (UkisAI's fine-tune, trained to think for fewer tokens)")
@@ -389,6 +429,7 @@ def main():
     s.add_argument("--ngram", metavar="FILE_OR_DIR", help="the n-gram table (41 GB), if it is or should go somewhere else")
     s.add_argument("--ngram-in", metavar="auto|ram|drive", help="keep the n-gram table in memory, or read it from the drive (default auto: "
                    "in memory if it fits)")
+    s.add_argument("--images", metavar="on|off", help="image input: on downloads the 0.9 GB image projector (default off; asked)")
     s.add_argument("--find", action="store_true", help="search all mounted drives for the model files first (can take minutes)")
     s.add_argument("--gpu", metavar="N", help="which card (nvidia-smi's number)")
     s.add_argument("--multi-gpu", metavar="N,N", help="several cards on one port, as many as the computer has, for example 0,1,2")
@@ -413,6 +454,8 @@ def main():
     p["config"].add_argument("value", nargs="?")
     p["update"].add_argument("--rollback", action="store_true", help="go back to the version before the last update")
     p["service"].add_argument("what", choices=["on", "off"])
+    p["hardware"].add_argument("what", choices=["enable", "disable", "status"])
+    p["hardware"].add_argument("--dry-run", action="store_true", help="the helper reads everything and changes nothing (to try the page)")
     if len(sys.argv) < 2 or sys.argv[1] in ("help", "-h", "--help"):
         ui.say(HELP)
         return 0
@@ -423,12 +466,13 @@ def main():
         ui.say(f"There is no command '{sys.argv[1]}'.\n\n{HELP}")
         return 2
     a = ap.parse_args()
-    ui.ASSUME_YES = getattr(a, "yes", False)
+    ui.ASSUME_YES = getattr(a, "yes", False) or os.environ.get("NEO_YES") == "1"  # NEO_YES: the web page's changes
     f = {"setup": lambda: setup(a), "start": lambda: proc.start(a.foreground) and 0, "stop": lambda: proc.stop() and 0,
          "restart": lambda: (proc.stop(), proc.start(a.foreground)) and 0, "status": proc.status,
          "test": lambda: 0 if proc.quick_test() else 1, "chat": chat, "logs": lambda: proc.logs(a.follow, a.n), "doctor": doctor,
          "config": lambda: config(a), "update": update.rollback if getattr(a, "rollback", False) else update.update,
-         "service": lambda: proc.service(a.what == "on"), "uninstall": uninstall, "_prepare": prepare_update, "_try": try_version, "_paths": paths}
+         "service": lambda: proc.service(a.what == "on"),
+         "hardware": lambda: {"enable": lambda: hardware.enable(a.dry_run), "disable": hardware.disable, "status": hardware.status}[a.what](), "uninstall": uninstall, "_prepare": prepare_update, "_try": try_version, "_paths": paths}
     return int(f[a.cmd]() or 0)
 
 

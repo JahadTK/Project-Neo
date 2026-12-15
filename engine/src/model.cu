@@ -61,6 +61,13 @@ struct Model::Impl {
     } ks;
     std::vector<int> recr_index;  // layer -> index among GDN layers
     std::vector<int> history;     // tokens of the sequence (for the PLE n-grams)
+    // image rows for the next forward call (see Model::set_embed_override): fp32 [n][n_embd], host
+    const float* embd_override = nullptr;
+    int embd_override_n = 0;
+    float* d_embd_override = nullptr;  // device copy, allocated with the other buffers
+    std::vector<float> h_ovr;          // host staging for it: image rows and table rows together
+    int pos_n = 0, pos_delta = 0;  // M-RoPE: cells below pos_n have given positions, later ones index + pos_delta
+    int pos_dirty = 0;             // cells [0, pos_dirty) of h_pos_all may hold positions other than their index
 
     // scratch (sized for max_batch tokens)
     float *x0, *res, *xn, *li, *lo, *inject, *gate, *mixed, *blk_out;
@@ -79,7 +86,11 @@ struct Model::Impl {
     float* logits;  // [LOGIT_T][n_vocab]
     float* h_logits = nullptr;  // pinned copy of logits
     float* ext_logits = nullptr;  // caller buffer for long all-logits calls
+    // M-RoPE: four positions per token (t, h, w, sequential), one block of max_T each; text-only they are equal
     int *h_pos = nullptr, *d_pos = nullptr;
+    // the same four positions per *position* of the sequence, kept for the indexer: a pooled block is rotated to the
+    // positions of its first member, which may lie before the current window (llama.cpp keeps them per cache cell)
+    int *h_pos_all = nullptr, *d_pos_all = nullptr;
     float *h_last = nullptr, *h_all = nullptr;  // final residual of the last token / of all tokens (MTP)
     bool use_graphs = true;
     static constexpr int GRAPH_T = 16, GRAPH_NCH = 64;
@@ -226,6 +237,10 @@ Model::Model(const std::string& path, const ModelOptions& o) : opt(o), im(new Im
     hp.head_dim = (int)G.get_int(a + "attention.key_length");
     hp.n_rot = (int)G.get_int(a + "rope.dimension_count");
     hp.rope_base = (float)G.get_float(a + "rope.freq_base");
+    if (G.has(a + "rope.dimension_sections")) {
+        const auto rs = G.kv(a + "rope.dimension_sections")->as_ints();
+        for (size_t i = 0; i < 4 && i < rs.size(); ++i) hp.rope_sections[i] = (int)rs[i];
+    }
     hp.eps = (float)G.get_float(a + "attention.layer_norm_rms_epsilon");
     hp.n_expert = (int)G.get_int(a + "expert_count");
     hp.n_used = (int)G.get_int(a + "expert_used_count");
@@ -247,6 +262,7 @@ Model::Model(const std::string& path, const ModelOptions& o) : opt(o), im(new Im
     hp.ple_kernel = (int)G.get_int(a + "ple.conv_kernel");
     hp.ple_eos = (int)G.get_int(a + "ple.eos_token_id");
     hp.ple_image = (int)G.get_int(a + "ple.image_token_id", 0);
+    if (hp.ple_image == 0) hp.ple_image = hp.ple_eos;  // as llama.cpp does without the key
     hp.ple_dim = (int)G.get_int(a + "embedding_length_per_layer_input");
     {
         auto m = G.kv(a + "ple.layer_multipliers")->as_ints();
@@ -746,9 +762,11 @@ size_t Model::alloc_buffers(int n_attn, int n_recr, int ctx, int batch, size_t p
     im->ple_scr = im->ple_val + (size_t)T * E;
     im->logits = im->fbuf((size_t)opt.logit_rows * hp.n_vocab);
     im->d_rows = (uint16_t*)im->dalloc((size_t)T * (E + hp.ple_heads * hp.ple_dim) * 2);
+    im->d_embd_override = (float*)im->dalloc((size_t)T * E * 4);  // image rows, when there are any
     if (im->draft_V && !im->dset_map.empty())
         im->dset_mem = (uint8_t*)im->dalloc((size_t)im->draft_V * im->dset_row, "draft head");
-    im->d_pos = (int*)im->dalloc(sizeof(int));
+    im->d_pos = (int*)im->dalloc(4 * (size_t)batch * sizeof(int));
+    im->d_pos_all = (int*)im->dalloc(4 * (size_t)opt.max_ctx * sizeof(int));
     im->h_last = im->fbuf((size_t)HC);
     im->h_all = im->res;  // read by mtp_catchup only, before the MTP block reuses res
     {
@@ -887,7 +905,8 @@ void Model::reserve(size_t weights, int n_attn, int n_recr) {
         return p;
     };
     im->h_logits = (float*)hp_alloc((size_t)Impl::LOGIT_T * hp.n_vocab * 4);
-    im->h_pos = (int*)hp_alloc(sizeof(int));
+    im->h_pos = (int*)hp_alloc(4 * (size_t)pick * sizeof(int));
+    im->h_pos_all = (int*)hp_alloc(4 * (size_t)opt.max_ctx * sizeof(int));
     im->h_tok = (int*)hp_alloc(Impl::LOGIT_T * sizeof(int));
     im->h_p = (float*)hp_alloc(Impl::LOGIT_T * sizeof(float));
     if (im->ks.on) {
@@ -955,6 +974,44 @@ Model::~Model() {
     drop(scratch.dense_n);
     if (im->h_rows) cudaFreeHost(im->h_rows);
     if (im->st) cudaStreamDestroy(im->st);
+}
+
+void Model::set_positions(const int* pos4, int n, int delta) {
+    Impl& I = *im;
+    if (!pos4) {
+        // text: every cell its index. Only cells an image conversation left otherwise need writing back.
+        for (int p = 0; p < I.pos_dirty; ++p)
+            for (int k = 0; k < 4; ++k) I.h_pos_all[(size_t)k * opt.max_ctx + p] = p;
+        I.pos_dirty = I.pos_n = I.pos_delta = 0;
+        return;
+    }
+    n = std::min(n, opt.max_ctx);
+    for (int p = 0; p < n; ++p) {
+        for (int k = 0; k < 3; ++k) I.h_pos_all[(size_t)k * opt.max_ctx + p] = pos4[(size_t)k * n + p];
+        I.h_pos_all[(size_t)3 * opt.max_ctx + p] = p;  // the fourth is always the cell index (the kernels' pos0 and causality)
+    }
+    I.pos_n = n;
+    I.pos_delta = delta;
+    I.pos_dirty = opt.max_ctx;  // the answer's cells follow the shifted positions too
+}
+
+// The four M-RoPE positions of cells [pos0, pos0 + T) into h_pos (this call) and h_pos_all (every cell, for the
+// indexer's pooled keys): the given ones below pos_n, the cell index plus pos_delta from there on.
+void Model::fill_positions(int pos0, int T) {
+    Impl& I = *im;
+    for (int t = 0; t < T; ++t) {
+        const int p = pos0 + t;
+        if (p >= I.pos_n) {
+            for (int k = 0; k < 3; ++k) I.h_pos_all[(size_t)k * opt.max_ctx + p] = p + I.pos_delta;
+            I.h_pos_all[(size_t)3 * opt.max_ctx + p] = p;
+        }
+        for (int k = 0; k < 4; ++k) I.h_pos[k * I.max_T + t] = I.h_pos_all[(size_t)k * opt.max_ctx + p];
+    }
+}
+
+void Model::set_embed_override(const float* rows, int n_rows) {
+    im->embd_override = rows;
+    im->embd_override_n = rows ? n_rows : 0;
 }
 
 void Model::warm_up() {
@@ -1128,11 +1185,11 @@ void mm(const DW& w, const float* x, float* y, int T, int ldy, cudaStream_t st, 
 
 void Model::ngram_rows(const int* seq, int p, size_t* rows) const {
     int64_t ctx[8];
-    ctx[0] = seq[p];
+    ctx[0] = real_tok(seq[p]);
     bool cut = false;
     for (int s = 1; s < hp.ple_ngram; ++s) {
         const int q = p - s;
-        const int64_t tk = cut || q < 0 ? -1 : seq[q];
+        const int64_t tk = cut || q < 0 ? -1 : real_tok(seq[q]);
         cut = cut || tk < 0 || tk == hp.ple_eos;
         ctx[s] = cut ? hp.ple_eos : tk;
     }
@@ -1163,17 +1220,21 @@ void Model::forward(const int* tokens, int T, int pos0, float* logits_host, bool
     Impl& I = *im;
     cudaStream_t st = I.st;
     if (T > I.max_T) {
-        // split into chunks
+        // split into chunks; image rows are indexed from this call's first token, so each chunk takes its own part
+        const float* rows = I.embd_override;
+        const int nrows = I.embd_override_n;
         for (int c = 0; c < T; c += I.max_T) {
             const int n = std::min(I.max_T, T - c);
+            set_embed_override(rows && nrows >= c + n ? rows + (size_t)c * hp.n_embd : nullptr, n);
             forward(tokens + c, n, pos0 + c, all_logits ? logits_host + (size_t)c * hp.n_vocab : logits_host,
                     all_logits);
         }
+        set_embed_override(rows, nrows);
         return;
     }
     if (pos0 + T > opt.max_ctx) throw std::runtime_error("context full");
     if ((int)I.history.size() != pos0) I.history.resize(pos0, hp.ple_eos);
-    for (int t = 0; t < T; ++t) I.history.push_back(tokens[t]);
+    for (int t = 0; t < T; ++t) I.history.push_back(real_tok(tokens[t]));
 
     // inputs: token embedding rows, PLE n-gram rows (both BF16, from the host maps) and the position, one upload
     const int E = hp.n_embd, NH = hp.ple_heads, D = hp.ple_dim;
@@ -1182,22 +1243,52 @@ void Model::forward(const int* tokens, int T, int pos0, float* logits_host, bool
     uint16_t* hpl = I.h_rows + (size_t)I.max_T * E;
     if (I.ngram_ssd) prefetch_rows(I.history.data(), pos0, T);  // all pages at once, so the copies below wait for one parallel read
     size_t rows[64];
+    const bool ov = I.embd_override && I.embd_override_n >= T;
     for (int t = 0; t < T; ++t) {
-        memcpy(he + (size_t)t * E, I.embd + (size_t)tokens[t] * E * 2, E * 2);
+        if (!ov) memcpy(he + (size_t)t * E, I.embd + (size_t)real_tok(tokens[t]) * E * 2, E * 2);
         ngram_rows(I.history.data(), pos0 + t, rows);
         for (int h = 0; h < NH; ++h) memcpy(hpl + ((size_t)t * NH + h) * D, ple_table->data + rows[h] * D * 2, D * 2);
     }
-    *I.h_pos = pos0;
+    // M-RoPE: four positions per token, by cell (see set_positions). Text-only all four are the cell index, as always.
+    fill_positions(pos0, T);
+    // four separate blocks of max_ctx, not one contiguous run
+    for (int k = 0; k < 4; ++k)
+        CK(cudaMemcpyAsync(I.d_pos_all + (size_t)k * opt.max_ctx, I.h_pos_all + (size_t)k * opt.max_ctx,
+                           (size_t)(pos0 + T) * sizeof(int), cudaMemcpyHostToDevice, st));
     // two copies of the rows in use: one copy over both areas would move max_batch embedding rows (4 MB at batch 1024, 8 MB
     // at 2048) on every decode step
     CK(cudaMemcpyAsync(I.d_rows, I.h_rows, (size_t)T * E * 2, cudaMemcpyHostToDevice, st));
     CK(cudaMemcpyAsync(I.d_rows + (size_t)I.max_T * E, hpl, (size_t)T * NH * D * 2, cudaMemcpyHostToDevice, st));
-    CK(cudaMemcpyAsync(I.d_pos, I.h_pos, sizeof(int), cudaMemcpyHostToDevice, st));
+    // image rows replace the token rows at the image's positions (body() then takes every row from d_embd_override): an
+    // image token's row from the override, any other token's from the table (BF16 widened to fp32, exactly what
+    // bf16_rows_to_f32 does)
+    if (ov) {
+        I.h_ovr.resize((size_t)T * E);
+        for (int t = 0; t < T; ++t) {
+            float* o = I.h_ovr.data() + (size_t)t * E;
+            if (tokens[t] == hp.ple_image || tokens[t] >= hp.n_vocab) {
+                memcpy(o, I.embd_override + (size_t)t * E, (size_t)E * 4);
+            } else {
+                const uint16_t* r = (const uint16_t*)(I.embd + (size_t)tokens[t] * E * 2);
+                for (int e = 0; e < E; ++e) {
+                    const uint32_t u = (uint32_t)r[e] << 16;
+                    memcpy(o + e, &u, 4);
+                }
+            }
+        }
+        CK(cudaMemcpyAsync(I.d_embd_override, I.h_ovr.data(), (size_t)T * E * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaStreamSynchronize(st));  // h_ovr is reused by the next call
+    }
+    // four separate blocks of max_T, not one contiguous run of 4*T
+    for (int k = 0; k < 4; ++k)
+        CK(cudaMemcpyAsync(I.d_pos + (size_t)k * I.max_T, I.h_pos + (size_t)k * I.max_T, (size_t)T * sizeof(int),
+                           cudaMemcpyHostToDevice, st));
 
     const int top_blocks = hp.idx_topk / hp.kpool;
     const bool sparse = (pos0 + T) / hp.kpool > top_blocks && !g_dense_attn;
     const int nlog = all_logits ? T : 1;
-    const bool graph = I.use_graphs && T <= Impl::GRAPH_T && nlog <= opt.logit_rows;
+    // not with image rows: a captured graph would replay the token-table path it was captured with
+    const bool graph = I.use_graphs && T <= Impl::GRAPH_T && nlog <= opt.logit_rows && !ov;
     I.copy_logits = logits_host != nullptr;
     I.last_V = hp.n_vocab;
     I.last_draft = false;
@@ -1243,7 +1334,11 @@ void Model::body(int T, int pos0, bool sparse, bool all_logits, bool graph, bool
     Impl& I = *im;
     cudaStream_t st = I.st;
     const int E = hp.n_embd, HC = hp.hc * E, NH = hp.ple_heads, D = hp.ple_dim;
-    bf16_rows_to_f32(I.d_rows, I.x0, T * E, st);
+    if (I.embd_override && I.embd_override_n >= T) {
+        CK(cudaMemcpyAsync(I.x0, I.d_embd_override, (size_t)T * E * 4, cudaMemcpyDeviceToDevice, st));
+    } else {
+        bf16_rows_to_f32(I.d_rows, I.x0, T * E, st);
+    }
     hc_init(I.x0, I.res, T, E, hp.hc, st);
     MARK("embed");
 
@@ -1285,6 +1380,12 @@ void Model::body(int T, int pos0, bool sparse, bool all_logits, bool graph, bool
         }
     };
 
+    // test: SOLO_DUMP_RES=DIR and SOLO_DUMP_ROWS=FIRST,N write each layer's FFN output (llama.cpp's ffn_out-N) of tokens
+    // [FIRST, FIRST + N) of a prompt call, as DIR/ffn_out-N.f32
+    static const char* dump_res = getenv("SOLO_DUMP_RES");
+    int dump_a = 0, dump_n = 0;
+    if (dump_res && getenv("SOLO_DUMP_ROWS")) sscanf(getenv("SOLO_DUMP_ROWS"), "%d,%d", &dump_a, &dump_n);
+    const bool dump_now = dump_res && !graph && T > 8 && dump_a >= pos0 && dump_a + dump_n <= pos0 + T;
     for (int il = 0; il < hp.n_layer; ++il) {
         const Layer& L = layers[il];
         if (L.ple) {
@@ -1344,6 +1445,15 @@ void Model::body(int T, int pos0, bool sparse, bool all_logits, bool graph, bool
         MARK("hc_pre_ffn");
         ffn_layer(L, T);
         MARK("ffn");
+        if (dump_now) {
+            std::vector<float> h((size_t)dump_n * E);
+            CK(cudaMemcpyAsync(h.data(), I.moe + (size_t)(dump_a - pos0) * E, h.size() * 4, cudaMemcpyDeviceToHost, st));
+            CK(cudaStreamSynchronize(st));
+            if (FILE* f = fopen((std::string(dump_res) + "/ffn_out-" + std::to_string(il) + ".f32").c_str(), "wb")) {
+                fwrite(h.data(), 4, h.size(), f);
+                fclose(f);
+            }
+        }
         if (tail && il + 1 < hp.n_layer && !layers[il + 1].ple)
             pend = I.moe;
         else if (post_norm && il + 1 < hp.n_layer && !layers[il + 1].ple) {
@@ -1485,7 +1595,7 @@ void Model::kv_attend(const KVView& kv0, int ai, int T, int pos0, const int* dpo
     if (T <= 16) {
         kvs_fetch(kv, c, I.cells, I.ncell, T, I.lmax, top, K.mark, ++K.mark_stamp, stamp, K.list, K.cnt, st);
         MARK("a_fetch");
-        qsa_attend(I.qatt, kv, I.att_o, I.part, pos0, dpos, T, hp.n_head, hp.n_kv, scale, st, I.cells, I.ncell, I.lmax);
+        qsa_attend(I.qatt, kv, I.att_o, I.part, pos0, dpos + 3 * I.max_T, T, hp.n_head, hp.n_kv, scale, st, I.cells, I.ncell, I.lmax);
         return;
     }
     kv.slot = K.stage_of;
@@ -1496,7 +1606,7 @@ void Model::kv_attend(const KVView& kv0, int ai, int T, int pos0, const int* dpo
         K.staged += K.res[1];
         if (t2 <= t1) throw std::runtime_error("K/V streaming: no progress");
         MARK("a_fetch");
-        qsa_attend(I.qatt, kv, I.att_o, I.part, pos0, dpos, T, hp.n_head, hp.n_kv, scale, st, I.cells, I.ncell, I.lmax, 0, t1, t2);
+        qsa_attend(I.qatt, kv, I.att_o, I.part, pos0, dpos + 3 * I.max_T, T, hp.n_head, hp.n_kv, scale, st, I.cells, I.ncell, I.lmax, 0, t1, t2);
         t1 = t2;
     }
 }
@@ -1556,7 +1666,8 @@ void Model::resume_seq(const std::vector<int>& from, int pos, const int* tokens,
     Impl& I = *im;
     Impl::Stream& K = I.ks;
     reset();
-    I.history.assign(tokens, tokens + pos);
+    I.history.resize(pos);
+    for (int i = 0; i < pos; ++i) I.history[i] = real_tok(tokens[i]);
     const size_t np = (size_t)(pos + PAGE_TOKENS - 1) / PAGE_TOKENS;
     if (from.size() < np) throw std::runtime_error("resume: pages missing");
     for (size_t i = 0; i < np; ++i) {
@@ -1599,20 +1710,21 @@ void Model::attn_layer(const Layer& L, int T, int pos0, bool sparse, bool graph,
     MARK("a_qkv");
     const KVView kv = kv_view(ai, T, pos0);
     qsa_prep(I.qf, I.kk, I.vv, L.q_norm, L.k_norm, I.qatt, kv, dpos, T, hp.n_head, hp.n_kv, hp.eps, hp.rope_base,
-             hp.n_rot, st);
+             hp.n_rot, I.max_T, hp.rope_sections, st);
     MARK("a_prep");
     // indexer: pool the blocks this chunk completes; select blocks once a token sees more than the budget
     const int ID = hp.idx_dim;
     const int nvmax = opt.max_ctx / 4 + 1;
     float* pk = I.pk + (size_t)ai * (I.ks.on ? PK_GROUP / 4 : (size_t)nvmax * ID);
     mm(L.idx_k, I.mixed, I.kraw, T, ID, st);
-    idx_pool(I.kraw, I.ring + (size_t)ai * 8 * ID, pk, I.kst, L.idx_k_norm, dpos, T, hp.eps, hp.rope_base, hp.n_rot, st);
+    idx_pool(I.kraw, I.ring + (size_t)ai * 8 * ID, pk, I.kst, L.idx_k_norm, dpos, T, hp.eps, hp.rope_base, hp.n_rot,
+             I.max_T, I.d_pos_all, opt.max_ctx, hp.rope_sections, st);
     MARK("a_idxpool");
     if (kv_only) return;
     if (sparse) {
         mm(L.idx_q, I.mixed, I.qidx, T, hp.idx_heads * ID, st);
         idx_select(I.qidx, L.idx_q_norm, pk, I.kst, I.iscore, I.iscore_cap, nvmax, I.cells, I.ncell, dpos, graph ? -1 : pos0, T, hp.idx_heads,
-                   hp.idx_topk / hp.kpool, I.lmax, hp.eps, hp.rope_base, hp.n_rot, st);
+                   hp.idx_topk / hp.kpool, I.lmax, hp.eps, hp.rope_base, hp.n_rot, I.max_T, hp.rope_sections, st);
         MARK("a_select");
         // test: append the block selections (first cell of each block) of the calls from position SOLO_DUMP_FROM on to FILE.<layer>
         static const char* dump = getenv("SOLO_DUMP_CELLS");
@@ -1635,7 +1747,7 @@ void Model::attn_layer(const Layer& L, int T, int pos0, bool sparse, bool graph,
     if (sparse && kv.lo > 0)
         kv_attend(kv, ai, T, pos0, dpos);
     else
-        qsa_attend(I.qatt, kv, I.att_o, I.part, pos0, dpos, T, hp.n_head, hp.n_kv, 1.0f / sqrtf((float)hp.head_dim), st,
+        qsa_attend(I.qatt, kv, I.att_o, I.part, pos0, dpos + 3 * I.max_T, T, hp.n_head, hp.n_kv, 1.0f / sqrtf((float)hp.head_dim), st,
                sparse ? I.cells : nullptr, sparse ? I.ncell : nullptr, I.lmax, graph ? Impl::GRAPH_NCH : 0);
     MARK("a_attend");
     gate_sigmoid_mul(I.att_o, I.qf, T, hp.n_head, hp.head_dim, st);
@@ -1765,10 +1877,17 @@ void Model::mtp_forward(const int* tokens, int T, int pos0, const float* h_dev, 
     const int E = hp.n_embd, HC = hp.hc * E;
     CK(cudaStreamSynchronize(st));
     for (int t = 0; t < T; ++t)
-        memcpy(I.h_rows + (size_t)t * E, I.embd + (size_t)tokens[t] * E * 2, E * 2);
-    *I.h_pos = pos0;
+        memcpy(I.h_rows + (size_t)t * E, I.embd + (size_t)real_tok(tokens[t]) * E * 2, E * 2);
+    fill_positions(pos0, T);  // the same positions as the main model's cells
+    // four separate blocks of max_ctx, not one contiguous run
+    for (int k = 0; k < 4; ++k)
+        CK(cudaMemcpyAsync(I.d_pos_all + (size_t)k * opt.max_ctx, I.h_pos_all + (size_t)k * opt.max_ctx,
+                           (size_t)(pos0 + T) * sizeof(int), cudaMemcpyHostToDevice, st));
     CK(cudaMemcpyAsync(I.d_rows, I.h_rows, (size_t)T * E * 2, cudaMemcpyHostToDevice, st));
-    CK(cudaMemcpyAsync(I.d_pos, I.h_pos, sizeof(int), cudaMemcpyHostToDevice, st));
+    // four separate blocks of max_T, not one contiguous run of 4*T
+    for (int k = 0; k < 4; ++k)
+        CK(cudaMemcpyAsync(I.d_pos + (size_t)k * I.max_T, I.h_pos + (size_t)k * I.max_T, (size_t)T * sizeof(int),
+                           cudaMemcpyHostToDevice, st));
     if (h_dev != I.mtp_hin)
         CK(cudaMemcpyAsync(I.mtp_hin, h_dev, (size_t)T * HC * 4, cudaMemcpyDeviceToDevice, st));
     const bool sparse = (pos0 + T) / hp.kpool > hp.idx_topk / hp.kpool && !g_dense_attn;

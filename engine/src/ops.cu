@@ -7,6 +7,7 @@
 #include "dequant.cuh"
 #include "dot.cuh"
 #include "util.h"
+#include "mrope.cuh"
 #include "q8l.cuh"
 #include "hctail.cuh"
 
@@ -606,11 +607,14 @@ __device__ void fwht_smem(float* v, int n, int tid) {
 // blocks: (t, 0..n_head-1) q, (t, n_head..+n_kv-1) k, (t, n_head+n_kv..) v. 256 threads, one value each.
 __global__ void k_qsa_prep(const float* __restrict__ qf, const float* __restrict__ kin, const float* __restrict__ vin,
                            const float* __restrict__ q_norm, const float* __restrict__ k_norm, float* __restrict__ q_out,
-                           KVView kv, const int* __restrict__ dpos, int n_head, int n_kv, float eps, float rope_base, int n_rot) {
+                           KVView kv, const int* __restrict__ dpos, int n_head, int n_kv, float eps, float rope_base, int n_rot,
+                           int max_T, int s0, int s1, int s2, int s3) {
     const int t = blockIdx.x;
     const int hh = blockIdx.y;
     const int d = threadIdx.x;
-    const int pos = *dpos + t;
+    // M-RoPE: the token's four positions (text-only they are equal, so this is the old single position)
+    const int sect[4] = {s0, s1, s2, s3};
+    const Pos4 pos{dpos[t], dpos[max_T + t], dpos[2 * max_T + t], dpos[3 * max_T + t]};
     __shared__ float buf[HD];
     const bool is_q = hh < n_head;
     const bool is_k = !is_q && hh < n_head + n_kv;
@@ -629,7 +633,7 @@ __global__ void k_qsa_prep(const float* __restrict__ qf, const float* __restrict
         if (d < n_rot) {
             const int i = d < half ? d : d - half;
             const float theta_scale = powf(rope_base, -2.0f / n_rot);
-            const float theta = (float)pos * powf(theta_scale, (float)i);
+            const float theta = (float)mrope_pos(pos, i, sect) * powf(theta_scale, (float)i);
             const float c = cosf(theta), s = sinf(theta);
             const float x0 = buf[i], x1 = buf[i + half];
             x = d < half ? x0 * c - x1 * s : x0 * s + x1 * c;
@@ -656,12 +660,12 @@ __global__ void k_qsa_prep(const float* __restrict__ qf, const float* __restrict
         const float amax = warp_max(fabsf(x));
         const float dd = amax / 127.0f;
         const float id = dd ? 1.0f / dd : 0.0f;
-        const int row = kv.ring > 0 ? pos % kv.ring : pos;
+        const int row = kv.ring > 0 ? pos.s % kv.ring : pos.s;
         block_q8_0* blk = (block_q8_0*)cache + ((size_t)row * n_kv + h) * (HD / 32) + d / 32;
         blk->qs[d % 32] = (int8_t)roundf(x * id);
         if ((d % 32) == 0) blk->d = __float2half(dd);
     } else {
-        ((half*)cache)[((size_t)pos * n_kv + h) * HD + d] = __float2half(x);
+        ((half*)cache)[((size_t)pos.s * n_kv + h) * HD + d] = __float2half(x);
     }
 }
 
@@ -2501,9 +2505,9 @@ void gdn_out_norm(const float* o, const float* z, int ldz, const float* w, float
 
 void qsa_prep(const float* qf, const float* kin, const float* vin, const float* q_norm, const float* k_norm,
               float* q_out, KVView kv, const int* dpos, int T, int n_head, int n_kv, float eps, float rope_base,
-              int n_rot, cudaStream_t st) {
+              int n_rot, int max_T, const int* sect, cudaStream_t st) {
     k_qsa_prep<<<dim3(T, n_head + 2 * n_kv), HD, 0, st>>>(qf, kin, vin, q_norm, k_norm, q_out, kv, dpos, n_head, n_kv,
-                                                          eps, rope_base, n_rot);
+                                                          eps, rope_base, n_rot, max_T, sect[0], sect[1], sect[2], sect[3]);
 }
 
 // part must hold T*n_head*nch*(HD+2) floats (64 MB plus one token's 64 chunks). pos0 (host) only sizes the grid;

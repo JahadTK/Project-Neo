@@ -1,0 +1,551 @@
+"""Project Neo's web page: the figures it shows, its settings and its restart (the page itself is in server/web).
+
+solo_server calls in here; nothing in here touches a request's answer.
+
+- Req: one request's life, as the page draws it: queued, image encoding, prompt reading, writing.
+- Monitor: the last 100 requests, an hour of timeline, one reading a second of the machine (telemetry.py) and of each card.
+- The HTTP side (handle_get / handle_post): /neo/stats, /neo/settings, /neo/restart, /neo/hardware, and the static page.
+
+The page and its files are public (they hold no data); everything under /neo/ needs the API key when one is set.
+"""
+import collections
+import hashlib
+import json
+import mimetypes
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+
+import telemetry
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+WEB = os.path.join(HERE, "web")
+sys.path.insert(0, os.path.join(ROOT, "setup"))
+try:
+    from neolib import conf  # the settings neo uses (neo.conf)
+except Exception:  # noqa: a server started from a tree without setup/
+    conf = None
+
+HISTORY = 100          # requests kept for the page's table
+TIMELINE_S = 3600      # the timeline's longest period
+SERIES_S = 3600        # one reading a second, for the graphs
+HARDWARE = "http://127.0.0.1:18089"  # neo_hardware.py, the root helper (sudo ./neo hardware enable)
+
+# settings the page can change without a restart; every other one restarts the server
+LIVE = {"reasoning", "api_key", "alias", "loop_guard", "loop_escalate", "image_fetch", "image_max_mb"}
+# settings the page offers (the rest stay with ./neo config)
+OFFERED = ("variant", "gpus", "context", "ngram", "images", "reasoning", "conversations_ram", "conversations_disk",
+           "conversations_folder", "host", "port", "api_key",
+           "draft_mtp", "draft_lookup", "loop_guard", "loop_escalate", "batch", "alias", "stop_grace", "ngram_warm",
+           "image_fetch", "image_max_mb", "image_cache_mb", "image_max_tokens", "image_threads",
+           "model", "ngram_file", "projector_file", "extra_args")
+LIVE.add("service")  # ./neo service on|off: start with the computer
+
+
+def phys(gpu):
+    """The card's number as nvidia-smi shows it: a process given CUDA_VISIBLE_DEVICES=2 calls that card 0."""
+    vis = [x.strip() for x in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",") if x.strip()]
+    try:
+        return int(vis[gpu]) if vis and all(x.isdigit() for x in vis) else gpu
+    except (IndexError, TypeError):
+        return gpu
+
+
+def short(key):
+    """A conversation's name on the page: four hex digits of its key."""
+    return hashlib.sha1((key or "").encode()).hexdigest()[:4]
+
+
+class Req:
+    __slots__ = ("id", "conv", "card", "gpu", "t_queued", "t_start", "t_read", "t_end", "n_prompt", "computed", "n_gen",
+                 "encode_ms", "images", "images_encoded", "finish", "error", "drafted", "accepted", "phase")
+
+    def __init__(self, rid, conv, n_prompt, images):
+        self.id, self.conv, self.n_prompt, self.images = rid, conv, n_prompt, images
+        self.card = self.gpu = None
+        self.t_queued = time.time()
+        self.t_start = self.t_read = self.t_end = None
+        self.computed = self.n_gen = self.drafted = self.accepted = 0
+        self.encode_ms = 0.0
+        self.images_encoded = 0
+        self.finish = self.error = None
+        self.phase = "queued"
+
+    # called by solo_server.generate
+    def reading(self, worker):
+        if worker is not None:
+            self.card, self.gpu = worker.index, phys(worker.gpu)
+        self.t_start = time.time()
+        self.phase = "reading"
+
+    def writing(self, computed, encode_ms, encoded):
+        self.t_read = time.time()
+        self.computed, self.encode_ms, self.images_encoded = computed, encode_ms, encoded
+        self.phase = "writing"
+
+    def done(self, r=None, error=None):
+        self.t_end = time.time()
+        self.phase = "done"
+        if r:
+            t = r["timings"]
+            self.n_gen, self.finish = r["n_gen"], r["finish"]
+            self.drafted, self.accepted = t.get("draft_n", 0), t.get("draft_n_accepted", 0)
+        if error:
+            self.error = str(error)[:200]
+
+    def rate(self):
+        """Writing speed: tokens after the first over the time writing (the same rule as timings)."""
+        if self.t_read is None:
+            return None
+        end = self.t_end or time.time()
+        return max(self.n_gen - 1, 0) / max(end - self.t_read, 1e-6) if self.n_gen > 1 else None
+
+    def row(self):
+        read_s = (self.t_read - self.t_start) if self.t_read and self.t_start else None
+        pure = max(read_s - self.encode_ms / 1e3, 1e-3) if read_s is not None else None  # reading, image encoding left out
+        return {"id": self.id, "conv": self.conv, "card": self.gpu, "time": self.t_queued, "phase": self.phase,
+                "waited": (self.t_start - self.t_queued) if self.t_start else None,
+                "prompt": self.n_prompt, "read": self.computed, "read_s": read_s,
+                "read_rate": self.computed / pure if pure and self.computed else None,
+                "written": self.n_gen, "write_rate": self.rate(), "finish": self.finish, "error": self.error,
+                "images": self.images, "images_encoded": self.images_encoded, "encode_ms": round(self.encode_ms),
+                "drafted": self.drafted, "accepted": self.accepted,
+                "total_s": (self.t_end or time.time()) - self.t_queued}
+
+
+class Monitor:
+    def __init__(self, server):
+        """server: the solo_server module (POOL, ARGS, VISION and friends are read from it as they change)."""
+        self.s = server
+        self.t0 = time.time()
+        self.lock = threading.Lock()
+        self.reqs = collections.deque(maxlen=HISTORY)
+        self.live = {}                                   # request id -> Req, while it runs
+        self.segments = collections.deque(maxlen=20000)  # (conv, gpu, kind, t0, t1) for the timeline
+        self.last_end = {}                               # conv -> (gpu, time its last request ended)
+        self.series = collections.deque(maxlen=SERIES_S)
+        self.tel = None
+        self.last = {}
+        self.restarting = None
+        self.n = 0
+        threading.Thread(target=self._sample_loop, daemon=True, name="monitor").start()
+
+    # ---- requests ------------------------------------------------------------------------------------
+    def begin(self, key, n_prompt, images=0):
+        with self.lock:
+            self.n += 1
+            r = Req(self.n, short(key), n_prompt, images)
+            self.live[r.id] = r
+        return r
+
+    def end(self, r, result=None, error=None):
+        r.done(result, error)
+        with self.lock:
+            self.live.pop(r.id, None)
+            self.reqs.append(r)
+            if r.t_start and r.gpu is not None:
+                if r.images_encoded and r.encode_ms:
+                    enc_end = r.t_start + r.encode_ms / 1e3
+                    self.segments.append((r.conv, r.gpu, "encode", r.t_start, min(enc_end, r.t_read or r.t_end)))
+                    read_from = min(enc_end, r.t_read or r.t_end)
+                else:
+                    read_from = r.t_start
+                if r.t_read:
+                    self.segments.append((r.conv, r.gpu, "read", read_from, r.t_read))
+                    self.segments.append((r.conv, r.gpu, "write", r.t_read, r.t_end))
+                else:
+                    self.segments.append((r.conv, r.gpu, "read", read_from, r.t_end))
+                self.last_end[r.conv] = (r.gpu, r.t_end)
+
+    # ---- readings ------------------------------------------------------------------------------------
+    def _sample_loop(self):
+        try:
+            self.tel = telemetry.Telemetry()
+        except Exception as e:  # noqa: the page still works without hardware readings
+            sys.stderr.write(f"monitor: no hardware readings: {e}\n")
+        self.drives = {}
+        while True:
+            try:
+                self._sample()
+            except Exception as e:  # noqa
+                sys.stderr.write(f"monitor: {e}\n")
+            time.sleep(1.0)
+
+    def _sample(self):
+        h = self.tel.sample() if self.tel else {}
+        with self.lock:
+            live = list(self.live.values())
+        cards = {}
+        for r in live:
+            if r.phase == "writing" and r.gpu is not None:
+                cards[r.gpu] = (cards.get(r.gpu) or 0) + (r.rate() or 0)
+        mine = {phys(w.gpu) for w in (self.s.POOL.workers if self.s.POOL else [])}
+        gw = {g["index"]: g.get("power") for g in h.get("gpus") or [] if g.get("power") is not None}
+        point = {"t": time.time(), "cpu": h.get("cpu"), "ram": h.get("ram_used"), "write": sum(cards.values()),
+                 "cards": cards, "gpus": {g["index"]: g.get("util") for g in h.get("gpus") or []},
+                 # watts: every card, Neo's cards, the processor package (None when its energy counter is not readable)
+                 "power": {"cards": sum(gw.values()), "neo": sum(v for i, v in gw.items() if i in mine), "cpu": h.get("cpu_power"),
+                           "each": gw},
+                 "disks": {d: (v["read_mb"], v["write_mb"]) for d, v in (h.get("disks") or {}).items()}}
+        self.series.append(point)
+        self.last = h
+
+    def energy(self):
+        """Over the last minute: watts on average, tokens written, and tokens per watt-hour of Neo's cards and the processor."""
+        with self.lock:
+            pts = [p for p in self.series if p["t"] >= time.time() - 60 and p.get("power")]
+        if len(pts) < 2:
+            return None
+        watts = [p["power"]["neo"] + (p["power"]["cpu"] or 0) for p in pts]
+        tok = sum(p["write"] for p in pts)  # one reading a second: tokens a second, added up
+        wh = sum(watts) / 3600
+        return {"watts": sum(watts) / len(watts), "tokens": tok, "tok_per_wh": tok / wh if wh > 0 and tok > 0 else None,
+                "since": self.t0}
+
+    def log(self, n):
+        """The server's log, the last n lines (./neo logs)."""
+        path = os.path.join(conf.STATE, "server.log") if conf else None
+        if not path or not os.path.exists(path):
+            return {"lines": [], "path": None}
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - 400_000))
+            lines = f.read().decode("utf-8", "replace").splitlines()[-n:]
+        return {"lines": lines, "path": path}
+
+    # ---- the page's figures --------------------------------------------------------------------------
+    def stats(self, query):
+        s = self.s
+        now = time.time()
+        window = min(max(int(query.get("window", 10)), 1), 60) * 60
+        nreq = min(max(int(query.get("requests", 8)), 1), HISTORY)
+        graph_s = min(max(int(query.get("graph", 120)), 30), SERIES_S)
+        h = self.last or {}
+        with self.lock:
+            live = sorted(self.live.values(), key=lambda r: r.t_queued)
+            done = list(self.reqs)
+            segs = [x for x in self.segments if x[4] >= now - window]
+            last_end = dict(self.last_end)
+            series = [p for p in self.series if p["t"] >= now - graph_s]
+        pool = s.POOL
+        ready = s.ready() if hasattr(s, "ready") else True
+        cards = []
+        gpus_tel = {g["index"]: g for g in h.get("gpus") or []}
+        homes = {}
+        if pool is not None:
+            with pool.cv:
+                for key, w in getattr(pool, "home", {}).items():
+                    gi = phys(pool.workers[w].gpu) if isinstance(w, int) else phys(w.gpu)
+                    homes.setdefault(gi, set()).add(short(key))
+        parked_total = {"ram": 0, "ram_bytes": 0, "ram_budget": 0}
+        stored = None
+        for w in (pool.workers if pool is not None else []):
+            e = w.engine
+            g = phys(w.gpu)
+            run = next((r for r in live if r.gpu == g and r.phase in ("reading", "writing")), None)
+            park = e.parked() if (e is not None and ready) else {}
+            if park:
+                parked_total["ram"] += park.get("parked", 0)
+                parked_total["ram_bytes"] = max(parked_total["ram_bytes"], park.get("bytes_used", 0))  # one shared store
+                parked_total["ram_budget"] = max(parked_total["ram_budget"], park.get("bytes_budget", 0))
+            if stored is None and e is not None and ready:
+                stored = e.stored()
+            last = max((r for r in done if r.gpu == g), key=lambda r: r.t_end, default=None)
+            cards.append({
+                "gpu": g, "busy": w.busy, "served": w.served,
+                "phase": run.phase if run else "idle", "conv": run.conv if run else None,
+                "context": (run.n_prompt + run.n_gen) if run else None, "n_ctx": e.n_ctx if e is not None else None,
+                "rate": run.rate() if run and run.phase == "writing" else None,
+                "read_progress": (e.progress() if run and run.phase == "reading" and e is not None else None),
+                "parked_here": park.get("parked", 0) if park else 0,
+                "last_conv": last.conv if last else None, "last_end": last.t_end if last else None,
+                "hw": gpus_tel.get(g),
+            })
+        # totals: writing summed now; prompt reading over the requests read in the last minute; drafting over the window
+        writing = sum(c["rate"] or 0 for c in cards)
+        recent = [r for r in done if r.t_read and r.t_read >= now - 60 and r.computed]
+        read_tok = sum(r.computed for r in recent)
+        read_s = sum(max(r.t_read - r.t_start - r.encode_ms / 1e3, 1e-3) for r in recent)
+        win = [r for r in done if r.t_end >= now - window]
+        drafted = sum(r.drafted for r in win)
+        accepted = sum(r.accepted for r in win)
+        # the timeline: each conversation's segments, and the time it sat parked since its last request
+        rows = {c["gpu"]: [] for c in cards}
+        for conv, gpu, kind, a, b in segs:
+            rows.setdefault(gpu, []).append([kind, max(a, now - window), b, conv])
+        for r in live:
+            if r.t_start and r.gpu is not None:
+                kind = "read" if r.phase == "reading" else "write"
+                rows.setdefault(r.gpu, []).append([kind, max(r.t_read or r.t_start, now - window), now, r.conv])
+        timeline = [{"gpu": g, "segments": v} for g, v in sorted(rows.items())]
+        out = {
+            "now": now, "up": now - self.t0, "ready": ready,
+            "server": self.server_info(),
+            "restarting": self.restarting,
+            "totals": {"writing": writing, "reading": read_tok / read_s if read_s > 0 else None,
+                       "draft": accepted / drafted if drafted else None, "drafted": drafted,
+                       "parked_ram": parked_total, "stored": stored},
+            "queue": [{"conv": r.conv, "waiting_s": now - r.t_queued, "images": r.images} for r in live if r.phase == "queued"],
+            "cards": cards,
+            "system": self.system(h, stored),
+            "series": [{"t": p["t"], "cpu": p["cpu"], "ram": p["ram"], "write": p["write"],
+                        "cards": p["cards"], "disks": p["disks"], "power": p.get("power")} for p in series],
+            "energy": self.energy(),
+            "requests": [r.row() for r in reversed(live)] + [r.row() for r in reversed(done)][:max(0, nreq - len(live))],
+            "requests_kept": len(done),
+            "timeline": timeline[:16], "window": window,
+            "warnings": self.warnings(h, cards, stored),
+            "other_cards": [self.other_card(g) for i, g in sorted(gpus_tel.items()) if i not in {c["gpu"] for c in cards}],
+        }
+        return out
+
+    def server_info(self):
+        s = self.s
+        a = s.ARGS
+        c = conf.load(quiet=True) if conf else None
+        version = conf.version() if conf else "?"
+        model = os.path.basename(getattr(a, "model", "") or "")
+        variant = (c or {}).get("variant") or ("swift" if "Swift" in model else "ista")
+        return {"version": version, "variant": variant, "model": model,
+                "context": s.POOL.workers[0].engine.n_ctx if s.POOL and s.POOL.workers and s.POOL.workers[0].engine else None,
+                "gpus": [phys(w.gpu) for w in s.POOL.workers] if s.POOL else [], "images": getattr(s, "VISION", None) is not None,
+                "host": getattr(a, "host", None), "port": getattr(a, "port", None), "key": bool(getattr(a, "api_key", None)),
+                "managed": self.managed(), "hardware": self.hardware_ok()}
+
+    def system(self, h, stored):
+        c = conf.load(quiet=True) if conf else None
+        drives = []
+        seen = set()
+        places = []
+        if c:
+            model = c.get("model") or ""
+            places.append(("Models", os.path.dirname(model) if model else None))
+            folder = c.get("conversations_folder") or os.path.join(conf.STATE, "conversations")
+            places.append(("Stored conversations", folder if float(c.get("conversations_disk") or 0) > 0 else None))
+        disks = h.get("disks") or {}
+        for label, path in places:
+            if not path:
+                continue
+            probe = path
+            while probe and not os.path.exists(probe):
+                probe = os.path.dirname(probe)
+            if not probe:
+                continue
+            try:
+                u = shutil.disk_usage(probe)
+            except OSError:
+                continue
+            dev = telemetry.disk_of(probe)
+            d = {"label": label, "path": path, "disk": dev, "total": u.total, "used": u.used, "free": u.free,
+                 "read_mb": (disks.get(dev) or {}).get("read_mb"), "write_mb": (disks.get(dev) or {}).get("write_mb"),
+                 "shared": dev in seen}
+            if label == "Stored conversations" and stored:
+                d["stored_bytes"], d["stored_limit"], d["stored"] = stored["bytes"], stored["bytes_limit"], stored["stored"]
+            seen.add(dev)
+            drives.append(d)
+        return {"cpu": h.get("cpu"), "cpu_temp": h.get("cpu_temp"), "cpu_power": h.get("cpu_power"),
+                "cpu_detail": h.get("cpu_detail"), "static": self.tel.static if self.tel else {},
+                "ram_used": h.get("ram_used"), "ram_total": h.get("ram_total"),
+                "swap_used": h.get("swap_used"), "swap_total": h.get("swap_total"),
+                "disk_read_mb": h.get("disk_read_mb"), "disk_write_mb": h.get("disk_write_mb"), "drives": drives,
+                "disks": disks}
+
+    @staticmethod
+    def other_card(g):
+        """A card Neo does not use: what is on it, and whether the model could go there."""
+        free = (g.get("mem_total") or 0) - (g.get("mem_used") or 0)
+        p100 = "P100" in (g.get("name") or "")
+        return {"gpu": g["index"], "hw": g, "p100": p100,
+                "loadable": p100 and free > 15 * 2 ** 30 and (g.get("util") or 0) < 5}
+
+    def warnings(self, h, cards, stored):
+        """[{id, text}]: the id stays the same while the warning means the same thing, so the page can hide it for good."""
+        out = []
+        for c in cards:
+            g = c.get("hw") or {}
+            if g.get("temp") and g.get("temp_slowdown") and g["temp"] >= g["temp_slowdown"] - 5:
+                out.append({"id": f"hot-{c['gpu']}", "text": f"Card {c['gpu']} is at {g['temp']} °C, near its slowdown point ({g['temp_slowdown']} °C)."})
+            if g.get("reasons") and any("thermal" in x or "hardware slowdown" in x for x in g["reasons"]):
+                out.append({"id": f"slow-{c['gpu']}", "text": f"Card {c['gpu']} is slowed down: {', '.join(g['reasons'])}."})
+        if h.get("ram_total") and h.get("ram_used") and h["ram_used"] > 0.95 * h["ram_total"]:
+            out.append({"id": "ram", "text": "Memory is nearly full; parked conversations may be dropped."})
+        if h.get("swap_used") and h["swap_used"] > 1 << 30:
+            out.append({"id": "swap", "text": f"{h['swap_used'] / 2 ** 30:.1f} GB of swap is in use, which slows the n-gram table down."})
+        if stored and stored.get("bytes_limit") and stored["bytes"] > 0.95 * stored["bytes_limit"]:
+            out.append({"id": "storage", "text": "The drive space for stored conversations is nearly used up; the oldest are dropped first."})
+        if self.s.ARGS and getattr(self.s.ARGS, "host", "") not in ("127.0.0.1", "localhost", "::1") and not self.s.ARGS.api_key:
+            out.append({"id": "open", "text": "The server answers the whole network without an API key."})
+        return out
+
+    # ---- settings and restart -----------------------------------------------------------------------
+    def managed(self):
+        """True when ./neo started this process, so the page can restart it."""
+        if conf is None:
+            return False
+        st = conf.state("server") or {}
+        ws = st.get("workers", []) if isinstance(st, dict) else st
+        return any(isinstance(w, dict) and int(w.get("pid", -1)) == os.getpid() for w in ws)
+
+    def settings(self):
+        if conf is None:
+            return {"error": "This server was not set up by ./neo, so its settings are not here."}
+        c = conf.load(quiet=True) or {}
+        vals = {k: c.get(k, conf.KEYS[k][0]) for k in OFFERED}
+        vals["api_key"] = "set" if c.get("api_key") else ""
+        try:
+            from neolib import proc
+            vals["service"] = "on" if proc.service_enabled() else "off"
+        except Exception:  # noqa
+            vals["service"] = None
+        cards = []
+        try:
+            r = subprocess.run(["nvidia-smi", "--query-gpu=index,name,memory.total,pcie.link.width.max",
+                                "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=10)
+            for line in r.stdout.strip().splitlines():
+                i, n, m, wdt = [x.strip() for x in line.split(",")]
+                cards.append({"index": int(i), "name": n, "mib": int(m), "width": wdt})
+        except Exception:  # noqa
+            pass
+        return {"values": vals, "help": {k: conf.KEYS[k][1] for k in OFFERED}, "live": sorted(LIVE),
+                "managed": self.managed(), "cards": cards, "hardware": self.hardware_ok()}
+
+    def change(self, changes):
+        """Saves each change through ./neo config (its checks and downloads); live ones also take effect now."""
+        results = {}
+        neo = os.path.join(ROOT, "neo")
+        for k, v in changes.items():
+            if k == "service":
+                r = subprocess.run([neo, "service", "on" if str(v) == "on" else "off"], cwd=ROOT, capture_output=True, text=True,
+                                   timeout=120, stdin=subprocess.DEVNULL)
+                results[k] = {"ok": r.returncode == 0, "message": (r.stdout + r.stderr).strip()[-600:]}
+                continue
+            if k not in OFFERED:
+                results[k] = {"ok": False, "error": f"The page does not change {k}."}
+                continue
+            r = subprocess.run([neo, "config", k, str(v)], cwd=ROOT, capture_output=True, text=True, timeout=3600,
+                               stdin=subprocess.DEVNULL, env=dict(os.environ, NEO_YES="1"))
+            text = (r.stdout + r.stderr).strip()
+            ok = r.returncode == 0
+            results[k] = {"ok": ok, "message": text[-600:]}
+            if ok and k == "api_key":
+                self.s.ARGS.api_key = str(v) or None
+            if ok and k == "reasoning":
+                self.s.ARGS.reasoning_effort = str(v)
+            if ok and k in ("alias", "loop_guard", "loop_escalate"):  # read by every request
+                c = conf.load(quiet=True) or {}
+                setattr(self.s.ARGS, k, int(c[k]) if k == "loop_escalate" else c[k])
+            if ok and k in ("image_fetch", "image_max_mb") and getattr(self.s, "IMAGE_OPT", None) is not None:
+                c = conf.load(quiet=True) or {}
+                if k == "image_fetch":
+                    self.s.IMAGE_OPT.fetch = c[k] == "on"
+                else:
+                    self.s.IMAGE_OPT.max_bytes = int(float(c[k]) * (1 << 20))
+        return results
+
+    def restart_plan(self):
+        """What a restart would stop and what it could keep: the page's question."""
+        s = self.s
+        with self.lock:
+            running = [r for r in self.live.values() if r.phase in ("reading", "writing")]
+            queued = [r for r in self.live.values() if r.phase == "queued"]
+        parked, small, stored = 0, 0, None
+        for w in (s.POOL.workers if s.POOL else []):
+            if w.engine is None:
+                continue
+            for x in (w.engine.parked_list() if hasattr(w.engine, "parked_list") else []):
+                parked += 1
+                small += x["tokens"] < 2048
+            if stored is None:
+                stored = w.engine.stored()
+        if not parked:
+            ram = sum((w.engine.parked() or {}).get("parked", 0) for w in s.POOL.workers if w.engine is not None) if s.POOL else 0
+            parked = ram
+        return {"running": len(running), "queued": len(queued), "parked_ram": parked, "too_small": small,
+                "storage": bool(stored), "can_attach": hasattr(s, "storage_on"), "managed": self.managed()}
+
+    def restart(self, when, keep, attach_gb=None):
+        s = self.s
+        if not self.managed():
+            return 409, {"error": "This server was not started by ./neo, so the page cannot restart it."}
+        if self.restarting:
+            return 409, {"error": "A restart is already on its way."}
+        folder = None
+        if keep and attach_gb and hasattr(s, "storage_on"):
+            # storage on for this restart and after it: saved like any setting, switched on in this process before it ends
+            r = self.change({"conversations_disk": str(float(attach_gb))})["conversations_disk"]
+            if not r["ok"]:
+                return 400, {"error": r["message"]}
+            c = conf.load(quiet=True) or {}
+            folder = c.get("conversations_folder") or os.path.join(conf.STATE, "conversations")
+        self.restarting = {"when": when, "keep": bool(keep), "since": time.time()}
+        s.KEEP_CONVERSATIONS = bool(keep)
+
+        def run():
+            if when == "now":
+                for w in s.POOL.workers:
+                    if w.engine is not None:
+                        w.engine.cancel(True)
+            s.POOL.drain(3600 if when == "after" else 30)
+            if folder:
+                try:
+                    os.makedirs(folder, exist_ok=True)
+                    s.storage_on(folder, float(attach_gb))
+                except Exception as e:  # noqa: the restart goes ahead; the conversations are read again
+                    sys.stderr.write(f"monitor: storage could not be switched on before the restart: {e}\n")
+            # ./neo restart stops this process (it stores the conversations on its way out) and starts the new one. Under
+            # the systemd service it must run outside the service, or stopping the service would end it too.
+            cmd = [os.path.join(ROOT, "neo"), "restart"]
+            if os.environ.get("INVOCATION_ID") and shutil.which("systemd-run"):
+                cmd = ["systemd-run", "--user", "--collect", "--quiet", "--property=KillMode=process", f"--working-directory={ROOT}", *cmd]
+            subprocess.Popen(cmd, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+        threading.Thread(target=run, daemon=True).start()
+        return 200, {"ok": True}
+
+    # ---- the hardware helper -------------------------------------------------------------------------
+    def hardware_ok(self):
+        try:
+            with urllib.request.urlopen(HARDWARE + "/state", timeout=0.5) as r:
+                return r.status == 200
+        except Exception:  # noqa
+            return False
+
+    def hardware(self, method, path, body=None):
+        req = urllib.request.Request(HARDWARE + path, data=json.dumps(body).encode() if body is not None else None,
+                                     method=method, headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status, json.loads(r.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            try:
+                return e.code, json.loads(e.read() or b"{}")
+            except ValueError:
+                return e.code, {"error": str(e)}
+        except Exception as e:  # noqa
+            return 503, {"error": f"The hardware helper is not running ({e}). Turn it on with:  sudo ./neo hardware enable"}
+
+
+def static(handler, path):
+    """The page's own files: GET / and /web/... (no data, so no key)."""
+    name = "index.html" if path in ("", "/") else path[len("/web/"):]
+    full = os.path.realpath(os.path.join(WEB, name))
+    if not full.startswith(os.path.realpath(WEB) + os.sep) or not os.path.isfile(full):
+        return False
+    with open(full, "rb") as f:
+        data = f.read()
+    handler.send_response(200)
+    handler.send_header("Content-Type", (mimetypes.guess_type(full)[0] or "application/octet-stream") +
+                        ("; charset=utf-8" if full.endswith((".html", ".js", ".css", ".svg")) else ""))
+    handler.send_header("Content-Length", str(len(data)))
+    handler.send_header("Cache-Control", "no-cache")
+    handler.send_header("X-Content-Type-Options", "nosniff")
+    handler.send_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:")
+    handler.end_headers()
+    handler.wfile.write(data)
+    return True

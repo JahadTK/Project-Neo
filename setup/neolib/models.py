@@ -20,6 +20,12 @@ NGRAM_SIZE = 40960917696
 NGRAM_SHA = "7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49"
 NGRAM_REPO = "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF"
 NGRAM_REV = "5ad37d0645bfce69cab202c1077fad1243e25bed"
+# The image projector (image input, optional): the vision tower as released, BF16, the same file for every variant. It comes
+# from the release that carries the n-gram table, at the same pinned revision.
+PROJECTOR = "mmproj-Qwen4-35B-A3B-BF16.gguf"
+PROJECTOR_SIZE = 902822048
+PROJECTOR_SHA = "93d26db1c905ea7fe0635cd85ff7622c477b94dc5d6fbe3f9926a14ad123d69a"
+PROJECTOR_RAM = 2e9  # bytes of memory the loaded encoder takes (its weights widened to fp32)
 
 
 class Variant:
@@ -42,7 +48,7 @@ class Variant:
 
     def url(self, name):
         """Where to download one of its files from."""
-        repo, rev = (NGRAM_REPO, NGRAM_REV) if name == NGRAM else (self.repo, self.rev)
+        repo, rev = (NGRAM_REPO, NGRAM_REV) if name in (NGRAM, PROJECTOR) else (self.repo, self.rev)
         return f"{os.environ.get('HF_ENDPOINT') or 'https://huggingface.co'}/{repo}/resolve/{rev}/{name}"
 
 
@@ -66,9 +72,9 @@ DEFAULT = "ista"
 REPO, REV = VARIANTS[DEFAULT].repo, VARIANTS[DEFAULT].rev
 SPLIT1, SPLIT2 = VARIANTS[DEFAULT].model, VARIANTS[DEFAULT].split2
 BOTH = (SPLIT1, NGRAM)
-SIZE = {n: s for v in VARIANTS.values() for n, s in v.size.items()}
-SHA = {n: s for v in VARIANTS.values() for n, s in v.sha.items()}
-NAME = {v.model: v.label for v in VARIANTS.values()} | {NGRAM: "the n-gram table"}
+SIZE = {n: s for v in VARIANTS.values() for n, s in v.size.items()} | {PROJECTOR: PROJECTOR_SIZE}
+SHA = {n: s for v in VARIANTS.values() for n, s in v.sha.items()} | {PROJECTOR: PROJECTOR_SHA}
+NAME = {v.model: v.label for v in VARIANTS.values()} | {NGRAM: "the n-gram table", PROJECTOR: "the image projector"}
 SPLIT2_NAMES = {v.split2 for v in VARIANTS.values()}
 # file name on disk: which file it is (split 2 of any variant is the n-gram table)
 FOUND_AS = {**{v.model: v.model for v in VARIANTS.values()}, **{v.split2: NGRAM for v in VARIANTS.values()}, BARE: NGRAM}
@@ -176,13 +182,72 @@ def table_place(c, available=None):
     """('ram' or 'drive', why) for the setting ngram = auto, ram or drive."""
     if available is None:
         available = S.ram()[1]
-    fits = available >= TABLE + SPARE
+    fits = available >= TABLE + SPARE + (PROJECTOR_RAM if c.get("images") == "on" else 0)
     if c["ngram"] == "auto":
         return ("ram", f"it fits: {mem(available)} of memory are free") if fits else (
             "drive", f"{mem(available)} of memory are free, and keeping it there needs about {mem(TABLE + SPARE)}")
     if c["ngram"] == "ram" and not fits:
         return "ram", f"as set; but only {mem(available)} of memory are free, so much of it is read from the drive anyway, and less well than with 'drive'"
     return c["ngram"], "as set in neo.conf"
+
+
+# ---- image input -----------------------------------------------------------------------------------------------------
+
+def projector_places(c, looked=None):
+    """Where the projector may be: the setting, beside the model, beside the n-gram table, and the folders a quick look finds."""
+    out = [c["projector_file"]] if c.get("projector_file") else []
+    if c.get("model"):
+        t = files(c).get(NGRAM)
+        out += [os.path.dirname(c["model"])] + ([os.path.dirname(t), os.path.dirname(os.path.realpath(t))] if t else [])
+    out += [e["dir"] for e in looked or []]
+    out = [p if p.endswith(".gguf") else os.path.join(p, PROJECTOR) for p in out]
+    return list(dict.fromkeys(out))
+
+
+def projector(c):
+    """The projector's path if images are on and it is there (size right), else None."""
+    if (c or {}).get("images") != "on":
+        return None
+    return next((p for p in projector_places(c) if good(p, PROJECTOR)), None)
+
+
+def images_line(c):
+    """Image input in a few words, for status and doctor."""
+    if c.get("images") != "on":
+        return "off (./neo config images on: 0.9 GB download, about 2 GB of memory)"
+    p = projector(c)
+    if not p:
+        return "on, but the image projector is missing (./neo config images on gets it)"
+    return f"on, PNG and JPEG ({conf.tilde(p)}" + ("" if verified(p, PROJECTOR) else ", contents not checked yet") + ")"
+
+
+def images_on(c, check=True, scripted=False):
+    """The settings with image input on: the projector found (in the usual places) or downloaded beside the model, and
+    checked. Raises Stop with what to do if it cannot be had."""
+    c = dict(c, images="on")
+    if not c.get("model"):
+        raise Stop("The model is not set up yet, and the projector goes beside it.", "Set it up:  ./neo setup")
+    got = projector(c) or next((p for p in projector_places(c, look(c)) if good(p, PROJECTOR)), None)
+    if not got:
+        here = os.path.dirname(c["model"])
+        dest = os.path.join(here, PROJECTOR)
+        need = SIZE[PROJECTOR] - (os.path.getsize(dest + ".part") if os.path.exists(dest + ".part") else 0)
+        if S.drive(here)["free"] < need + MARGIN:
+            raise Stop(f"The image projector needs {ui.size(need)} and {conf.tilde(here)} has {ui.size(S.drive(here)['free'])} free.",
+                       "Free some room there, then ./neo config images on again")
+        if not os.access(here, os.W_OK):
+            raise Stop(f"You cannot write to {conf.tilde(here)}, where the projector would go beside the model.",
+                       f"Download {PROJECTOR} yourself and set:  ./neo config projector_file FILE")
+        if NO_DOWNLOAD or not ui.yes(f"Download the image projector ({ui.size(need)}, from Hugging Face, {NGRAM_REPO}) to {conf.tilde(here)}?",
+                                     True, scripted=scripted):
+            raise Stop("The image projector was not downloaded; image input stays off.",
+                       ["To download it:  ./neo config images on  (in a terminal), or  ./neo setup --images on",
+                        "If it is already somewhere:  ./neo config projector_file FILE, then ./neo config images on"])
+        got = carry_out({"have": {}, "get": {PROJECTOR: dest}}, check=check, v=variant_of(c), names=(PROJECTOR,))[PROJECTOR]
+    elif check:
+        verify(got, PROJECTOR)
+    c["projector_file"] = "" if os.path.dirname(got) == os.path.dirname(c["model"]) else got
+    return c
 
 
 def table_line(c):
@@ -555,8 +620,9 @@ def verify(path, name):
     remember(path, name)
 
 
-def carry_out(plan, check=True, v=None):
-    """Downloads what the plan says, checks both files, and returns {name: path}."""
+def carry_out(plan, check=True, v=None, names=None):
+    """Downloads what the plan says, checks the files (names: which; default the variant's two, and the projector if the plan
+    has it), and returns {name: path}."""
     v = v or VARIANTS[DEFAULT]
     have = dict(plan["have"])
     for n, p in plan["get"].items():
@@ -577,7 +643,7 @@ def carry_out(plan, check=True, v=None):
             local = os.path.join(os.path.dirname(have[v.model]), NGRAM)
             near = os.path.exists(local) and os.path.samefile(have[NGRAM], local)
             os.symlink(NGRAM if near else os.path.realpath(have[NGRAM]), beside)
-    for n in v.files():
+    for n in names or (*v.files(), *([PROJECTOR] if PROJECTOR in have else [])):
         if check:
             verify(have[n], n)
     return have

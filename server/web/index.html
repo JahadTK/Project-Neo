@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Project Neo</title>
+<link rel="icon" id="favicon" href="data:,">
+<link rel="stylesheet" href="/web/neo.css">
+<script defer src="/web/neo.js"></script>
+<script defer src="/web/settings.js"></script>
+</head>
+<body>
+<main>
+  <!-- the key page: shown when the server asks for its API key -->
+  <section id="gate" class="gate" hidden>
+    <form class="box" id="gate-form">
+      <h2>Project Neo</h2>
+      <p class="muted">This server needs its API key.</p>
+      <input type="password" id="gate-key" placeholder="API key" autocomplete="current-password" aria-label="API key">
+      <label class="muted small" style="display:flex;gap:6px;align-items:center;justify-content:center;margin-bottom:12px">
+        <input type="checkbox" id="gate-remember"> Remember it on this device</label>
+      <button class="btn primary" type="submit">Open</button>
+      <p class="muted small" id="gate-msg">./neo config api_key shows or sets it on the server.</p>
+    </form>
+  </section>
+
+  <div id="app" hidden>
+    <div class="top">
+      <div style="display:flex;align-items:center;flex-wrap:wrap;gap:6px">
+        <span class="brand">Project Neo</span>
+        <nav class="tabs" role="tablist">
+          <button class="tab" role="tab" data-tab="monitor" aria-selected="true">Monitor</button>
+          <button class="tab" role="tab" data-tab="hardware" id="tab-hardware">Hardware</button>
+          <button class="tab" role="tab" data-tab="advanced">Advanced</button>
+        </nav>
+      </div>
+      <div class="muted" id="status-line"></div>
+    </div>
+    <div id="banner"></div>
+
+    <!-- ======================= Monitor ======================= -->
+    <section id="view-monitor">
+      <div class="warnings" id="warnings"></div>
+      <div class="grid g4">
+        <div class="box"><h3>Writing, summed<span class="info" tabindex="0">i<span class="tip">Tokens a second being written now, added up over all cards. Prompt reading is not counted.</span></span></h3>
+          <div class="big w" id="t-writing">–</div><div class="muted" id="t-writing-sub"></div></div>
+        <div class="box"><h3>Prompt reading<span class="info" tabindex="0">i<span class="tip">How fast prompts were read over the last minute.</span></span></h3>
+          <div class="big r" id="t-reading">–</div><div class="muted" id="t-reading-sub"></div></div>
+        <div class="box"><h3>Draft accepted<span class="info" tabindex="0">i<span class="tip">How many drafted tokens the model kept. Drafting speeds up writing without changing answers.</span></span></h3>
+          <div class="big" id="t-draft">–</div><div class="muted" id="t-draft-sub"></div></div>
+        <div class="box"><h3>Parked<span class="info" tabindex="0">i<span class="tip">Conversations set aside between turns, so they continue without being read again.</span></span></h3>
+          <div class="big" id="t-parked">–</div><div class="muted" id="t-parked-sub"></div></div>
+      </div>
+      <div class="grid g4 sysrow">
+        <div class="box click" tabindex="0" data-pop="cpu"><h3>Processor<span class="info" tabindex="0">i<span class="tip">Load, clock and temperature. Click for each thread, power and fans.</span></span></h3>
+          <div class="mid" id="s-cpu">–</div><div class="bar" style="margin:6px 0"><i id="s-cpu-bar" style="background:var(--peri)"></i></div><div class="muted" id="s-cpu-sub"></div></div>
+        <div class="box click" tabindex="0" data-pop="ram"><h3>Memory<span class="info" tabindex="0">i<span class="tip">System memory in use. Click for the breakdown.</span></span></h3>
+          <div class="mid" id="s-ram">–</div><div class="bar" style="margin:6px 0"><i id="s-ram-bar" style="background:var(--peri)"></i></div><div class="muted" id="s-ram-sub"></div></div>
+        <div class="box click" tabindex="0" data-pop="drives"><h3>Drives<span class="info" tabindex="0">i<span class="tip">How full the space for stored conversations is, and drive activity. Click for each drive.</span></span></h3>
+          <div class="mid" id="s-drv">–</div><div class="bar" style="margin:6px 0"><i id="s-drv-bar" style="background:var(--orchid)"></i></div><div class="muted" id="s-drv-sub"></div>
+          <svg class="spark" id="s-drv-spark" viewBox="0 0 100 34" preserveAspectRatio="none"></svg></div>
+        <div class="box click" tabindex="0" data-pop="power"><h3>Power<span class="info" tabindex="0">i<span class="tip">What the cards and the processor draw now, and how many tokens Neo writes per watt-hour. Click for each card.</span></span></h3>
+          <div class="mid" id="s-pow">–</div><div class="bar" style="margin:6px 0"><i id="s-pow-bar" style="background:var(--amber)"></i></div><div class="muted" id="s-pow-sub"></div>
+          <svg class="spark" id="s-pow-spark" viewBox="0 0 100 34" preserveAspectRatio="none"></svg></div>
+      </div>
+      <div class="grid gcards" id="cards"></div>
+      <div class="box" style="margin-bottom:10px"><h3>Queue and parked</h3><div class="muted" id="queue">–</div></div>
+      <div class="box" style="margin-bottom:10px">
+        <div style="display:flex;justify-content:space-between;align-items:center"><h3>Recent requests<span class="info" tabindex="0">i<span class="tip">The latest requests: prompt length, reading and writing speed, and images.</span></span></h3>
+          <button class="btn small" id="more-requests">The last 100</button></div>
+        <div class="tablewrap"><table id="requests"></table></div>
+      </div>
+      <div class="box">
+        <div style="display:flex;justify-content:space-between;align-items:center"><h3>Timeline<span class="info" tabindex="0">i<span class="tip">What each card did: encoding images, reading prompts, writing. Point at a bar for details.</span></span></h3>
+          <select id="tl-window" aria-label="Timeline period"><option value="1">last minute</option><option value="5">last 5 minutes</option><option value="10" selected>last 10 minutes</option><option value="30">last 30 minutes</option><option value="60">last hour</option></select></div>
+        <svg class="tl" id="timeline" viewBox="0 0 1000 60"></svg>
+        <div class="muted small" id="tl-detail" style="min-height:18px"></div>
+        <div class="legend muted small"><span><i style="background:var(--encode)"></i>image encode</span><span><i style="background:var(--peri)"></i>prompt reading</span><span><i style="background:var(--orchid)"></i>writing</span></div>
+      </div>
+    </section>
+
+    <!-- ======================= Hardware ======================= -->
+    <section id="view-hardware" hidden></section>
+
+    <!-- ======================= Advanced ======================= -->
+    <section id="view-advanced" hidden></section>
+  </div>
+</main>
+
+<div class="pop" id="pop" hidden><div class="panel" id="pop-panel" role="dialog" aria-modal="true" aria-labelledby="pop-title">
+  <div class="head"><h2 id="pop-title"></h2><button class="close" data-close aria-label="Close">×</button></div>
+  <div id="pop-body"></div></div></div>
+</body>
+</html>

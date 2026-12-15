@@ -13,6 +13,11 @@ against 101 on one (prompt reading left out of both; see [Several cards](#severa
 computer has. A conversation parked on a card that is busy with another one is handed to a free card
 in milliseconds and continues there, with the same answer and nothing read again. One card works exactly as 0.4.0 did.
 
+**Images and a web page (0.6.0).** The model reads PNG and JPEG images in chat messages; the encoder runs on the CPU
+and an image is read once per conversation ([Images](#images)). The server also serves a page at its own address: live
+speed, cards, memory, drives and power, the recent requests and a timeline, the settings, and (if you turn it on) power
+limits, clocks and fan curves ([The web page](#the-web-page)).
+
 To install it: [Getting started](#getting-started).
 
 The model file is ISTA-DASLab's GSQ-RCO **IQ3_XXS** build
@@ -172,6 +177,7 @@ Conversations with the same long system prompt share it. One answer is still wri
   table and the system; `0` turns it off. The one unused for longest goes first.
 - `conversations_disk`: GB on the drive for those that no longer fit; `0` (default) is off. These survive a restart. The files
   hold the text of your conversations, readable only by you; they are in `.neo/conversations` or `conversations_folder`.
+  With several cards they share that one place, so a stored conversation continues on whichever card is free.
 
 ```bash
 ./neo config conversations_disk 50
@@ -253,13 +259,51 @@ conversations by their longest common token prefix, so a wrong hint costs a hand
 | `./neo test` | a quick test of the running server, with a tool call |
 | `./neo logs` | the server's log (`-f` follows it) |
 | `./neo config` | shows the settings; `./neo config context 768K` changes one; `./neo restart` applies it |
+| `./neo config images on` | image input: finds or downloads the 0.9 GB image projector, after asking; `off` turns it off again |
 | `./neo config variant swift` | the other model file (`ista` or `swift`): found if it is already here, otherwise only its 15.5 GB are downloaded, after asking; the n-gram table stays |
 | `./neo setup` | asks the questions again, for example to change the card or the models folder |
 | `./neo service on` | starts the server automatically (a systemd user service; off by default) |
+| `http://127.0.0.1:8094/` | the web page: the server's own address in a browser (see [The web page](#the-web-page)) |
+| `sudo ./neo hardware enable` | the web page's Hardware tab: power limits, clocks and fans (`disable`, `status`; off by default) |
 | `./neo uninstall` | removes what setup made; the models only if you say so separately |
 
 The settings are in `neo.conf`, a small text file. After a restart of the computer, run `./neo start` again, or turn the
 service on.
+
+## The web page
+
+Open the server's address in a browser: `http://127.0.0.1:8094/` on the computer itself, or its network address from
+another device if the server is open to the network. It is dark, refreshes every second, and works on a phone.
+
+![The web page](docs/images/neo-web-monitor.png)
+
+- **Monitor:** what the cards write now and how fast prompts were read, drafting, parked conversations; the processor,
+  memory, the drives (how full the space for stored conversations is, and their activity) and power (cards and
+  processor, and tokens per watt-hour); every card in the computer; the queue, the latest requests (click one for its
+  details, or open the last 100) and a timeline of what each card did over the last 1 to 60 minutes. Each panel opens
+  a pop-up with more: every processor thread, each drive, each card's clocks, link and limits. A free P100 offers
+  "Load the model here" (the server restarts with that card added).
+- **Advanced:** the settings of `neo.conf`, each with an explanation. A setting marked *restart* waits for "Apply and
+  restart"; if answers are being written or conversations are parked then, the page asks first: restart after the
+  answers or now, and whether to store the parked conversations on the drive so they continue afterwards (those of
+  2,048 tokens or more). More engine options (drafting, the loop guard, prompt reading, image limits, the model name apps
+  see) are under "More engine options". The server's log is at the bottom.
+- **Hardware:** power limit, clock cap and low idle clocks of the cards; the processor's boost, governor and power limit;
+  and each fan on the board: its own curve, a fixed speed, or a curve you drag on a temperature you choose, with full
+  speed above a temperature as a safety. Changes apply at once; "Save for boot" keeps them. This needs a small helper
+  that runs as the administrator, off until you install it:
+
+  ```bash
+  sudo ./neo hardware enable            # --dry-run: try the page, change nothing
+  sudo ./neo hardware disable           # fans back to the board, cards to stock clocks
+  ```
+
+  Other tools that set fans or clocks (fancontrol, CoolerControl) would fight with it; `enable` says so if it finds one.
+
+With an API key set, the page asks for it before it shows anything; "Remember it on this device" keeps it in that
+browser. A server open to the network without a key is allowed, and the page and `./neo start` warn about it.
+
+The page's data is at `GET /neo/stats` (and `/neo/settings`, `/neo/log`), with the same key as the API.
 
 ## Updating
 
@@ -272,6 +316,16 @@ it fails, the installed version stays and is started again. Models and settings 
 keeps the ISTA file, and `./neo config variant swift` switches afterwards if you want to. A conversation stored by one
 model file is never continued by the other: its stored state is tied to the file, so after a switch it is read again. `./neo update --rollback` goes
 back to the version before. Project Neo never looks for updates by itself.
+
+**From 0.5.1,** run this once first, in your Project-Neo folder:
+
+```bash
+echo '* -text' >> .git/info/attributes
+```
+
+0.5.1 stored five files with Windows line endings while asking git for Linux ones, so its `./neo update` finds them
+"changed by hand" and stops. Nobody changed them; this line tells git to compare them as they are. Versions from 0.6.0
+on ignore such differences by themselves.
 
 **From a version without `./neo`** (before 0.3.0), run these two once, in your Project-Neo folder:
 
@@ -297,13 +351,14 @@ disconnects gives up its place.
   the conversation, as the model expects, and later turns have less to read again.
 - **Long prompts:** a stream answers at once and sends a comment line every 10 seconds while the prompt is read, so
   clients do not time out. Without `stream`, set a long timeout: 60K tokens take about a minute to read.
-- **Network access:** the server listens on this computer only, unless you choose otherwise in setup. It needs an API key
-  for that (`Authorization: Bearer KEY`). The connection is not encrypted; use it in networks you trust, or behind a proxy
-  with TLS.
+- **Network access:** the server listens on this computer only, unless you choose otherwise in setup or on the web page.
+  An API key is advised then (`Authorization: Bearer KEY`); without one, anyone on the network can use the server. The
+  connection is not encrypted; use it in networks you trust, or behind a proxy with TLS.
 - **Text stays text:** control tokens such as `<|im_end|>` inside a message, a file or a tool result are read as ordinary
   characters, so they cannot end a message or pose as another one. `/v1/completions` takes raw prompts, control tokens
   included.
-- Not supported: images, `n` above 1, `logprobs`, `response_format` (ignored).
+- **Images:** `image_url` parts with PNG or JPEG, when image input is on; see [Images](#images).
+- Not supported: `n` above 1, `logprobs`, `response_format` (ignored).
 
 Endpoints:
 
@@ -325,6 +380,40 @@ Request fields: `max_tokens` (or `max_completion_tokens`, `n_predict`), `tempera
 
 Sampling defaults come from the GGUF's `general.sampling.*` keys when present (otherwise temperature 1.0, top-p 1.0,
 top-k off). `usage.prompt_tokens_details.cached_tokens` says how much of the prompt did not have to be read again.
+
+## Images
+
+The model reads images: PNG and JPEG in chat messages, several per message and per conversation. Turn it on in setup, or
+later with `./neo config images on`, which downloads the image projector (`mmproj-Qwen4-35B-A3B-BF16.gguf`, 0.9 GB, from
+the ISTA-DASLab release at the same pinned revision as the model, SHA-256 checked) and `./neo restart`. It is off by
+default; off, nothing of it loads and text answers are byte for byte what they were.
+
+```json
+{"messages": [{"role": "user", "content": [
+  {"type": "text", "text": "What does this chart show?"},
+  {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo..."}}]}]}
+```
+
+- **Where it runs:** the image encoder (447M parameters) runs on the CPU, inside the server, so every card keeps all its
+  VRAM for the text model and one encoder serves all the cards. It takes about 2 GB of system memory.
+- **Sizes:** each image is resized as the model's own processor does it, to a multiple of 32 pixels, and becomes one token
+  per 32x32 pixels: a 320x240 image is 80 tokens. Larger images are scaled down, keeping their shape, to at most 480
+  tokens (about 700x700 pixels), so that one encodes in seconds; the setting `image_max_tokens` (64 to 768) changes the cap.
+- **Encode time**, i9-7900X (10 cores), by image size: 320x240 0.8 s; 768x576 (432 tokens) 5.8 s; 1024x768 and 1920x400
+  (scaled to 450 and 480 tokens) 6.1 and 6.7 s. That is with AVX-512; with AVX2 only, about 15% more. The encoder picks the
+  best the CPU has when it starts. `timings.image_encode_ms` in each response says what it took.
+- **Never twice:** an image is encoded when its part of the prompt is read, and only then. A conversation that goes on, or
+  comes back after another one, or moves to another card, keeps its images where they were read; `timings.images_reused`
+  counts them. Recently encoded images are also kept for a while (`image_cache_mb`, 256 MB), so the same picture in a
+  new conversation is not encoded again either.
+- **Images are data URLs** (`data:image/png;base64,...`, or `image/jpeg`). The server fetches `http(s)` URLs only with
+  `./neo config image_fetch on`; it never does by default, because a server that fetches URLs for its clients can be made
+  to reach addresses they cannot. Files up to 20 MB (`image_max_mb`). `image_threads` sets the encoder's threads. All of
+  these are on the web page too; `image_fetch` and `image_max_mb` apply without a restart.
+- **What is refused,** with a 400 that names the image: WebP, GIF and other formats (convert them to PNG or JPEG), a file
+  that is cut off or damaged, more than 50 megapixels, a side over 32,768 pixels or sides more than 200 times apart, and
+  images in other than user messages. An image that cannot be read always fails the request; it is never dropped.
+- A conversation with images is stored, parked and handed between cards like any other.
 
 ## Running by hand
 
@@ -462,6 +551,11 @@ For tests and comparisons; normal use needs none of them.
 | `SOLO_IDX_T`, `SOLO_GDN4`, `SOLO_HC_TAIL`, `SOLO_MTP_KV` | `1` | the newer indexer, decode GDN, decode hc chain and MTP catch-up; `0` restores the older ones |
 | `NEO_GPUS` | unset | the cards for `server/run_unity.sh` when `--gpus` is not given; `./neo` sets it |
 | `NEO_POOL_DEBUG` | unset | `1` logs every routing decision and handover to the server log |
+| `SOLO_VISION_MAX_TOKENS` | `480` | the most tokens one image becomes; `./neo` sets it from `image_max_tokens` (see [Images](#images)) |
+| `SOLO_VISION_MAX_PIXELS` | `50000000` | the largest image accepted, in pixels |
+| `SOLO_VIS_THREADS` | physical cores | threads of the image encoder |
+| `SOLO_VIS_ISA` | unset | `avx2` or `scalar`: a lower instruction set for the image encoder than the CPU has, for comparisons |
+| `SOLO_VIS_PROF` | unset | `1`: the image encoder's time per part (matmuls, attention, the rest) in the server log |
 
 `engine/build/solo_cli` runs the engine without the server (prompt logits, greedy generation, timing, perplexity).
 
@@ -597,7 +691,9 @@ Server and sampler side, on the request's generated tokens only (the prompt neve
 | `engine/third_party/ggml/` | ggml's `ggml-common.h` (block layouts and grid tables), MIT |
 | `engine/data/` | the MTP draft vocabulary |
 | `neo`, `setup/` | the `./neo` command: setup, start and stop, doctor, update |
-| `server/` | the OpenAI-compatible server: `solo_server.py` (one card), `multi_gpu_server.py` (several), `pool.py` (routing and handover), its tests, and `run.sh` |
+| `server/` | the OpenAI-compatible server: `solo_server.py` (one card), `multi_gpu_server.py` (several), `pool.py` (routing and handover), `images.py` (image input), its tests, and `run.sh` |
+| `server/web/`, `server/monitor.py` | the web page and what it reads (`telemetry.py`: cards, processor, memory, drives) |
+| `server/neo_hardware.py` | the Hardware tab's root helper (`sudo ./neo hardware enable`) |
 | `release/` | how the ready-made engine is built and packed, and its notice |
 | `bench/` | speed, perplexity and quality scripts (settings in `bench/env.sh`), texts, the draft corpus and raw results |
 | `bench/charts/` | the scripts that draw the images in `docs/images/` (`unity_charts.py` for the ones on this page) |
