@@ -23,7 +23,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     const std::string model = argv[1], mmproj = argv[2], image = argv[3];
-    std::string prompt = "Describe this image in one sentence.", lib = "./libsolo_api.so";
+    std::string prompt = "Describe this image in one sentence.", lib = "./libneo.so";
     int gen = 40;
     for (int i = 4; i < argc; ++i) {
         const std::string a = argv[i];
@@ -31,7 +31,7 @@ int main(int argc, char** argv) {
         else if (a == "--gen" && i + 1 < argc) gen = atoi(argv[++i]);
         else if (a == "--lib" && i + 1 < argc) lib = argv[++i];
     }
-    setenv("SOLO_KV_STREAM", "1", 0);
+    setenv("NEO_KV_STREAM", "1", 0);
 
     // 1. the encoder
     VisionEncoder enc(mmproj);

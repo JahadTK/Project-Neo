@@ -67,7 +67,7 @@ constexpr float MAGIC = 8388608.0f;
 // weight loads through L2 only (ld.global.cg): on the P100 the texture path (__ldg / ld.global.nc) delivers far less
 // bandwidth for streaming weights (bench_q8r: 254 vs 443 GB/s at 2048 x 8192)
 __device__ __forceinline__ uint4 ldw128(const uint4* p) {
-#ifdef SOLO_LDG_WEIGHTS
+#ifdef NEO_LDG_WEIGHTS
     return __ldg(p);
 #else
     uint4 v;
@@ -77,7 +77,7 @@ __device__ __forceinline__ uint4 ldw128(const uint4* p) {
 }
 
 __device__ __forceinline__ uint32_t ldw32(const uint32_t* p) {
-#ifdef SOLO_LDG_WEIGHTS
+#ifdef NEO_LDG_WEIGHTS
     return __ldg(p);
 #else
     uint32_t v;
@@ -133,7 +133,7 @@ __device__ __forceinline__ void xsum8(const float (&xv)[NC][8], float (&s)[NC]) 
 }
 
 
-#define SOLO_DOT_Q8_0                                                                                       \
+#define NEO_DOT_Q8_0                                                                                       \
     const block_q8_0* bl = (const block_q8_0*)b + s * 8 + lane / 4;                                         \
     const float d = __half2float(bl->d);                                                                    \
     const uint8_t* q = (const uint8_t*)bl->qs + (lane % 4) * 8;                                             \
@@ -152,7 +152,7 @@ template <int T, int NC>
 __device__ __forceinline__ void dotq(const uint8_t* __restrict__ b, int s, int lane, const float (&xv)[NC][8],
                                      float (&acc)[NC], const QTab& tb) {
     if constexpr (T == T_Q8_0) {
-        SOLO_DOT_Q8_0
+        NEO_DOT_Q8_0
     } else if constexpr (T == T_Q8L) {
         const uint8_t* bl = b + (size_t)s * 272;
         const float d = __half2float(((const __half*)(bl + 256))[lane / 4]);
@@ -407,7 +407,7 @@ __device__ __forceinline__ void dq8t(const uint8_t* __restrict__ row, int sb, in
 
 }  // namespace solo
 
-// ---------------------------------------------------------------- half2 test path (SOLO_HALF2, off by default)
+// ---------------------------------------------------------------- half2 test path (NEO_HALF2, off by default)
 // Activations arrive as fp16, scaled per (column, super-block) by a power of two 2^e so the largest |x| is in
 // [32, 64); xi = 2^-e undoes it in fp32. Each lane's 8-term sub-block dot is done with half2: two fp16 partial sums of
 // 4 products each (even and odd positions), converted to fp32 and added. Block scales, mins and the row sum stay

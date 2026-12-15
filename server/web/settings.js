@@ -27,7 +27,7 @@ window.onStats = (d) => {
 // ======================================================================= Advanced
 const OPTS = {
   variant: [["ista", "ISTA (the original)"], ["swift", "Swift (UkisAI's fine-tune)"]],
-  context: [["65536", "64K"], ["131072", "128K"], ["262144", "256K"], ["524288", "512K"], ["786432", "768K"]],
+  context: [["65536", "64K"], ["131072", "128K"], ["262144", "256K"], ["524288", "512K"], ["786432", "768K"], ["1048576", "1M"]],
   ngram: [["auto", "automatic"], ["ram", "in memory"], ["drive", "from the drive"]],
   reasoning: [["off", "off"], ["low", "low"], ["high", "high"], ["xhigh", "extra high"]],
   loop_guard: [["off", "off"], ["report", "report only"], ["nudge", "nudge"], ["end_reasoning", "end the reasoning"], ["stop", "stop the answer"]],
@@ -74,7 +74,7 @@ const TIP = {
   model: "Where the model file is. Changing it here does not move the file.",
   ngram_file: "Where the n-gram table is, if it is not next to the model.",
   projector_file: "Where the image projector is, if it is not next to the model.",
-  extra_args: "Options passed as they are to the server (see server/solo_server.py --help). For testing; most people leave it empty.",
+  extra_args: "Options passed as they are to the server (see server/neo_server.py --help). For testing; most people leave it empty.",
   api_key: "A password that apps and this page must give. Changing it takes effect at once.",
 };
 const GROUPS = [["Model and engine", ["variant", "gpus", "context", "ngram", "images", "reasoning"]],
@@ -98,6 +98,10 @@ async function loadAdvanced() {
         `<div class="box inner"><h3>${esc(title)}</h3>${keys.map(row).join("")}</div>`).join("")}</div></details>
     ${settings.managed ? "" : `<div class="banner">This server was not started by ./neo, so the page can save settings but not restart it.</div>`}
     <div class="box" style="margin-top:10px">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap"><h3 style="margin:0">Updates ${info("Asks GitHub for the latest release when you click, and only then. Project Neo never looks for updates by itself, and the page does not update: ./neo update does, after testing the new version on your card.")}</h3>
+        <button class="btn" id="update-check">Check for updates</button></div>
+      <div id="update-result" class="muted small" style="margin-top:6px">Installed: version ${esc(settings.version || "?")}.</div></div>
+    <div class="box" style="margin-top:10px">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap"><h3 style="margin:0">Server log ${info("What the server writes to .neo/server.log, the same as ./neo logs. Prompts and answers are not in it.")}</h3>
         <span style="display:flex;gap:10px;align-items:center"><input type="text" id="log-filter" placeholder="filter" style="width:130px;min-width:0">
         <select id="log-n"><option value="100">100 lines</option><option value="300" selected>300 lines</option><option value="1000">1,000 lines</option></select>
@@ -111,6 +115,26 @@ async function loadAdvanced() {
   $("log-filter").addEventListener("input", () => loadLog(false));
   loadLog(true);
   $("apply").addEventListener("click", apply);
+  $("update-check").addEventListener("click", checkUpdates);
+}
+
+// "Check for updates": the server asks GitHub's API once per click (POST /neo/update-check); nothing is installed from here
+async function checkUpdates() {
+  const b = $("update-check"), out = $("update-result");
+  b.disabled = true; out.textContent = "Asking GitHub…";
+  let d;
+  try { d = await api("/neo/update-check", {}); } catch (e) { b.disabled = false; if (e.message !== "key") out.textContent = e.message; return; }
+  b.disabled = false;
+  if (!d.ok) { out.innerHTML = `Installed: version ${esc(d.installed)}. ${esc(d.message)}`; return; }
+  const when = d.published ? ` (${esc(new Date(d.published).toLocaleDateString())})` : "";
+  const head = d.newer
+    ? `<div class="banner" style="margin:8px 0">Version ${esc(d.latest)} is available; version ${esc(d.installed)} is installed.
+         To update, run this in the Project Neo folder: <code>${esc(d.command)}</code>. It shows what is new, tests the new version on your card first, and keeps your models and settings.</div>`
+    : d.newer === false ? `<div style="margin:6px 0">Version ${esc(d.installed)} is installed, and it is the newest (the latest release is ${esc(d.latest)}).</div>`
+    : `<div style="margin:6px 0">Installed: ${esc(d.installed)}. Latest release: ${esc(d.latest)}.</div>`;
+  out.innerHTML = head + `<div>${esc(d.name)}${when}${d.url ? ` · <a href="${esc(d.url)}" target="_blank" rel="noopener noreferrer">on GitHub</a>` : ""}</div>
+    <pre class="log" id="update-notes" style="max-height:260px"></pre>`;
+  $("update-notes").textContent = d.notes || "(no release notes)";
 }
 
 function row(k) {

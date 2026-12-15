@@ -5,7 +5,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-import solo_server as s  # noqa: E402
+import neo_server as s  # noqa: E402
 import tool_calls as T  # noqa: E402
 from transformers.utils.chat_template_utils import render_jinja_template  # noqa: E402
 

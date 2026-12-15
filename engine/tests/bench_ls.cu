@@ -18,7 +18,7 @@
 #ifndef I3MODE
 #define I3MODE 0
 #endif
-#define SOLO_NO_I3L
+#define NEO_NO_I3L
 #include "../src/dequant.cuh"
 #include "../src/gguf.h"
 #include "../src/matvec.h"

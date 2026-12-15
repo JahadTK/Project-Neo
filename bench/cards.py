@@ -107,7 +107,7 @@ def main():
     tok = None
     if a.model:
         sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "server"))
-        import solo_server as s
+        import neo_server as s
         tok = s.build_tokenizer(s.read_gguf_kv(a.model))[0]
     jobs = [(p, 300, "low") for p in fresh_prompts(a.bench_py)] if a.case == "fresh" else [(LONG, 2048, "none")] * a.rounds
     rounds = []

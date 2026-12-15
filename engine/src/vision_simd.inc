@@ -53,7 +53,7 @@ inline void tile_rc(int r, int c, const float* W, const float* X, int K, float* 
 // Blocked over tokens so a block of X (about 512 KB) stays in L2 while every row of W streams past it once; within the
 // block, R rows of W meet C tokens at a time in registers.
 inline void gemm(const float* W, const float* X, float* Y, int M, int K, int T, int ldy) {
-    static const int budget = getenv("SOLO_VIS_TB") ? atoi(getenv("SOLO_VIS_TB")) : 131072;  // floats of X per block (512 KB: measured best)
+    static const int budget = getenv("NEO_VIS_TB") ? atoi(getenv("NEO_VIS_TB")) : 131072;  // floats of X per block (512 KB: measured best)
     const int TB = std::max(V::C, (budget / std::max(K, 1)) / V::C * V::C);
     for (int t0 = 0; t0 < T; t0 += TB) {
         const int tn = std::min(TB, T - t0);

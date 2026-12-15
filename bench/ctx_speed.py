@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """ctx_speed.py URL OUT.json [N ...]: prompt reading and decode speed at prompt lengths N (tokens, approximate: cut
 from the ggml-cuda-12 text at ~3.37 characters per token), through the server's native /completion endpoint
-(llama-server and solo_server both answer it with llama.cpp-style timings). 128 tokens generated, temperature 0.
+(llama-server and neo_server both answer it with llama.cpp-style timings). 128 tokens generated, temperature 0.
 A fresh prompt each time (a different slice of the text), so no prefix is reused. Also records the server's draft
 stats (draft_n, draft_n_accepted, steps) and a hash of the generated text."""
 import hashlib

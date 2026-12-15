@@ -1,4 +1,4 @@
-// Project Neo: k-paired half2 prompt GEMM (SOLO_GEMM_N, default on; =0 is the round-4 k_gemmH). Included by gemm.cu.
+// Project Neo: k-paired half2 prompt GEMM (NEO_GEMM_N, default on; =0 is the round-4 k_gemmH). Included by gemm.cu.
 //
 // Same fp16 quantities as k_gemmH (gemmh.cuh): weights d * q - m with q an exact fp16 integer (|q| <= 128),
 // activations scaled per (row, 256-value block) by a power of two into [8, 16). What differs is the grouping of the
@@ -611,7 +611,7 @@ void gn_launch(const DW& W, const __half* xh, const float* xsinv, const float* x
     };
 #define GN_ARGS W.d, W.row_bytes, W.expert_bytes(), (int)W.K, (int)W.M, xh, xsinv, xs16, xrow, Y, ldy, yrow, tiles, \
                 ntiles, mode, part, pstride, sw
-    static const int gl = env_int("SOLO_GN_L", 1);  // slice-owned weight staging (gemml.cuh)
+    static const int gl = env_int("NEO_GN_L", 1);  // slice-owned weight staging (gemml.cuh)
     if constexpr (gl_type<T>())
         if (gl && bt >= 32 && W.K % 256 == 0 && (bt == 128 || (W.K / ks) % 128 == 0)) {  // k_gemmL cuts K at multiples of 128
             if constexpr (ls_type<T>() || T == T_Q8L)

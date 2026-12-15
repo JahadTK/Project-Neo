@@ -8,6 +8,7 @@
 #include "util.h"
 
 #include <algorithm>
+#include <iterator>
 #include <cmath>
 #include <cstring>
 
@@ -90,8 +91,17 @@ void Generator::import_conv(Conv& c) {
     if (!parking_) throw std::runtime_error("this context cannot park conversations");
     std::lock_guard<std::mutex> l(parked_mu_);
     c.used = now_s();
-    parked_.push_back(std::move(c));
+    put_parked(std::move(c));
     park_stats.parked++;
+}
+
+// The eviction order is "used longest ago first", across cards too (api.cpp compares the fronts of every card's list). A
+// conversation counts as used when it last read a prompt or wrote a token: on several cards one stays on its card until
+// that card serves another, so the time it was parked can be much later than its last use (0.8.0; it was the park time).
+void Generator::put_parked(Conv&& c) {
+    auto it = parked_.end();
+    while (it != parked_.begin() && std::prev(it)->used > c.used) --it;
+    parked_.insert(it, std::move(c));
 }
 
 void Generator::set_storage(const std::string& dir, size_t limit, const std::string& fp) {
@@ -102,12 +112,15 @@ void Generator::set_storage(const std::string& dir, size_t limit, const std::str
 // several cards: one store, made once by the pool
 void Generator::set_storage(std::shared_ptr<DiskStore> d) { disk = std::move(d); }
 
-void Generator::evict(Conv& c) {
+void Generator::evict(Conv& c, const char* why) {
     park_stats.evicted++;
-    if (!disk || c.snaps.empty() || c.seq.size() < 2048) {
-        fprintf(stderr, "solo: parked conversation of %zu tokens dropped (memory budget %.1f GB)%c", c.seq.size(), m_.store->budget() / 1e9, 10);
-        return free_conv(c);
-    }
+    const bool drop = !disk || c.snaps.empty() || c.seq.size() < 2048;
+    // one line per decision, when it is made (the drive's "stored" line comes later, from its writer)
+    const SlabStore& st = *m_.store;
+    fprintf(stderr, "neo: evicted: parked conversation of %zu tokens, last used %.2f s ago, card %d, by %s: %s (memory %.2f GB used, "
+            "%.2f GB being written, budget %.2f GB)%c", c.seq.size(), now_s() - c.used, m_.opt.device, why,
+            drop ? "dropped" : "to the drive", st.used() / 1e9, disk ? disk->pending_bytes() / 1e9 : 0.0, st.budget() / 1e9, 10);
+    if (drop) return free_conv(c);
     DiskJob j;
     j.conv = c.file;
     j.same_pages = c.file_pages;
@@ -128,7 +141,7 @@ void Generator::store_all() {
     park();
     {
         std::lock_guard<std::mutex> l(parked_mu_);
-        for (Conv& c : parked_) evict(c);
+        for (Conv& c : parked_) evict(c, "the stop");
         parked_.clear();
     }
     disk->drain();
@@ -157,9 +170,17 @@ bool Generator::reclaim(size_t target) {
     while (st.used() > target) {
         std::lock_guard<std::mutex> l(parked_mu_);
         if (parked_.empty()) return false;
-        evict(parked_.front());
+        evict(parked_.front(), "Generator::reclaim");
         parked_.pop_front();
     }
+    return true;
+}
+
+bool Generator::evict_oldest(const char* why) {
+    std::lock_guard<std::mutex> l(parked_mu_);
+    if (parked_.empty()) return false;
+    evict(parked_.front(), why);
+    parked_.pop_front();
     return true;
 }
 
@@ -168,11 +189,14 @@ int Generator::slab_for(SlabStore::Kind k, bool must) {
     const size_t n = st.slab_bytes(k);
     auto used = [&] { return st.used() - (disk ? std::min(st.used(), disk->pending_bytes()) : 0); };  // what is being stored is as good as free
     // several cards share the store: first this worker's own parked conversations, then the pool's hook (pages.h)
+    // (0.8.0: api.cpp sets that hook, which evicts the oldest parked conversation of all cards, and before each prefill it
+    // evicts other cards' conversations that are older than this worker's oldest, so that the loop below rarely has to
+    // drop a recent one of its own. A change of the order here should keep to that rule: oldest of all cards first.)
     auto make_room = [&] {
         while (used() + n > st.budget()) {
             std::lock_guard<std::mutex> l(parked_mu_);
             if (parked_.empty()) return;
-            evict(parked_.front());
+            evict(parked_.front(), "this card's slab_for");
             parked_.pop_front();
         }
     };
@@ -254,22 +278,33 @@ bool Generator::park() {
     c.seq.swap(seq_);
     c.last = last_;
     c.snaps.swap(snaps_);
-    c.used = now_s();
+    c.used = active_at_ > 0 ? active_at_ : now_s();
     c.file.swap(file_);
     c.file_pages = file_pages_;
     file_pages_ = 0;
     {
         std::lock_guard<std::mutex> l(parked_mu_);
-        parked_.push_back(std::move(c));
+        put_parked(std::move(c));
         park_stats.parked++;
         park_stats.park_ms = (now_s() - t0) * 1e3;
-        // over the budget (the running conversation may exceed it): the least recently used ones go
-        while (parked_.size() > 1 &&
-               m_.store->used() - std::min(m_.store->used(), disk ? disk->pending_bytes() : 0) > m_.store->budget()) {
-            evict(parked_.front());
-            parked_.pop_front();
-        }
     }
+    // over the budget (the running conversation may exceed it): the least recently used ones go, of all cards when they
+    // share the store (another card's older one first), and never the last one of this card's list
+    auto over = [&] { return m_.store->used() - std::min(m_.store->used(), disk ? disk->pending_bytes() : 0) > m_.store->budget(); };
+    for (int guard = 0; guard < 1000 && over(); ++guard) {
+        double age;
+        {
+            std::lock_guard<std::mutex> l(parked_mu_);
+            if (parked_.empty()) break;
+            age = now_s() - parked_.front().used;
+        }
+        if (evict_older_elsewhere && evict_older_elsewhere(age)) continue;  // without parked_mu_: api.cpp takes its own locks
+        std::lock_guard<std::mutex> l(parked_mu_);
+        if (parked_.size() <= 1 || !over()) break;
+        evict(parked_.front(), "park (over budget)");
+        parked_.pop_front();
+    }
+    park_stats.park_ms = (now_s() - t0) * 1e3;
     return true;
 }
 
@@ -463,10 +498,10 @@ int Generator::prefill(const std::vector<int>& prompt, const SampleParams& sp, u
     embd_override_n_ = 0;
     ImageSource src = std::move(img_src_);  // the same: image rows on demand, for this prefill only
     img_src_ = ImageSource();
-    // per-request acceptance priors (SOLO_ACC_RESET=0 keeps them across requests), also when a conversation goes on: the draft
+    // per-request acceptance priors (NEO_ACC_RESET=0 keeps them across requests), also when a conversation goes on: the draft
     // lengths, and with them the last bits of the logits, must not depend on what the server did before: acceptance learned on one task
     // (fresh reasoning) cut the next task's lookup drafts (bench.py edits after fresh: 124/130 -> 102/101 tok/s)
-    static const bool acc_reset = !getenv("SOLO_ACC_RESET") || atoi(getenv("SOLO_ACC_RESET"));
+    static const bool acc_reset = !getenv("NEO_ACC_RESET") || atoi(getenv("NEO_ACC_RESET"));
     if (acc_reset) {
         acc_s_[0] = 6; acc_s_[1] = 5; acc_t_[0] = 10; acc_t_[1] = 10;
     }
@@ -553,12 +588,12 @@ int Generator::prefill(const std::vector<int>& prompt, const SampleParams& sp, u
                 if (ok) ok = (sn.slab = slab_for(SlabStore::SNAP, true)) >= 0;
                 if (ok) c.snaps.push_back(sn);
                 if (ok && !disk->load(*dc, which, c.pages, ds, sn.slab)) {
-                    fprintf(stderr, "solo: the stored copy of a conversation of %zu tokens is damaged; it is dropped and read again%c", dc->seq.size(), 10);
+                    fprintf(stderr, "neo: the stored copy of a conversation of %zu tokens is damaged; it is dropped and read again%c", dc->seq.size(), 10);
                     disk->erase(dc);
                     ok = false;
                 }
                 if (ok) {
-                    fprintf(stderr, "solo: %d tokens of a conversation read back from storage (%.2f GB in %.2f s)%c", dp,
+                    fprintf(stderr, "neo: %d tokens of a conversation read back from storage (%.2f GB in %.2f s)%c", dp,
                             (np * (double)m_.store->slab_bytes(SlabStore::PAGE) + m_.store->slab_bytes(SlabStore::SNAP)) / 1e9, now_s() - t0, 10);
                     c.seq.assign(dc->seq.begin(), dc->seq.begin() + dp);
                     c.last = (size_t)dp == dc->seq.size() ? dc->last : dc->seq[dp];
@@ -569,7 +604,7 @@ int Generator::prefill(const std::vector<int>& prompt, const SampleParams& sp, u
                     }
                     if (have_from) {
                         std::lock_guard<std::mutex> l(parked_mu_);
-                        parked_.push_back(std::move(from_conv));
+                        put_parked(std::move(from_conv));
                     }
                     from_conv = std::move(c);
                     have_from = true;
@@ -581,7 +616,7 @@ int Generator::prefill(const std::vector<int>& prompt, const SampleParams& sp, u
                     // slab_for may have pushed the earlier choice out: choose again
                     if (have_from) {
                         std::lock_guard<std::mutex> l(parked_mu_);
-                        parked_.push_back(std::move(from_conv));
+                        put_parked(std::move(from_conv));
                         have_from = false;
                     }
                     from_lcp = 0, pos = best_of(snaps_, lcp);
@@ -604,7 +639,12 @@ int Generator::prefill(const std::vector<int>& prompt, const SampleParams& sp, u
                 file_pages_ = std::min(file_pages_, pos / PAGE_TOKENS);
                 keep = pos;
             } else {
-                if (park() && pos > 0) pick();  // and branch off from it
+                // and branch off from it: pos is the snapshot the parked conversation now holds, so pick() must not
+                // require a better one than that (it would find none, and the whole prompt would be read again)
+                if (park() && pos > 0) {
+                    pos = 0;
+                    pick();
+                }
             }
         } else {
             park();  // it is out of the list, so this cannot evict it
@@ -631,11 +671,11 @@ int Generator::prefill(const std::vector<int>& prompt, const SampleParams& sp, u
             }
             keep = pos;
             park_stats.resume_ms = (now_s() - t0) * 1e3;
-            fprintf(stderr, "solo: back to a parked conversation at token %d of %zu (%.0f ms)%c", pos, prompt.size(), park_stats.resume_ms, 10);
+            fprintf(stderr, "neo: back to a parked conversation at token %d of %zu (%.0f ms)%c", pos, prompt.size(), park_stats.resume_ms, 10);
         }
         if (have_from) {  // it stays parked, most recently used
             std::lock_guard<std::mutex> l(parked_mu_);
-            parked_.push_back(std::move(from_conv));
+            put_parked(std::move(from_conv));
         }
         if (keep > 0) {
             restored = (int)keep;
@@ -647,7 +687,7 @@ int Generator::prefill(const std::vector<int>& prompt, const SampleParams& sp, u
     reused = (int)keep;
     if (had > 0 && restored < 0 && keep > 0) {
     } else if (had > 0 && (lcp > 64 || restored >= 0))  // a conversation that was changed, not just another one
-        fprintf(stderr, "solo: the prompt shares %zu tokens with the last sequence (%zu tokens; then token %d there, %d here): %s%d of %zu tokens kept%c",
+        fprintf(stderr, "neo: the prompt shares %zu tokens with the last sequence (%zu tokens; then token %d there, %d here): %s%d of %zu tokens kept%c",
                 lcp, had, differ[0], differ[1], restored >= 0 ? "continuing from a snapshot, " : "", (int)keep, prompt.size(), 10);
     read_total = (long)prompt.size();
     read_pos = (long)keep;
@@ -655,6 +695,7 @@ int Generator::prefill(const std::vector<int>& prompt, const SampleParams& sp, u
     auto stop_at = [&](size_t c) {
         seq_.assign(prompt.begin(), prompt.begin() + c);
         last_ = prompt[c];
+        active_at_ = now_s();
         return -2;
     };
     // The images of the part still to read, and only those: a resumed or parked conversation keeps its images' K/V, so they
@@ -665,7 +706,7 @@ int Generator::prefill(const std::vector<int>& prompt, const SampleParams& sp, u
     for (size_t i = keep; i < prompt.size() && !img_ahead; ++i) img_ahead = prompt[i] >= V;
     if (img_ahead && !img_rows) {
         if (!src.prepare || !src.row) {
-            fprintf(stderr, "solo: the prompt has image tokens but no image rows%c", 10);
+            fprintf(stderr, "neo: the prompt has image tokens but no image rows%c", 10);
             return stop_at(keep);
         }
         if (!src.prepare((int)keep)) return stop_at(keep);
@@ -675,11 +716,11 @@ int Generator::prefill(const std::vector<int>& prompt, const SampleParams& sp, u
     auto mark_at = [&](size_t e) {  // a turn mark ends at token e
         return nm > 0 && n_turn_ > 0 && e >= (size_t)nm && std::equal(turn_mark.begin(), turn_mark.end(), prompt.begin() + (e - nm));
     };
-    // SOLO_SNAP_SPLIT: 0 (default) = a read ends its chunks nowhere else than without snapshots, only the end of the prompt is saved;
+    // NEO_SNAP_SPLIT: 0 (default) = a read ends its chunks nowhere else than without snapshots, only the end of the prompt is saved;
     // 1 = chunks end at every turn mark, so a conversation is read in the same chunks whether or not earlier turns are still held (the
     // last bits of the logits then never depend on that), at ~0.15 s per earlier turn when it is read from scratch; 2 = at the
     // last marks only, those that get a snapshot
-    static const int split = env_int("SOLO_SNAP_SPLIT", 0);
+    static const int split = env_int("NEO_SNAP_SPLIT", 0);
     std::vector<size_t> marks;
     for (size_t e = keep + 1; split && e < prompt.size(); ++e)
         if (mark_at(e)) marks.push_back(e);
@@ -690,7 +731,7 @@ int Generator::prefill(const std::vector<int>& prompt, const SampleParams& sp, u
         std::sort(marks.begin(), marks.end());
         marks.erase(std::unique(marks.begin(), marks.end()), marks.end());
     }
-    static const int grid = std::max(4096, env_int("SOLO_SNAP_EVERY", 32768));
+    static const int grid = std::max(4096, env_int("NEO_SNAP_EVERY", 32768));
     const int B = m_.opt.max_batch;
     int computed = 0;
     size_t im = 0;
@@ -754,11 +795,12 @@ int Generator::prefill(const std::vector<int>& prompt, const SampleParams& sp, u
         lp_out.resize(1);
         m_.logprobs(1, logprobs_k, lp_out.data());
     }
+    active_at_ = now_s();  // the time this conversation counts as used, when it is parked (put_parked)
     return computed;
 }
 
 static double g_t[6];
-static const bool g_prof = getenv("SOLO_GEN_PROF") != nullptr;
+static const bool g_prof = getenv("NEO_GEN_PROF") != nullptr;
 void gen_prof_dump() {
     if (g_prof)
         fprintf(stderr, "gen profile s: lookup %.3f mtp_draft %.3f verify %.3f commit %.3f catchup %.3f\n", g_t[0],
@@ -820,7 +862,7 @@ int Generator::step(std::vector<int>& out) {
             if (p < opt_.mtp_gate) break;
         }
     }
-    static const int fuzz = env_int("SOLO_DRAFT_FUZZ", 0);  // test: drafts of 1 to 15 arbitrary tokens, nearly all rejected
+    static const int fuzz = env_int("NEO_DRAFT_FUZZ", 0);  // test: drafts of 1 to 15 arbitrary tokens, nearly all rejected
     if (fuzz) {
         d.assign(1 + (pos * 7L) % 15, 0);
         for (size_t k = 0; k < d.size(); ++k) d[k] = 1000 + (int)((pos * 7919L + k * 104729L) % 90000);
@@ -881,10 +923,10 @@ int Generator::step(std::vector<int>& out) {
     }
     TokLogprob lpr[17];
     if (logprobs_k >= 0) m_.logprobs(1 + K, logprobs_k, lpr);  // every verify row; the accepted ones are kept below
-    // online update of the chosen window size only (SOLO_COST_ONLINE=1): entries measured at long context stay
+    // online update of the chosen window size only (NEO_COST_ONLINE=1): entries measured at long context stay
     // stale for sizes that are no longer chosen and skew the choice later (bench.py edits after fresh: -18%); a
     // context-wide scaling of all sizes cancels in best_len, so the calibrated costs are used as they are
-    static const bool online = getenv("SOLO_COST_ONLINE") && atoi(getenv("SOLO_COST_ONLINE"));
+    static const bool online = getenv("NEO_COST_ONLINE") && atoi(getenv("NEO_COST_ONLINE"));
     if (online) cost_[1 + K] = 0.9 * cost_[1 + K] + 0.1 * tv;
     lap(2);
     int i = 0;
@@ -929,6 +971,7 @@ int Generator::step(std::vector<int>& out) {
             stats.mtp_acc += accepted;
         }
     }
+    active_at_ = now_s();
     return n;
 }
 
@@ -954,8 +997,8 @@ void Generator::calibrate() {
         cost_[T] = best;
     }
     reset();
-    if (getenv("SOLO_GEN_VERBOSE")) {
-        fprintf(stderr, "solo: verify window cost (ms):");
+    if (getenv("NEO_GEN_VERBOSE")) {
+        fprintf(stderr, "neo: verify window cost (ms):");
         for (int T = 1; T <= 16; ++T) fprintf(stderr, " %d:%.1f", T, cost_[T]);
         fprintf(stderr, "\n");
     }

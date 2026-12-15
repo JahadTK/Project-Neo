@@ -41,7 +41,7 @@ bool gpu_sealed() {
 void* gpu_alloc(size_t n, const char* what) {
     std::lock_guard<std::mutex> lk(mu);
     if (gpu_sealed()) {
-        fprintf(stderr, "solo: BUG: GPU allocation of %zu bytes (%s) after start-up\n", n, what);
+        fprintf(stderr, "neo: BUG: GPU allocation of %zu bytes (%s) after start-up\n", n, what);
         throw std::runtime_error(fmt("GPU allocation after start-up (%s)", what));
     }
     void* p = nullptr;

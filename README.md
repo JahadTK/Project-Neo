@@ -18,22 +18,24 @@ Apache 2.0), a fine-tune of the same model trained to think for fewer tokens; it
 with the same n-gram table, so switching downloads only its 15.5 GB of weights
 ([how the two compare](https://github.com/JahadTK/Project-Neo/wiki/Performance#swift-against-ista)).
 
-The environment switches and binaries (`SOLO_*`, `solo_cli`, `solo_server.py`) still carry the project's early name;
-renaming them is a later change.
+Since 0.8.0 the environment switches are called `NEO_*`, the engine library `libneo.so` and the server
+`server/neo_server.py`. The earlier names (`SOLO_*`, `libsolo_api.so`, `solo_cli`, `solo_server.py`) still work in 0.8 and
+0.9, with a note in the log
+([the names](https://github.com/JahadTK/Project-Neo/wiki/Configuration#the-names-since-080)).
 
 The [wiki](https://github.com/JahadTK/Project-Neo/wiki) has the long-form documentation; this page is the short version.
 
 ## What it can do
 
 **Several cards, one port.** Each card keeps a complete copy of the model, so a request runs at full single-card speed
-and the cards add up: three conversations at once decode at 107.6 tokens/s each on three cards, 322 tokens/s summed,
-against 108.2 on one (300-token answers, prompt reading left out of both). There is no limit in the server; use as many
+and the cards add up: three conversations at once decode at 108.1 tokens/s each on three cards, 323.6 tokens/s summed,
+against 108.5 on one (300-token answers, prompt reading left out of both). There is no limit in the server; use as many
 cards as the computer has. A conversation parked on a card that is busy is handed to a free card in milliseconds and
 continues there with the same answer and nothing read again. Cards can be added and taken off while the server runs.
 [Several cards](https://github.com/JahadTK/Project-Neo/wiki/Several-Cards)
 
-**Long conversations, and several of them.** The context can be 64K, 128K, 256K, 512K or 768K tokens; older parts of the
-conversation stay in system memory. A conversation that is set aside for another one is continued later without reading
+**Long conversations, and several of them.** The context can be 64K, 128K, 256K, 512K, 768K or 1M tokens (the model's own
+limit); older parts of the conversation stay in system memory. A conversation that is set aside for another one is continued later without reading
 it again (105K tokens: about half a second instead of two minutes), and can be stored on the drive to survive a restart.
 [Long conversations](https://github.com/JahadTK/Project-Neo/wiki/Long-Conversations)
 
@@ -108,7 +110,8 @@ cable, which is the processor (EPS) type.
 
 Every question has an option for scripts (`./neo setup --yes --multi-gpu 0,1,2 --models /data/models --context 64K`;
 `./neo setup --help` lists them), and `./neo setup --build` builds the engine from source with a pinned toolchain instead
-of downloading it. [Installation](https://github.com/JahadTK/Project-Neo/wiki/Installation),
+of downloading it. Every push runs the tests that need no card on GitHub (`.github/workflows/tests.yml`);
+`.github/ci/run.sh` runs the same steps by hand. [Installation](https://github.com/JahadTK/Project-Neo/wiki/Installation),
 [Building from source](https://github.com/JahadTK/Project-Neo/wiki/Building-From-Source)
 
 ## Everyday use
@@ -142,8 +145,13 @@ The settings are in `neo.conf`, a small text file; every one is listed in
 
 shows what is new and asks. The new version is downloaded, checked and tested on your card before anything is replaced; if
 it fails, the installed version stays and is started again. Models and settings are kept. `./neo update --rollback` goes
-back to the version before. Project Neo never looks for updates by itself.
+back to the version before. Project Neo never looks for updates by itself; "Check for updates" on the web page's Advanced tab
+asks GitHub when you click it, and shows the release notes and the command if there is a newer version.
 
+- **To 0.8.0:** conversations stored on the drive by 0.7.0 are read again when they come back, not continued: 0.8.0's
+  drafting windows of 9 to 16 tokens change their stored state. From 0.8.0 on the engine checks its own arithmetic at
+  load, so this is decided by measurement, not by a number. Switches set by hand under their old `SOLO_*` names keep
+  working until 0.10.0.
 - **To 0.7.0:** conversations stored on the drive by 0.6.2 are not continued, because 0.7.0's arithmetic changes their
   stored state; when one comes back it is read again. The old files are ignored and are the first to go when space is
   needed.
@@ -154,32 +162,33 @@ back to the version before. Project Neo never looks for updates by itself.
 
 ## Results
 
-Tesla P100-PCIE-16GB cards at stock clocks (1328 MHz, 175 W limit), tokens per second, 64K context, from three runs each
-(one card) or two (several cards).
+Tesla P100-PCIE-16GB cards at stock clocks (1328 MHz, 175 W limit), tokens per second, 64K context, from four runs each
+(one card, 0.7.0 and 0.8.0 alternating) or two (several cards).
 
-| test, one card | 0.6.2 | 0.7.0 | change |
+| test, one card | 0.7.0 | 0.8.0 | change |
 | --- | ---: | ---: | ---: |
-| decode, fresh text (`bench.py`) | 101.0 | 108.9 | +7.9% |
-| decode after a 16.9K-token prompt | 102.6 | 110.1 | +7.3% |
-| drafting tasks, at the start of the context | 110.1 | 120.3 | +9.3% |
-| drafting tasks, at ~15K tokens | 97.5 | 104.2 | +6.9% |
-| prompt reading, 4K / 15K / 64K tokens | 886 / 897 / 895 | 881 / 891 / 892 | unchanged (within noise) |
+| a code edit at temperature 1.0 (long drafts) | 171.7 | 183.8 | +7.1% |
+| the same edit, greedy | 192.1 | 201.8 | +5.1% |
+| decode, fresh text (`bench.py`) | 108.6 | 109.5 | within noise |
+| decode after a 16.9K-token prompt | 109.4 | 110.4 | within noise |
+| drafting tasks, at the start of the context / at ~15K tokens | 119.2 / 104.9 | 120.3 / 104.3 | within noise |
+| prompt reading, 4K / 15K / 64K tokens | 888 / 891 / 891 | 896 / 893 / 893 | within noise |
 
-Several cards, one conversation per card at once, greedy (`bench/cards.py`): the decode rate of each conversation / the
-sum of the decode rates, prompt reading left out of both.
+Several cards, one conversation per card at once, greedy (`bench/cards.py`), 0.8.0: the decode rate of each conversation /
+the sum of the decode rates, prompt reading left out of both.
 
 | answer | 1 card | 2 cards | 3 cards |
 | --- | --- | --- | --- |
-| fresh text, 300 tokens | 108.2 / 108.0 | 108.1 / 215.9 | 107.6 / 322.0 (2.98x) |
-| a long answer, 2,048 tokens | 99.3 / 99.3 | 98.0 / 195.9 | 97.9 / 293.7 |
+| fresh text, 300 tokens | 108.5 / 108.4 | 108.9 / 217.4 | 108.1 / 323.6 (2.99x) |
+| a long answer, 2,048 tokens | 97.9 / 97.9 | 99.4 / 198.8 | 98.2 / 294.5 |
 
-![Decode rate of each conversation and the sum of the decode rates as the cards are added](docs/images/neo-unity-scaling.png)
+![Decode rate of each conversation and the sum of the decode rates as the cards are added (0.7.0's figures)](docs/images/neo-unity-scaling.png)
 
-0.7.0's decode is faster because the verify windows of drafting (2 to 16 tokens) run on the lane-sliced matrices in a new
-kernel that takes all their columns in one pass, with fp16 partial sums of 16 products instead of 8. Long answers gain
-less (4 to 5.5%) than fresh text (7 to 8%). The quality gates: full-text perplexity on Vim's `version9.txt` is 3.3832 one
-token at a time, 3.3797 in 4-token drafting windows with the new partial sums, and 3.3825 with the old ones
-(`SOLO_MVS_H16=0`, which gives 0.6.2's arithmetic bit for bit). Log-probabilities match a CPU reference to 2.9e-6.
+0.8.0's gain is in drafting windows of 9 to 16 tokens, which code edits and other text that repeats what is already in the
+conversation draft often: their hc chain now runs in the persistent fp32 kernel that shorter windows use, and a window of
+9 takes its columns in one pass. Other text rarely drafts that far, so it writes at 0.7.0's speed. It is a numeric change
+for those windows only, taken after gates (perplexity within 0.004 of 0.7.0's on the full texts, needles 3/3; one token of
+the Vim text at a KL of 6.1 in windows of 12); `NEO_HC_TAIL_MAX=8 NEO_MVS_9=0` give 0.7.0's arithmetic bit for bit.
 
 Drafted tokens are accepted only when they match the model's own choice, but draft windows add up their floating-point
 sums in a different order from single-token decoding, partly in half precision, so greedy text can occasionally differ

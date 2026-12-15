@@ -7,3 +7,4 @@ bench/charts/out/
 neo.conf
 models/
 VISION-NOTES.md
+.ci/

@@ -3,7 +3,7 @@
 
     ref_compare.py REF_DIR OURS_DIR [--json OUT]
 
-REF_DIR comes from dump_tensors (llama.cpp), OURS_DIR from test_vision with SOLO_VIS_DUMP. Both hold <name>.f32 in the
+REF_DIR comes from dump_tensors (llama.cpp), OURS_DIR from test_vision with NEO_VIS_DUMP. Both hold <name>.f32 in the
 same layout ([token][channel]). Per stage: max abs error, max abs value, relative RMS error and cosine similarity
 (whole tensor, and the worst single token).
 """

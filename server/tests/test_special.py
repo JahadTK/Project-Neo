@@ -8,7 +8,7 @@ import sys
 import urllib.request
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-import solo_server as s  # noqa: E402
+import neo_server as s  # noqa: E402
 
 URL = sys.argv[1]
 kv = s.read_gguf_kv(sys.argv[2])

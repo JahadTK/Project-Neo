@@ -97,14 +97,14 @@ struct Model::Impl {
     cudaGraphExec_t graphs[GRAPH_T + 1][2][2][2][2] = {};  // [T][all_logits][sparse][deferred][host copy]
     bool copy_logits = true;
     int last_V = 0, draft_V = 0;  // vocabulary of the last head call; of the MTP draft head (0: all)
-    // draft set (SOLO_DRAFT_SET): the chosen output rows gathered into dset_w; dset_map[i] = token id of row i
+    // draft set (NEO_DRAFT_SET): the chosen output rows gathered into dset_w; dset_map[i] = token id of row i
     DW dset_w;
     std::vector<int> dset_map;
     bool last_draft = false;  // the last head call used dset_w (sampled indices need dset_map)
-    // n-gram table warming (SOLO_NGRAM_WARM): a low-priority thread pages the mapped table into the page cache
+    // n-gram table warming (NEO_NGRAM_WARM): a low-priority thread pages the mapped table into the page cache
     std::thread warm;
     std::atomic<bool> warm_stop{false};
-    // SOLO_NGRAM=ssd: the n-gram table is not read into memory; its rows come from the disk, and the token embedding is an
+    // NEO_NGRAM=ssd: the n-gram table is not read into memory; its rows come from the disk, and the token embedding is an
     // anonymous copy that memory pressure cannot evict
     bool ngram_ssd = false;
     std::vector<uint8_t> embd_copy;
@@ -121,7 +121,7 @@ struct Model::Impl {
     int pend_T = 0;
     // MTP: input rows of the trunk residual, output residual rows
     float *mtp_hin = nullptr, *mtp_hout = nullptr, *eh_in = nullptr;
-    // SOLO_PROF=1: time the parts of each forward call with events (graphs off)
+    // NEO_PROF=1: time the parts of each forward call with events (graphs off)
     bool prof = false;
     std::vector<cudaEvent_t> ev;
     std::vector<const char*> evn;
@@ -141,6 +141,13 @@ struct Model::Impl {
         CK(cudaEventRecord(ev[evi++], st));
     }
     uint16_t* h_rows = nullptr;  // pinned staging for embedding rows
+    // the last upload from h_rows (and the position arrays) has finished once this event has: the next call can fill them
+    // while earlier GPU work still runs (NEO_UP_EV)
+    cudaEvent_t up_ev = nullptr;
+    // the token rows now in d_rows (forward's, without image rows): the MTP catch-up of the same tokens uses them as they are
+    std::vector<int> rows_tok;
+    int rows_pos0 = -1;
+    bool rows_ok = false;
     uint16_t* d_rows = nullptr;
     int max_T = 0;
     static constexpr int LOGIT_T = 32;
@@ -165,6 +172,13 @@ struct Model::Impl {
 };
 
 #define MARK(n) do { if (im->prof) im->mark(n); } while (0)
+// finer parts, in timing builds only (NEO_PROF_FINE=1)
+#ifdef NEO_TIMING
+static const bool g_prof_fine = getenv("NEO_PROF_FINE") != nullptr;
+#define MARKF(n) do { if (g_prof_fine && im->prof) im->mark(n); } while (0)
+#else
+#define MARKF(n) do { } while (0)
+#endif
 namespace {
 
 DW to_dw(const GTensor& t, const uint8_t* dev) {
@@ -183,12 +197,12 @@ size_t output_rows_bytes(GGUF& G) {
     return row_bytes(t.type, t.ne[0]);
 }
 
-// draft set: the first draft_V token ids of the file SOLO_DRAFT_SET (one per line); no file: the first draft_V token ids
+// draft set: the first draft_V token ids of the file NEO_DRAFT_SET (one per line); no file: the first draft_V token ids
 template <class I>
 void load_draft_set(I& im, size_t row, int n_vocab) {
-    im.draft_V = env_int("SOLO_DRAFT_VOCAB", 32768);
+    im.draft_V = env_int("NEO_DRAFT_VOCAB", 32768);
     im.dset_row = row;
-    const char* ds = getenv("SOLO_DRAFT_SET");
+    const char* ds = getenv("NEO_DRAFT_SET");
     if (!ds || !*ds) return;
     std::ifstream f(ds);
     int t;
@@ -205,8 +219,8 @@ size_t page_bytes(int n_attn);  // of a conversation page, see pages.h
 }
 
 Model::Model(const std::string& path, const ModelOptions& o) : opt(o), im(new Impl) {
-    const char* ng = getenv("SOLO_NGRAM");
-    if (ng && *ng && strcmp(ng, "ssd") && strcmp(ng, "ram")) throw std::runtime_error(fmt("SOLO_NGRAM=%s: must be ram or ssd", ng));
+    const char* ng = getenv("NEO_NGRAM");
+    if (ng && *ng && strcmp(ng, "ssd") && strcmp(ng, "ram")) throw std::runtime_error(fmt("NEO_NGRAM=%s: must be ram or ssd", ng));
     im->ngram_ssd = ng && !strcmp(ng, "ssd");
     // all kernels are loaded with the context, not at their first use (that would allocate VRAM during a request)
     setenv("CUDA_MODULE_LOADING", "EAGER", 0);
@@ -223,6 +237,8 @@ Model::Model(const std::string& path, const ModelOptions& o) : opt(o), im(new Im
     if (se != cudaSuccess || (xe = cudaStreamCreateWithFlags(&im->st, cudaStreamNonBlocking)) != cudaSuccess)
         throw std::runtime_error(fmt("cannot start CUDA on %s: %s (is another program filling the card?)", dp.name,
                                      cudaGetErrorString(se != cudaSuccess ? se : xe)));
+    CK(cudaEventCreateWithFlags(&im->up_ev, cudaEventDisableTiming));
+    CK(cudaEventRecord(im->up_ev, im->st));
     // this model's scratch, and this thread on this card, before anything allocates (scratch.h)
     set_current_scratch(&scratch);
     double t0 = now_s();
@@ -362,8 +378,8 @@ Model::Model(const std::string& path, const ModelOptions& o) : opt(o), im(new Im
     vram_weights = im->arena_used;
     // lane-sliced layouts (ls.cuh) for the dense matrices that only go through mm/matvec and the GEMM
     std::map<std::string, uint32_t> ls_t;
-    const bool ls_eh = env_int("SOLO_LS_EH", 1) != 0;  // MTP input projection lane-sliced too
-    if (env_int("SOLO_LS", 1)) {
+    const bool ls_eh = env_int("NEO_LS_EH", 1) != 0;  // MTP input projection lane-sliced too
+    if (env_int("NEO_LS", 1)) {
         const double t0 = now_s();
         size_t nb = 0;
         auto ends = [](const std::string& a, const char* b) {
@@ -380,12 +396,12 @@ Model::Model(const std::string& path, const ModelOptions& o) : opt(o), im(new Im
             ls_t[n] = ls_repack(t.type, (uint8_t*)kv.second, t.ne[0], t.ne[1], im->st);
             nb += t.nbytes;
         }
-        fprintf(stderr, "solo: %zu matrices (%.2f GB) in lane-sliced layouts, rows checked (%.1f s)\n", ls_t.size(),
+        fprintf(stderr, "neo: %zu matrices (%.2f GB) in lane-sliced layouts, rows checked (%.1f s)\n", ls_t.size(),
                 nb / 1e9, now_s() - t0);
     }
     // Q8L (ls.cuh): the small Q8_0 matrices of the hc mixers and the shared expert, each super-block's scales moved
     // behind its quants so lanes read 8-byte-aligned quants; same values (rows checked)
-    if (env_int("SOLO_Q8L", 1)) {
+    if (env_int("NEO_Q8L", 1)) {
         const double t0 = now_s();
         size_t nb = 0, nm = 0;
         auto ends = [](const std::string& a, const char* b) {
@@ -402,10 +418,10 @@ Model::Model(const std::string& path, const ModelOptions& o) : opt(o), im(new Im
             nb += t.nbytes;
             ++nm;
         }
-        fprintf(stderr, "solo: %zu Q8_0 matrices (%.2f GB) in Q8L, rows checked (%.1f s)\n", nm, nb / 1e9, now_s() - t0);
+        fprintf(stderr, "neo: %zu Q8_0 matrices (%.2f GB) in Q8L, rows checked (%.1f s)\n", nm, nb / 1e9, now_s() - t0);
     }
     // I3L (i3l.cuh): the IQ3_S expert matrices lane-sliced for the decode kernels; same values (every row checked)
-    if (env_int("SOLO_I3L", 1) && !env_int("SOLO_MOE_GROUPED", 0)) {
+    if (env_int("NEO_I3L", 1) && !env_int("NEO_MOE_GROUPED", 0)) {
         const double t0 = now_s();
         size_t nb = 0, nm = 0;
         auto ends = [](const std::string& a, const char* b) {
@@ -416,8 +432,8 @@ Model::Model(const std::string& path, const ModelOptions& o) : opt(o), im(new Im
             const std::string& n = kv.first;
             const GTensor& t = G.need(n);
             const bool gu = ends(n, "ffn_gate_exps.weight") || ends(n, "ffn_up_exps.weight");
-            // down (K = 512) too since round 4 (k_xe_dn); SOLO_I3L_DOWN=0 keeps down in IQ3_S
-            static const int i3_down = env_int("SOLO_I3L_DOWN", 1);
+            // down (K = 512) too since round 4 (k_xe_dn); NEO_I3L_DOWN=0 keeps down in IQ3_S
+            static const int i3_down = env_int("NEO_I3L_DOWN", 1);
             const bool dn = i3_down && ends(n, "ffn_down_exps.weight");
             if (t.type != T_IQ3_S || !((gu && t.ne[0] == 2048) || (dn && t.ne[0] == 512))) continue;
             if (gu) {  // gate and up must share a type
@@ -433,11 +449,11 @@ Model::Model(const std::string& path, const ModelOptions& o) : opt(o), im(new Im
             nb += t.nbytes;
             ++nm;
         }
-        fprintf(stderr, "solo: %zu IQ3_S expert matrices (%.2f GB) in I3L, every row checked (%.1f s)\n", nm, nb / 1e9,
+        fprintf(stderr, "neo: %zu IQ3_S expert matrices (%.2f GB) in I3L, every row checked (%.1f s)\n", nm, nb / 1e9,
                 now_s() - t0);
     }
     // D2L (d2l.cuh): the IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS expert matrices lane-sliced (gate and up share a type)
-    if (env_int("SOLO_D2L", 1) && !env_int("SOLO_MOE_GROUPED", 0)) {
+    if (env_int("NEO_D2L", 1) && !env_int("NEO_MOE_GROUPED", 0)) {
         const double t0 = now_s();
         size_t nb = 0, nm = 0;
         for (auto& kv : dev) {
@@ -452,7 +468,7 @@ Model::Model(const std::string& path, const ModelOptions& o) : opt(o), im(new Im
             nb += t.nbytes;
             ++nm;
         }
-        fprintf(stderr, "solo: %zu IQ2 / IQ3_XXS expert matrices (%.2f GB) in D2L, every row checked (%.1f s)\n", nm,
+        fprintf(stderr, "neo: %zu IQ2 / IQ3_XXS expert matrices (%.2f GB) in D2L, every row checked (%.1f s)\n", nm,
                 nb / 1e9, now_s() - t0);
     }
     auto W = [&](const std::string& n) {
@@ -463,7 +479,7 @@ Model::Model(const std::string& path, const ModelOptions& o) : opt(o), im(new Im
     };
     auto F = [&](const std::string& n) { G.need(n); return (const float*)dev.at(n); };
     auto has = [&](const std::string& n) { return G.tensor(n) != nullptr; };
-    if (env_int("SOLO_GEMM_H2", 1)) {  // half2 prompt GEMM (default): every value of every matrix as d q - m, checked
+    if (env_int("NEO_GEMM_H2", 1)) {  // half2 prompt GEMM (default): every value of every matrix as d q - m, checked
         const double t0 = now_s();
         for (auto& kv : dev) {
             const GTensor& t = G.need(kv.first);
@@ -471,7 +487,7 @@ Model::Model(const std::string& path, const ModelOptions& o) : opt(o), im(new Im
             gemm_h2_check(W(kv.first), kv.first.c_str());
         }
         CK(cudaDeviceSynchronize());
-        fprintf(stderr, "solo: half2 GEMM decomposition checked on every value (%.1f s)\n", now_s() - t0);
+        fprintf(stderr, "neo: half2 GEMM decomposition checked on every value (%.1f s)\n", now_s() - t0);
     }
 
     output = W("output.weight");
@@ -556,9 +572,9 @@ Model::Model(const std::string& path, const ModelOptions& o) : opt(o), im(new Im
     // loading is done with the lent buffers: clear them
     gpu_lend_end();
     for (auto& bl : im->blocks) CK(cudaMemset(bl.first, 0, bl.second));
-    im->use_graphs = env_int("SOLO_GRAPHS", 0) != 0 && !im->ks.on;  // off by default since 2026-12-09: plain launches measured faster (fresh +3.6%, edits +2%)
-    im->prof = env_int("SOLO_PROF", 0) != 0;
-    im->prof_T = env_int("SOLO_PROF_T", 1);
+    im->use_graphs = env_int("NEO_GRAPHS", 0) != 0 && !im->ks.on;  // off by default since 2026-12-09: plain launches measured faster (fresh +3.6%, edits +2%)
+    im->prof = env_int("NEO_PROF", 0) != 0;
+    im->prof_T = env_int("NEO_PROF_T", 1);
     im->embd = tok_embd->data;
     if (im->ngram_ssd) {
         im->embd_copy.assign(tok_embd->data, tok_embd->data + tok_embd->nbytes);
@@ -567,8 +583,8 @@ Model::Model(const std::string& path, const ModelOptions& o) : opt(o), im(new Im
         madvise((void*)a0, e0 - a0, MADV_DONTNEED);
         const uintptr_t t = (uintptr_t)ple_table->data & ~(uintptr_t)4095;
         madvise((void*)t, ple_table->nbytes + ((uintptr_t)ple_table->data - t), MADV_RANDOM);  // no read-around: one page per row
-        fprintf(stderr, "solo: n-gram table stays on disk (SOLO_NGRAM=ssd), token embedding copied to RAM (%.1f GB)\n", tok_embd->nbytes / 1e9);
-    } else if (env_int("SOLO_NGRAM_WARM", 1)) {
+        fprintf(stderr, "neo: n-gram table stays on disk (NEO_NGRAM=ssd), token embedding copied to RAM (%.1f GB)\n", tok_embd->nbytes / 1e9);
+    } else if (env_int("NEO_NGRAM_WARM", 1)) {
         // page the n-gram table (and the token embedding) into the page cache in the background, so the first
         // requests after another program evicted it do not read rows from the disk one by one
         const uint8_t* p0 = ple_table->data;
@@ -591,7 +607,7 @@ Model::Model(const std::string& path, const ModelOptions& o) : opt(o), im(new Im
                 }
             }
             (void)sink;
-            if (!I->warm_stop) fprintf(stderr, "solo: n-gram table paged in (%.1f GB, %.1f s)\n", (n0 + n1) / 1e9,
+            if (!I->warm_stop) fprintf(stderr, "neo: n-gram table paged in (%.1f GB, %.1f s)\n", (n0 + n1) / 1e9,
                                        now_s() - t0);
         });
     }
@@ -604,14 +620,14 @@ Model::Model(const std::string& path, const ModelOptions& o) : opt(o), im(new Im
                           output.row_bytes, cudaMemcpyDeviceToDevice));
         w.d = d;
         im->dset_w = w;
-        fprintf(stderr, "solo: draft set %s, %d tokens (%.1f MB)\n", getenv("SOLO_DRAFT_SET"), im->draft_V, w.M * w.row_bytes / 1e6);
+        fprintf(stderr, "neo: draft set %s, %d tokens (%.1f MB)\n", getenv("NEO_DRAFT_SET"), im->draft_V, w.M * w.row_bytes / 1e6);
     }
     if (im->prof) im->use_graphs = false;
 
     size_t fr, tot;
     gpu_mem_info(&fr, &tot);
     const double kvb = 2.0 * n_attn * im->kv_rows * hp.n_kv * im->kv_row_bytes;
-    fprintf(stderr, "solo: loaded in %.1f s: weights %.2f GB in VRAM, K/V %.2f GB (%s, %d ctx), batch %d, free %.0f MiB\n",
+    fprintf(stderr, "neo: loaded in %.1f s: weights %.2f GB in VRAM, K/V %.2f GB (%s, %d ctx), batch %d, free %.0f MiB\n",
             now_s() - t0, vram_weights / 1e9, kvb / 1e9, opt.kv_int8 ? "int8" : "f16", opt.max_ctx, opt.max_batch, fr / 1048576.0);
 }
 
@@ -619,7 +635,7 @@ namespace {
 // ring size: the chunk, the dense range (positions below 2,051 are never wrapped) and the write-out margin
 int kv_ring(int batch) {
     const int least = (batch + 2560 + 3) / 4 * 4;
-    const int r = env_int("SOLO_KV_RING", 0);
+    const int r = env_int("NEO_KV_RING", 0);
     return r > 0 ? std::max(least, r / 4 * 4) : least;
 }
 constexpr size_t PK_GROUP = (size_t)1024 * 128 * 4;  // bytes of the index keys of 4,096 tokens of one layer
@@ -722,7 +738,7 @@ size_t Model::alloc_buffers(int n_attn, int n_recr, int ctx, int batch, size_t p
     im->rlog = im->fbuf((size_t)T * hp.n_expert);
     im->eid = (int*)im->dalloc((size_t)T * hp.n_used * sizeof(int));
     im->pairs = (int*)im->dalloc((size_t)T * hp.n_used * sizeof(int));
-    im->ntiles = (int*)im->dalloc(2 * sizeof(int));  // two lists with SOLO_ETINY
+    im->ntiles = (int*)im->dalloc(2 * sizeof(int));  // two lists with NEO_ETINY
     im->xrow_tok = (int*)im->dalloc((size_t)T * hp.n_used * sizeof(int));
     im->tiles = (GTile*)im->dalloc(((size_t)moe_max_tiles(T, hp.n_used, hp.n_expert, 16) + hp.n_expert) * sizeof(GTile));
     im->yp = im->qf;  // expert pair outputs alias the attention buffers (attention is done before the FFN)
@@ -737,7 +753,7 @@ size_t Model::alloc_buffers(int n_attn, int n_recr, int ctx, int batch, size_t p
     {
         const size_t region = (size_t)T * (C + hp.ssm_vh * hp.ssm_state + C + 2 * hp.ssm_vh * hp.ssm_state);
         const size_t ex = (size_t)T * hp.n_used * hp.n_ff;
-        static const int alias = env_int("SOLO_SCRATCH_ALIAS", 1);
+        static const int alias = env_int("NEO_SCRATCH_ALIAS", 1);
         im->iscore_cap = std::max(region, (size_t)(ctx / 4 + 1) * 32);  // idx_select scores in as many groups as fit
         if (alias && (size_t)T * HC <= region && im->iscore_cap == region && 3 * ex <= region) {
             im->gate = im->qkvz;
@@ -782,7 +798,7 @@ size_t Model::alloc_buffers(int n_attn, int n_recr, int ctx, int batch, size_t p
         im->mtp_pending = im->fbuf((size_t)HC);
         im->d_tok = (int*)im->dalloc(Impl::LOGIT_T * sizeof(int));
         im->d_p = im->fbuf(Impl::LOGIT_T);
-        im->mtp_hout = im->fbuf((size_t)(env_int("SOLO_MTP_KV", 1) ? 1 : T) * HC);  // drafts: one row
+        im->mtp_hout = im->fbuf((size_t)(env_int("NEO_MTP_KV", 1) ? 1 : T) * HC);  // drafts: one row
         im->eh_in = im->qf;  // aliases the attention buffers (MTP input, consumed before the MTP attention)
     }
     im->dry = false;
@@ -803,8 +819,8 @@ void Model::reserve(size_t weights, int n_attn, int n_recr) {
     size_t fr, tot;
     gpu_mem_info(&fr, &tot);
     // left to the driver: kernel stacks, pooling of small allocations (measured: 2-6 MiB)
-    const size_t margin = (size_t)env_int("SOLO_VRAM_MARGIN", 24) << 20;
-    const size_t smargin = std::max(margin, (size_t)env_int("SOLO_KV_MARGIN", 150) << 20);  // streaming takes all but this
+    const size_t margin = (size_t)env_int("NEO_VRAM_MARGIN", 24) << 20;
+    const size_t smargin = std::max(margin, (size_t)env_int("NEO_KV_MARGIN", 150) << 20);  // streaming takes all but this
     const double MB = 1048576.0;
     auto kvb = [&](int rows) { return (size_t)2 * n_attn * rows * hp.n_kv * im->kv_row_bytes; };
     im->kv_row_bytes = opt.kv_int8 ? (size_t)(hp.head_dim / 32) * 34 : (size_t)hp.head_dim * 2;
@@ -813,8 +829,8 @@ void Model::reserve(size_t weights, int n_attn, int n_recr) {
         const size_t maps = pool ? (size_t)n_attn * (ctx / 4 + 1) * KVS_BLOCK / 512 : 0;
         return gpu_round(weights) + alloc_buffers(n_attn, n_recr, ctx, b, pool, true) + (pool ? smargin : margin) + maps;
     };
-    const int mode = opt.kv_int8 ? (getenv("SOLO_KV_STREAM") ? env_int("SOLO_KV_STREAM", -1) : opt.kv_stream) : 0;
-    const int want = env_int("SOLO_KV_WINDOW", opt.kv_window);
+    const int mode = opt.kv_int8 ? (getenv("NEO_KV_STREAM") ? env_int("NEO_KV_STREAM", -1) : opt.kv_stream) : 0;
+    const int want = env_int("NEO_KV_WINDOW", opt.kv_window);
     const bool explicit_stream = mode == 1 || want > 0;
     const size_t GR = (size_t)2 << 20;
     auto least = [&](int ctx) { return gpu_round(pool_keys(n_attn, ctx) + (size_t)n_attn * KVS_BLOCK * std::min(KV_MIN_SLOTS, ctx / 4 + 1)); };
@@ -884,15 +900,15 @@ void Model::reserve(size_t weights, int n_attn, int n_recr) {
                                          "(2 GB is left for the rest). A context of %zu tokens would fit", opt.max_ctx, K.host_bytes / 1e9, avail / 1e9,
                                          avail > keep ? (avail - keep) / page_bytes(n_attn) * PAGE_TOKENS : (size_t)0));
         const size_t table = ple_table->nbytes + tok_embd->nbytes;
-        fprintf(stderr, "solo: K/V streaming: VRAM keeps %d tokens of each layer, %d with the context full (the newest %d and the blocks used "
+        fprintf(stderr, "neo: K/V streaming: VRAM keeps %d tokens of each layer, %d with the context full (the newest %d and the blocks used "
                 "last); older ones are read from system memory (pinned as the conversation grows, %.1f GB when full)%c", kv_window_at(pool, n_attn, kv_ring(pick), opt.max_ctx, 0),
                 kv_window_at(pool, n_attn, kv_ring(pick), opt.max_ctx, opt.max_ctx), kv_ring(pick), K.host_bytes / 1e9, 10);
         if (avail && K.host_bytes + table > avail)
-            fprintf(stderr, "solo: note: that leaves %.0f GB for the page cache, less than the %.0f GB n-gram table: some rows will come "
+            fprintf(stderr, "neo: note: that leaves %.0f GB for the page cache, less than the %.0f GB n-gram table: some rows will come "
                     "from the disk%c", (avail - K.host_bytes) / 1e9, table / 1e9, 10);
     }
     if (pick != cand[0])
-        fprintf(stderr, "solo: reading prompts %d tokens at a time instead of %d: not enough VRAM for more (%.0f MiB free, context %d)%c", pick,
+        fprintf(stderr, "neo: reading prompts %d tokens at a time instead of %d: not enough VRAM for more (%.0f MiB free, context %d)%c", pick,
                 cand[0], fr / MB, opt.max_ctx, 10);
     opt.max_batch = pick;
     const size_t planned = need(opt.max_ctx, pick, pool) - (pool ? smargin : margin);
@@ -923,8 +939,8 @@ void Model::reserve(size_t weights, int n_attn, int n_recr) {
     im->h_rows = (uint16_t*)hp_alloc((size_t)pick * (hp.n_embd + hp.ple_heads * hp.ple_dim) * 2);
     size_t f2;
     gpu_mem_info(&f2, &tot);
-    if (env_int("SOLO_MEM_LOG", 0))
-        fprintf(stderr, "solo: VRAM: %.1f MiB planned, %.1f MiB taken, %.1f MiB free\n", planned / MB, (fr - (double)f2) / MB, f2 / MB);
+    if (env_int("NEO_MEM_LOG", 0))
+        fprintf(stderr, "neo: VRAM: %.1f MiB planned, %.1f MiB taken, %.1f MiB free\n", planned / MB, (fr - (double)f2) / MB, f2 / MB);
     // load-time scratch comes from buffers whose contents are set later
     gpu_lend(im->kcache, kvb(im->kv_rows));
     for (auto& b : im->blocks)
@@ -973,6 +989,7 @@ Model::~Model() {
     drop(scratch.dense_tiles);
     drop(scratch.dense_n);
     if (im->h_rows) cudaFreeHost(im->h_rows);
+    if (im->up_ev) cudaEventDestroy(im->up_ev);
     if (im->st) cudaStreamDestroy(im->st);
 }
 
@@ -1051,7 +1068,7 @@ void Model::warm_up() {
     size_t tot;
     gpu_mem_info(&vram_free_ready, &tot);
     gpu_seal();
-    fprintf(stderr, "solo: ready: all VRAM reserved, %.0f MiB of %.0f MiB left free\n", vram_free_ready / 1048576.0, tot / 1048576.0);
+    fprintf(stderr, "neo: ready: all VRAM reserved, %.0f MiB of %.0f MiB left free\n", vram_free_ready / 1048576.0, tot / 1048576.0);
 }
 
 namespace {
@@ -1161,16 +1178,16 @@ void Model::reset() {
 namespace {
 
 // y[T][ldy] = W x for T columns of x [T][K]
-int g_gemm_min = env_int("SOLO_GEMM_MIN", 17);  // token count from which the GEMM path is used (windows up to 16 use matvec)
-bool g_dense_attn = getenv("SOLO_DENSE_ATTN") != nullptr;  // test switch: ignore the QSA selection
-bool g_moe_grouped = env_int("SOLO_MOE_GROUPED", 0) != 0;  // windows: experts grouped across tokens
-bool g_fused_shared = env_int("SOLO_FUSED_SHARED", 1) != 0;  // decode: shared expert in two launches
-bool g_fused_hc = env_int("SOLO_FUSED_HC", 1) != 0;  // decode: hc mixer tail in one launch
-bool g_fused_gdn = env_int("SOLO_FUSED_GDN", 1) != 0;  // decode: GDN gates, delta and norm in one launch
+int g_gemm_min = env_int("NEO_GEMM_MIN", 17);  // token count from which the GEMM path is used (windows up to 16 use matvec)
+bool g_dense_attn = getenv("NEO_DENSE_ATTN") != nullptr;  // test switch: ignore the QSA selection
+bool g_moe_grouped = env_int("NEO_MOE_GROUPED", 0) != 0;  // windows: experts grouped across tokens
+bool g_fused_shared = env_int("NEO_FUSED_SHARED", 1) != 0;  // decode: shared expert in two launches
+bool g_fused_hc = env_int("NEO_FUSED_HC", 1) != 0;  // decode: hc mixer tail in one launch
+bool g_fused_gdn = env_int("NEO_FUSED_GDN", 1) != 0;  // decode: GDN gates, delta and norm in one launch
 void mm(const DW& w, const float* x, float* y, int T, int ldy, cudaStream_t st, int mode = 0) {
     if (T >= g_gemm_min) {
         // the half2 GEMM's activation scratch holds max_batch x 8192 values: more rows (MTP eh_proj: 4 per token) in parts
-        static const bool split = env_int("SOLO_MM_SPLIT", 1) != 0;
+        static const bool split = env_int("NEO_MM_SPLIT", 1) != 0;
         const int cap = split ? gemm_row_cap(w) : T;
         for (int c = 0; c < T; c += cap) gemm(w, x + (size_t)c * w.K, y + (size_t)c * ldy, std::min(cap, T - c), ldy, mode, st);
         return;
@@ -1239,10 +1256,13 @@ void Model::forward(const int* tokens, int T, int pos0, float* logits_host, bool
 
     // inputs: token embedding rows, PLE n-gram rows (both BF16, from the host maps) and the position, one upload
     const int E = hp.n_embd, NH = hp.ple_heads, D = hp.ple_dim;
-    CK(cudaStreamSynchronize(st));  // the pinned staging buffer is reused
+    // the pinned staging buffer is reused: the rows are gathered once its last upload has finished, while the earlier
+    // GPU work (the MTP catch-up of the last chunk) may still run; everything else waits for the stream as before
+    static const int upev = env_int("NEO_UP_EV", 1);  // 0: wait for the stream before gathering
+    CK(upev ? cudaEventSynchronize(I.up_ev) : cudaStreamSynchronize(st));
     uint16_t* he = I.h_rows;
     uint16_t* hpl = I.h_rows + (size_t)I.max_T * E;
-#ifdef SOLO_TIMING
+#ifdef NEO_TIMING
     const double tng0 = now_s();
 #endif
     if (I.ngram_ssd) prefetch_rows(I.history.data(), pos0, T);  // all pages at once, so the copies below wait for one parallel read
@@ -1253,12 +1273,15 @@ void Model::forward(const int* tokens, int T, int pos0, float* logits_host, bool
         ngram_rows(I.history.data(), pos0 + t, rows);
         for (int h = 0; h < NH; ++h) memcpy(hpl + ((size_t)t * NH + h) * D, ple_table->data + rows[h] * D * 2, D * 2);
     }
-#ifdef SOLO_TIMING
+#ifdef NEO_TIMING
     if (I.prof && T == I.prof_T) {  // the host's part: token rows and the n-gram table's rows (bench_steps)
         if (!I.pacc.count("host_rows")) I.porder.push_back("host_rows");
         I.pacc["host_rows"] += (now_s() - tng0) * 1e3;
     }
 #endif
+    I.rows_ok = !ov;
+    if (!ov) I.rows_tok.assign(tokens, tokens + T), I.rows_pos0 = pos0;
+    if (upev) CK(cudaStreamSynchronize(st));
     // M-RoPE: four positions per token, by cell (see set_positions). Text-only all four are the cell index, as always.
     fill_positions(pos0, T);
     // four separate blocks of max_ctx, not one contiguous run
@@ -1293,6 +1316,7 @@ void Model::forward(const int* tokens, int T, int pos0, float* logits_host, bool
     for (int k = 0; k < 4; ++k)
         CK(cudaMemcpyAsync(I.d_pos + (size_t)k * I.max_T, I.h_pos + (size_t)k * I.max_T, (size_t)T * sizeof(int),
                            cudaMemcpyHostToDevice, st));
+    CK(cudaEventRecord(I.up_ev, st));
 
     const int top_blocks = hp.idx_topk / hp.kpool;
     const bool sparse = (pos0 + T) / hp.kpool > top_blocks && !g_dense_attn;
@@ -1358,11 +1382,13 @@ void Model::body(int T, int pos0, bool sparse, bool all_logits, bool graph, bool
     const int top_blocks = hp.idx_topk / hp.kpool;
     const int nvmax = opt.max_ctx / 4 + 1;
 
-    static const int post_norm = env_int("SOLO_HC_POSTNORM", 1);
+    static const int post_norm = env_int("NEO_HC_POSTNORM", 1);
     bool normed = false;  // xn already holds hc_norm(res) for the next hc_pre (fused into the hc_post before it)
-    // round 7 (SOLO_HC_TAIL): for T <= 8 the hc_post_norm before an hc_pre is folded into it (one persistent launch)
-    static const int tail_on = env_int("SOLO_HC_TAIL", 1);
-    const bool tail = tail_on && post_norm && T <= 8 && g_fused_hc;
+    // round 7 (NEO_HC_TAIL): for T <= 8 the hc_post_norm before an hc_pre is folded into it (one persistent launch)
+    static const int tail_on = env_int("NEO_HC_TAIL", 1);
+    // NEO_HC_TAIL_MAX: windows up to this many tokens take the persistent kernel (16: 9-16 too, fp32 like 1-8; 8: as 0.7.0)
+    static const int tail_max = std::min(16, env_int("NEO_HC_TAIL_MAX", 16));
+    const bool tail = tail_on && post_norm && T <= tail_max && g_fused_hc;
     const float* pend = nullptr;  // block output whose hc_post is still to be applied by the next hc_pre
     auto hc_pre = [&](const float* nw, const DW& di, const DW& upw) {
         if (tail && hc_tail(di, upw, I.res, pend, I.inject, nw, I.xn, I.mixed, I.inject, pend ? 2 : (normed ? 0 : 1), T,
@@ -1378,23 +1404,27 @@ void Model::body(int T, int pos0, bool sparse, bool all_logits, bool graph, bool
         }
         if (!normed) hc_norm(I.res, nw, I.xn, T, E, hp.hc, hp.eps, st);
         normed = false;
+        MARKF("f_hc_norm");
         if (!(T <= 8 && g_fused_hc)) mm(di, I.xn, I.li, T, (int)di.M, st);
+        MARKF("f_hc_di");
         if (T <= 8 && g_fused_hc) {
             const float* part;
             const int P = matvec_partials(di, I.xn, T, &part, st);
             hc_up_mix(upw, part, P, (int)di.M, di.M > n_lo, I.xn, I.mixed, I.inject, T, E, st);
         } else {
             hc_lo(I.li, (int)di.M, n_lo, hp.hc, di.M > n_lo, I.lo, I.inject, T, st);
+            MARKF("f_hc_lo");
             mm(upw, I.lo, I.gate, T, HC, st);
+            MARKF("f_hc_up");
             hc_mix(I.xn, I.gate, I.mixed, T, E, hp.hc, st);
         }
     };
 
-    // test: SOLO_DUMP_RES=DIR and SOLO_DUMP_ROWS=FIRST,N write each layer's FFN output (llama.cpp's ffn_out-N) of tokens
+    // test: NEO_DUMP_RES=DIR and NEO_DUMP_ROWS=FIRST,N write each layer's FFN output (llama.cpp's ffn_out-N) of tokens
     // [FIRST, FIRST + N) of a prompt call, as DIR/ffn_out-N.f32
-    static const char* dump_res = getenv("SOLO_DUMP_RES");
+    static const char* dump_res = getenv("NEO_DUMP_RES");
     int dump_a = 0, dump_n = 0;
-    if (dump_res && getenv("SOLO_DUMP_ROWS")) sscanf(getenv("SOLO_DUMP_ROWS"), "%d,%d", &dump_a, &dump_n);
+    if (dump_res && getenv("NEO_DUMP_ROWS")) sscanf(getenv("NEO_DUMP_ROWS"), "%d,%d", &dump_a, &dump_n);
     const bool dump_now = dump_res && !graph && T > 8 && dump_a >= pos0 && dump_a + dump_n <= pos0 + T;
     for (int il = 0; il < hp.n_layer; ++il) {
         const Layer& L = layers[il];
@@ -1412,7 +1442,9 @@ void Model::body(int T, int pos0, bool sparse, bool all_logits, bool graph, bool
         MARK("hc_pre_attn");
         if (L.recr) {
             const int ri = I.recr_index[il];
+            MARKF("f_hc_mix");
             mm(L.qkvz, I.mixed, I.qkvz, T, C + VD, st);
+            MARKF("f_qkvz");
             float* sstate = I.ssm_state + (size_t)ri * hp.ssm_vh * hp.ssm_state * hp.ssm_state;
             const bool fused = T < g_gemm_min && g_fused_gdn && L.ba.type == T_BF16;
             if (!fused) {
@@ -1421,6 +1453,7 @@ void Model::body(int T, int pos0, bool sparse, bool all_logits, bool graph, bool
             }
             MARK("gdn_in_mm");
             gdn_conv(I.qkvz, C + VD, I.conv_state + (size_t)ri * 3 * C, L.conv_w, I.conv_out, T, C, !deferred, st);
+            MARKF("f_gdn_conv");
             if (fused)
                 gdn_fused(I.conv_out, I.mixed, (const uint16_t*)L.ba.d, L.dt, L.ssm_a, sstate, I.qkvz + C, C + VD,
                           L.ssm_norm, I.gdn_n, T, hp.ssm_kh, hp.ssm_vh, E, hp.eps, !deferred, I.beta, I.g, st);
@@ -1435,6 +1468,7 @@ void Model::body(int T, int pos0, bool sparse, bool all_logits, bool graph, bool
                 CK(cudaMemcpyAsync(I.pend_b + o * hp.ssm_vh, I.beta, (size_t)T * hp.ssm_vh * 4, cudaMemcpyDeviceToDevice, st));
                 CK(cudaMemcpyAsync(I.pend_g + o * hp.ssm_vh, I.g, (size_t)T * hp.ssm_vh * 4, cudaMemcpyDeviceToDevice, st));
             }
+            MARKF("f_gdn_delta");
             if (!fused) gdn_out_norm(I.gdn_o, I.qkvz + C, C + VD, L.ssm_norm, I.gdn_n, T, hp.ssm_vh, hp.eps, st);
             MARK("gdn_core");
             mm(L.ssm_out, I.gdn_n, I.blk_out, T, E, st);
@@ -1650,7 +1684,7 @@ void Model::rollback(int pos) {
 
 bool Model::can_park() const { return im->ks.on; }
 
-#ifdef SOLO_TIMING
+#ifdef NEO_TIMING
 void Model::prof_set_T(int T) { im->prof_T = T; }
 std::vector<std::pair<std::string, double>> Model::prof_take(int* calls) {
     std::vector<std::pair<std::string, double>> out;
@@ -1727,7 +1761,10 @@ void Model::attn_layer(const Layer& L, int T, int pos0, bool sparse, bool graph,
     if (!dpos) dpos = I.d_pos;
     const int E = hp.n_embd;
     const int ai = L.attn_index;
-    if (!kv_only) mm(L.wq, I.mixed, I.qf, T, (int)L.wq.M, st);  // kv_only: qsa_prep's query output is not used
+    MARKF("f_hc_mix");
+    if (!kv_only) mm(L.wq, I.mixed, I.qf, T, (int)L.wq.M, st);
+    MARKF("f_wq");
+     // kv_only: qsa_prep's query output is not used
     mm(L.wk, I.mixed, I.kk, T, (int)L.wk.M, st);
     mm(L.wv, I.mixed, I.vv, T, (int)L.wv.M, st);
     MARK("a_qkv");
@@ -1739,19 +1776,22 @@ void Model::attn_layer(const Layer& L, int T, int pos0, bool sparse, bool graph,
     const int ID = hp.idx_dim;
     const int nvmax = opt.max_ctx / 4 + 1;
     float* pk = I.pk + (size_t)ai * (I.ks.on ? PK_GROUP / 4 : (size_t)nvmax * ID);
+    MARKF("f_a_prep");
     mm(L.idx_k, I.mixed, I.kraw, T, ID, st);
+    MARKF("f_idx_k");
     idx_pool(I.kraw, I.ring + (size_t)ai * 8 * ID, pk, I.kst, L.idx_k_norm, dpos, T, hp.eps, hp.rope_base, hp.n_rot,
              I.max_T, I.d_pos_all, opt.max_ctx, hp.rope_sections, st);
     MARK("a_idxpool");
     if (kv_only) return;
     if (sparse) {
         mm(L.idx_q, I.mixed, I.qidx, T, hp.idx_heads * ID, st);
+        MARKF("f_idx_q");
         idx_select(I.qidx, L.idx_q_norm, pk, I.kst, I.iscore, I.iscore_cap, nvmax, I.cells, I.ncell, dpos, graph ? -1 : pos0, T, hp.idx_heads,
                    hp.idx_topk / hp.kpool, I.lmax, hp.eps, hp.rope_base, hp.n_rot, I.max_T, hp.rope_sections, st);
         MARK("a_select");
-        // test: append the block selections (first cell of each block) of the calls from position SOLO_DUMP_FROM on to FILE.<layer>
-        static const char* dump = getenv("SOLO_DUMP_CELLS");
-        static const int dump_l = env_int("SOLO_DUMP_LAYER", -1), dump_from = env_int("SOLO_DUMP_FROM", 0);  // layer -1: all
+        // test: append the block selections (first cell of each block) of the calls from position NEO_DUMP_FROM on to FILE.<layer>
+        static const char* dump = getenv("NEO_DUMP_CELLS");
+        static const int dump_l = env_int("NEO_DUMP_LAYER", -1), dump_from = env_int("NEO_DUMP_FROM", 0);  // layer -1: all
         if (dump && (ai == dump_l || dump_l < 0) && pos0 >= dump_from) {
             const int nb = hp.idx_topk / hp.kpool;
             std::vector<int> nc(T), cl((size_t)T * I.lmax), bl((size_t)T * nb);
@@ -1774,6 +1814,7 @@ void Model::attn_layer(const Layer& L, int T, int pos0, bool sparse, bool graph,
                sparse ? I.cells : nullptr, sparse ? I.ncell : nullptr, I.lmax, graph ? Impl::GRAPH_NCH : 0);
     MARK("a_attend");
     gate_sigmoid_mul(I.att_o, I.qf, T, hp.n_head, hp.head_dim, st);
+    MARKF("f_att_gate");
     mm(L.wo, I.att_o, I.blk_out, T, E, st);
 }
 
@@ -1785,10 +1826,10 @@ void Model::ffn_layer(const Layer& L, int T) {
     if (srf)
         shared_gu_router(L.gate_sh, L.up_sh, L.sh_gate, L.router, I.mixed, I.sh_h, I.sg, I.rlog, T, st);
     else
-        mm(L.router, I.mixed, I.rlog, T, hp.n_expert, st);
+        { MARKF("f_hc_mix"); mm(L.router, I.mixed, I.rlog, T, hp.n_expert, st); MARKF("f_router_mm"); }
     router_topk(I.rlog, I.eid, I.ew, T, hp.n_expert, hp.n_used, st);
     MARK("router");
-    static const char* dump_eid = getenv("SOLO_DUMP_EIDS");  // test: append each prompt chunk's expert ids to a file
+    static const char* dump_eid = getenv("NEO_DUMP_EIDS");  // test: append each prompt chunk's expert ids to a file
     if (dump_eid && T >= g_gemm_min) {
         std::vector<int> ids((size_t)T * hp.n_used);
         CK(cudaStreamSynchronize(st));
@@ -1802,21 +1843,36 @@ void Model::ffn_layer(const Layer& L, int T) {
     if (T >= g_gemm_min) {
         // tokens grouped by expert, 64-token tiles
         // about T*8/256 tokens per expert: 32-token tiles once that reaches ~24, else 16
-        // SOLO_ETINY=n (<= 8): an expert's last tile of at most n tokens goes to k_gemmS (gemms.cuh), the rest to k_gemmN
-        static const int etiny = std::min(env_int("SOLO_ETINY", 8), 8);
-        const int NU = hp.n_used, MBT = T >= 768 ? 32 : 16, mt = moe_max_tiles(T, NU, hp.n_expert, MBT);
+        // NEO_ETINY=n (<= 8): an expert's last tile of at most n tokens goes to k_gemmS (gemms.cuh), the rest to k_gemmN
+        static const int etiny = std::min(env_int("NEO_ETINY", 8), 8);
+        static const int ebt = env_int("NEO_EBT", 0);  // test: expert tile width from 768 tokens on (0: 32)
+        const int NU = hp.n_used, MBT = T >= 768 ? (ebt ? ebt : 32) : 16, mt = moe_max_tiles(T, NU, hp.n_expert, MBT);
         if (etiny > 0 && T * NU <= 32 * 1024 && gemm_small_ok(L.gate_e) && gemm_small_ok(L.up_e) && gemm_small_ok(L.down_e)) {
             const int moff = moe_mix_off(T, NU, hp.n_expert, MBT);
             moe_build_tiles_mixed(I.eid, T, NU, hp.n_expert, MBT, etiny, I.pairs, I.xrow_tok, I.tiles, I.ntiles, st);
+            MARKF("f_e_tiles");
+            static const int sfirst = env_int("NEO_SMALL_FIRST", 0);  // test: the tiny tiles before the others
             auto gt = [&](const DW& w, const float* x, int ldx, const int* xr, float* y, int ldy, int xn) {
+                if (sfirst) {
+                    gemm_tiles(w, x, ldx, xr, y, ldy, I.pairs, I.tiles + moff, I.ntiles + 1, hp.n_expert, 0, st, 8, 1,
+                               nullptr, 0, xn, true);
+                    MARKF("f_e_small");
+                    gemm_tiles(w, x, ldx, xr, y, ldy, I.pairs, I.tiles, I.ntiles, moff, 0, st, MBT, 1, nullptr, 0, xn, false);
+                    return;
+                }
                 gemm_tiles(w, x, ldx, xr, y, ldy, I.pairs, I.tiles, I.ntiles, moff, 0, st, MBT, 1, nullptr, 0, xn);
+                MARKF("f_e_main");
                 gemm_tiles(w, x, ldx, xr, y, ldy, I.pairs, I.tiles + moff, I.ntiles + 1, hp.n_expert, 0, st, 8, 1,
                            nullptr, 0, xn, false);
             };
             gt(L.gate_e, I.mixed, E, I.xrow_tok, I.eg, hp.n_ff, T);
+            MARKF("f_e_gate");
             gt(L.up_e, I.mixed, E, I.xrow_tok, I.eu, hp.n_ff, T);
+            MARKF("f_e_up");
             silu_mul(I.eg, I.eu, I.eh, T * NU * hp.n_ff, st);
+            MARKF("f_e_silu");
             gt(L.down_e, I.eh, hp.n_ff, I.pairs, I.yp, E, T * NU);
+            MARKF("f_e_down");
         } else {
             moe_build_tiles(I.eid, T, NU, hp.n_expert, MBT, I.pairs, I.xrow_tok, I.tiles, I.ntiles, st);
             gemm_tiles(L.gate_e, I.mixed, E, I.xrow_tok, I.eg, hp.n_ff, I.pairs, I.tiles, I.ntiles, mt, 0, st, MBT, 1, nullptr, 0, T);
@@ -1824,7 +1880,9 @@ void Model::ffn_layer(const Layer& L, int T) {
             silu_mul(I.eg, I.eu, I.eh, T * NU * hp.n_ff, st);
             gemm_tiles(L.down_e, I.eh, hp.n_ff, I.pairs, I.yp, E, I.pairs, I.tiles, I.ntiles, mt, 0, st, MBT, 1, nullptr, 0, T * NU);
         }
+        MARKF("f_e_pre_comb");
         moe_combine(I.yp, I.ew, I.moe, T, NU, E, st);
+        MARKF("f_e_comb");
     } else if (T >= 2 && g_moe_grouped) {
         // a window: tokens grouped by expert, each expert read once
         const int NU = hp.n_used, mt = std::min(hp.n_expert, T * NU);
@@ -1848,9 +1906,12 @@ void Model::ffn_layer(const Layer& L, int T) {
         return;
     }
     mm(L.gate_sh, I.mixed, I.sh_g, T, hp.n_ff_sh, st);
+    MARKF("f_sh_gate");
     mm(L.up_sh, I.mixed, I.sh_u, T, hp.n_ff_sh, st);
+    MARKF("f_sh_up");
     silu_mul(I.sh_g, I.sh_u, I.sh_h, T * hp.n_ff_sh, st);
     mm(L.down_sh, I.sh_h, I.sh_o, T, E, st);
+    MARKF("f_sh_down");
     {
         DW sgw;
         sgw.type = T_F32;
@@ -1859,6 +1920,7 @@ void Model::ffn_layer(const Layer& L, int T) {
         sgw.d = (const uint8_t*)L.sh_gate;
         sgw.row_bytes = (size_t)E * 4;
         mm(sgw, I.mixed, I.sg, T, 1, st);
+        MARKF("f_sh_sg");
     }
     ffn_combine(I.moe, I.sh_o, I.sg, T, E, st);
 }
@@ -1899,18 +1961,27 @@ void Model::mtp_forward(const int* tokens, int T, int pos0, const float* h_dev, 
     if (T > I.max_T) throw std::runtime_error("mtp_forward: too many tokens");
     const int E = hp.n_embd, HC = hp.hc * E;
     CK(cudaStreamSynchronize(st));
-    for (int t = 0; t < T; ++t)
-        memcpy(I.h_rows + (size_t)t * E, I.embd + (size_t)real_tok(tokens[t]) * E * 2, E * 2);
+    // the catch-up of the tokens the trunk just read: their rows are in d_rows already (NEO_MTP_ROWS=0 copies them again)
+    static const int reuse = env_int("NEO_MTP_ROWS", 1);
+    const bool same = reuse && kv_only && I.rows_ok && I.rows_pos0 == pos0 && (int)I.rows_tok.size() == T &&
+                      !memcmp(I.rows_tok.data(), tokens, (size_t)T * sizeof(int));
+    if (!same)
+        for (int t = 0; t < T; ++t)
+            memcpy(I.h_rows + (size_t)t * E, I.embd + (size_t)real_tok(tokens[t]) * E * 2, E * 2);
     fill_positions(pos0, T);  // the same positions as the main model's cells
     // four separate blocks of max_ctx, not one contiguous run
     for (int k = 0; k < 4; ++k)
         CK(cudaMemcpyAsync(I.d_pos_all + (size_t)k * opt.max_ctx, I.h_pos_all + (size_t)k * opt.max_ctx,
                            (size_t)(pos0 + T) * sizeof(int), cudaMemcpyHostToDevice, st));
-    CK(cudaMemcpyAsync(I.d_rows, I.h_rows, (size_t)T * E * 2, cudaMemcpyHostToDevice, st));
+    if (!same) {
+        CK(cudaMemcpyAsync(I.d_rows, I.h_rows, (size_t)T * E * 2, cudaMemcpyHostToDevice, st));
+        I.rows_ok = false;
+    }
     // four separate blocks of max_T, not one contiguous run of 4*T
     for (int k = 0; k < 4; ++k)
         CK(cudaMemcpyAsync(I.d_pos + (size_t)k * I.max_T, I.h_pos + (size_t)k * I.max_T, (size_t)T * sizeof(int),
                            cudaMemcpyHostToDevice, st));
+    CK(cudaEventRecord(I.up_ev, st));
     if (h_dev != I.mtp_hin)
         CK(cudaMemcpyAsync(I.mtp_hin, h_dev, (size_t)T * HC * 4, cudaMemcpyDeviceToDevice, st));
     const bool sparse = (pos0 + T) / hp.kpool > hp.idx_topk / hp.kpool && !g_dense_attn;
@@ -2012,9 +2083,9 @@ void Model::mtp_catchup(const int* toks, int n, int pos0) {
         CK(cudaMemcpyAsync(I.mtp_hin + HC, I.h_all, (size_t)(n - 1) * HC * 4, cudaMemcpyDeviceToDevice, I.st));
     CK(cudaMemcpyAsync(I.mtp_pending, I.h_all + (size_t)(n - 1) * HC, (size_t)HC * 4, cudaMemcpyDeviceToDevice, I.st));
     // a later draft step 0 starts from the trunk residual (mtp_pending), so only the K/V rows of these tokens matter
-    static const bool kv_only = env_int("SOLO_MTP_KV", 1);  // 0 = the whole block
+    static const bool kv_only = env_int("NEO_MTP_KV", 1);  // 0 = the whole block
     mtp_forward(toks, n, pos0, I.mtp_hin, nullptr, kv_only);
-    static const char* dump = getenv("SOLO_DUMP_MTP");  // test: the MTP layer's K/V rows, index keys and ring after this call
+    static const char* dump = getenv("NEO_DUMP_MTP");  // test: the MTP layer's K/V rows, index keys and ring after this call
     if (dump && !I.ks.on) {
         const int ai = layers[hp.n_layer].attn_index, nvmax = opt.max_ctx / 4 + 1, N = pos0 + n;
         const size_t rb = (size_t)hp.n_kv * I.kv_row_bytes, off = (size_t)ai * opt.max_ctx * rb;
@@ -2040,7 +2111,7 @@ void Model::mtp_draft(int tok, int pos, int step) {
     CK(cudaMemcpyAsync(I.mtp_hin, step == 0 ? I.mtp_pending : I.mtp_hout, (size_t)HC * 4, cudaMemcpyDeviceToDevice,
                        I.st));
     mtp_forward(&tok, 1, pos, I.mtp_hin, (float*)1);  // non-null: compute logits (not copied, see mtp_body)
-    static const char* dump = getenv("SOLO_DUMP_DRAFT");  // test: append the draft logits of every draft step
+    static const char* dump = getenv("NEO_DUMP_DRAFT");  // test: append the draft logits of every draft step
     if (dump) {
         std::vector<float> lg(I.last_V);
         CK(cudaStreamSynchronize(I.st));

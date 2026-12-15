@@ -3,6 +3,7 @@
 enable copies the helper to /usr/local/lib/neo/ (root-owned, so the root service never runs a file a user can edit) and
 installs neo-hardware.service. It needs sudo. Nothing changes on the machine until the page changes something.
 """
+import json
 import os
 import shutil
 import subprocess
@@ -15,6 +16,8 @@ LIB = "/usr/local/lib/neo"
 UNIT = "neo-hardware.service"
 UNIT_FILE = f"/etc/systemd/system/{UNIT}"
 PORT = 18089
+SETTINGS = "/etc/neo/hardware.json"
+BEFORE = "/etc/neo/hardware-before.json"  # the machine as it was when the helper first started
 
 SERVICE = """[Unit]
 Description=Project Neo hardware helper: processor, card and fan settings for the web page's Hardware tab
@@ -80,17 +83,48 @@ def enable(dry_run=False):
     return 0
 
 
+def boot_off(path=None):
+    """Saved settings stay, but none of them applies at boot any more: apply_at_boot is set false in the file and in its
+    .bak (the helper's copy of the save before), so a helper enabled again later starts by changing nothing. Returns the
+    files changed. A file that is not valid JSON is removed, since what it would do cannot be known."""
+    path, changed = path or SETTINGS, []
+    for p in (path, path + ".bak", path + ".tmp"):
+        if not os.path.exists(p):
+            continue
+        try:
+            with open(p, encoding="utf-8") as f:
+                s = json.load(f)
+            if not isinstance(s, dict):
+                raise ValueError("not an object")
+        except (OSError, ValueError):
+            os.remove(p)
+            changed.append(p)
+            continue
+        if s.get("apply_at_boot") is not False:
+            s["apply_at_boot"] = False
+            tmp = p + ".off"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(s, f, indent=2)
+            os.replace(tmp, p)
+            changed.append(p)
+    return changed
+
+
 def disable():
     if os.geteuid() != 0:
         raise Stop("Removing the helper needs the administrator.", "Run it with sudo:  sudo ./neo hardware disable")
     for cmd in (["systemctl", "disable", "--now", UNIT],):
         subprocess.run(cmd, capture_output=True, text=True)
-    for p in (UNIT_FILE, f"{LIB}/neo_hardware.py"):
+    # the helper put the machine back as it was when it stopped; next time it starts from the machine as it is then
+    for p in (UNIT_FILE, f"{LIB}/neo_hardware.py", BEFORE):
         if os.path.exists(p):
             os.remove(p)
     subprocess.run(["systemctl", "daemon-reload"], capture_output=True)
-    ui.ok("The hardware helper is removed; the fans went back to the board and the cards to stock clocks. "
-          "Saved settings stay in /etc/neo/hardware.json.")
+    boot_off()
+    ui.ok("The hardware helper is removed; fans, clocks, power limits and the processor's settings are as they were before it.")
+    if os.path.exists(SETTINGS):
+        ui.say(f"Saved settings stay in {SETTINGS}, with \"apply at boot\" off: nothing of them is applied, also if the helper is "
+               "enabled again, until you tick it on the page.")
     return 0
 
 

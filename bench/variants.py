@@ -42,7 +42,7 @@ def right(content, answers):
 
 def run(url, model, out, mx):
     sys.path.insert(0, os.path.join(HERE, "..", "server"))
-    import solo_server as s
+    import neo_server as s
     tok = s.build_tokenizer(s.read_gguf_kv(model))[0]
     n = lambda t: len(tok.encode(t, add_special_tokens=False).ids) if t else 0  # noqa: E731
     done = {json.loads(l)["id"] for l in open(out)} if os.path.exists(out) else set()

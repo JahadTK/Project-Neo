@@ -1,4 +1,4 @@
-// Project Neo: k_gemmL, k_gemmN (gemmn.cuh) with slice-owned weight staging (SOLO_GN_L). Included after gemmn.cuh.
+// Project Neo: k_gemmL, k_gemmN (gemmn.cuh) with slice-owned weight staging (NEO_GN_L). Included after gemmn.cuh.
 //
 // k_gemmN's staging threads fetch 16 values of their row per stage, so the words of a 64-value slice (and its scales)
 // are requested again for every 16 values, and the 32-byte sectors around them for every stage. Here a staging thread

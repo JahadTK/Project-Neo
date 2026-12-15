@@ -3,6 +3,7 @@ import contextlib
 import hashlib
 import http.server
 import io
+import json
 import os
 import re
 import shutil
@@ -21,7 +22,7 @@ os.makedirs(os.environ["HOME"])
 os.makedirs(os.environ["NEO_INSTALL"])
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 sys.dont_write_bytecode = True
-from neolib import conf, doctor, engine, models, net, proc, system as S, ui  # noqa: E402
+from neolib import conf, doctor, engine, hardware, models, net, proc, system as S, ui  # noqa: E402
 from neolib.ui import Stop  # noqa: E402
 
 DATA = {models.SPLIT1: os.urandom(3_000_000), models.NGRAM: os.urandom(5_000_000)}
@@ -553,9 +554,9 @@ class Settings(Base):
         self.assertIn("line 4", out)
 
     def test_values(self):
-        for k, v, want in (("context", "96k", "98304"), ("host", "network", "0.0.0.0"), ("gpus", "0, 1", "0,1")):
+        for k, v, want in (("context", "96k", "98304"), ("context", "1M", "1048576"), ("context", "1048576", "1048576"), ("host", "network", "0.0.0.0"), ("gpus", "0, 1", "0,1")):
             self.assertEqual(conf.check(k, v), want)
-        for k, v in (("context", "1M"), ("port", "80"), ("port", "x"), ("gpus", "a"), ("reasoning", "lots"), ("api_key", "short"), ("host", "a b")):
+        for k, v in (("context", "2M"), ("context", "1048577"), ("port", "80"), ("port", "x"), ("gpus", "a"), ("reasoning", "lots"), ("api_key", "short"), ("host", "a b")):
             with self.assertRaises(ValueError):
                 conf.check(k, v)
         # the engine options of 0.6.0 (the web page's "More engine options")
@@ -733,6 +734,51 @@ class Processes(Base):
             self.assertEqual(S.port_free("127.0.0.1", port)[0], False)
             self.assertEqual(S.port_holder(port)[0], os.getpid())
         self.assertTrue(S.port_free("127.0.0.1", port)[0])
+
+
+class Hardware(Base):
+    """./neo hardware disable leaves nothing that could apply at boot later (0.8.0: a live test had left apply_at_boot on)."""
+
+    def files(self, d, **saved):
+        for name, value in saved.items():
+            with open(os.path.join(d, name), "w", encoding="utf-8") as f:
+                f.write(value if isinstance(value, str) else json.dumps(value))
+
+    def test_boot_off(self):
+        d = self.dir
+        cfg = os.path.join(d, "hardware.json")
+        s = {"apply_at_boot": True, "gpu": {"power_limits": {"0": 175}}, "fans": {"1": {"mode": "fixed", "pct": 70}}}
+        self.files(d, **{"hardware.json": s, "hardware.json.bak": dict(s, apply_at_boot=True), "hardware.json.tmp": "{broken"})
+        self.assertEqual(sorted(hardware.boot_off(cfg)), sorted([cfg, cfg + ".bak", cfg + ".tmp"]))
+        with open(cfg, encoding="utf-8") as f:
+            self.assertEqual(json.load(f), dict(s, apply_at_boot=False))  # the values stay, only boot is off
+        with open(cfg + ".bak", encoding="utf-8") as f:
+            self.assertIs(json.load(f)["apply_at_boot"], False)
+        self.assertFalse(os.path.exists(cfg + ".tmp"))  # not readable: what it would do is unknown, so it goes
+        self.assertEqual(hardware.boot_off(cfg), [])  # nothing more to do
+        self.assertEqual(hardware.boot_off(os.path.join(d, "none.json")), [])  # no file: nothing
+
+    def test_disable(self):
+        d = self.dir
+        cfg, unit, lib = os.path.join(d, "hardware.json"), os.path.join(d, "neo-hardware.service"), os.path.join(d, "lib")
+        os.makedirs(lib)
+        self.files(d, **{"hardware.json": {"apply_at_boot": True, "cpu": {"turbo": False}}, "neo-hardware.service": "[Unit]"})
+        self.files(lib, **{"neo_hardware.py": "#"})
+        before = os.path.join(d, "hardware-before.json")
+        self.files(d, **{"hardware-before.json": {}})
+        calls = []
+        with mock.patch.object(hardware, "SETTINGS", cfg), mock.patch.object(hardware, "UNIT_FILE", unit), \
+                mock.patch.object(hardware, "LIB", lib), mock.patch.object(hardware, "BEFORE", before), \
+                mock.patch.object(hardware.os, "geteuid", return_value=0, create=True), \
+                mock.patch.object(hardware.subprocess, "run", side_effect=lambda c, **k: calls.append(c)):
+            rc, text = quiet(hardware.disable)
+        self.assertEqual(rc, 0)
+        self.assertIn('"apply at boot" off', text)
+        self.assertIn(["systemctl", "disable", "--now", "neo-hardware.service"], calls)
+        for p in (unit, os.path.join(lib, "neo_hardware.py"), before):
+            self.assertFalse(os.path.exists(p), p)
+        with open(cfg, encoding="utf-8") as f:
+            self.assertEqual(json.load(f), {"apply_at_boot": False, "cpu": {"turbo": False}})
 
 
 if __name__ == "__main__":

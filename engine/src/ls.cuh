@@ -41,7 +41,7 @@ __device__ __forceinline__ uint32_t ls_prmt(uint32_t a, uint32_t b, uint32_t sel
     asm("prmt.b32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(sel));
     return r;
 }
-#define SOLO_PRMT(a, b, sel) ls_prmt((a), (b), (sel))
+#define NEO_PRMT(a, b, sel) ls_prmt((a), (b), (sel))
 
 // field of `bits` bits at bit position pos of the slice's words (pos + bits <= 32*NW)
 template <int NW>
@@ -134,7 +134,7 @@ static __global__ void k_q8l_pack(const uint8_t* __restrict__ src, uint8_t* __re
 // ------------------------------------------------------------------ exact dequantization (GEMM tiles, checks)
 // dq8<T_xL>(row, sb, j, v): values [256 sb + 8 j, +8), the same floats as dq8 of the original type
 // Only the words of the 8 values are read (the GEMM tile loaders call this per 8 values).
-#define SOLO_LS_DQ_HEAD(TT)                                                                                     \
+#define NEO_LS_DQ_HEAD(TT)                                                                                     \
     const int i = 4 * sb + j / 8, l = i % 32, g8 = j % 8;                                                       \
     const uint8_t* base = row + (size_t)(i / 32) * ls_chunk_bytes<TT>();                                        \
     const uint32_t* wv = (const uint32_t*)base;
@@ -146,7 +146,7 @@ __device__ __forceinline__ uint32_t ls_dd(const uint32_t* dw, int l) {
 }
 
 template <> __device__ __forceinline__ void dq8<T_Q5L>(const uint8_t* __restrict__ row, int sb, int j, float* v) {
-    SOLO_LS_DQ_HEAD(T_Q5L)
+    NEO_LS_DQ_HEAD(T_Q5L)
     const int bit0 = 40 * g8, w0 = bit0 / 32;
     const uint32_t q[2] = {wv[w0 * 32 + l], wv[(w0 + 1) * 32 + l]};
     const uint32_t D = wv[10 * 32 + l], dd = ls_dd(wv + 10 * 32, l);
@@ -161,7 +161,7 @@ template <> __device__ __forceinline__ void dq8<T_Q5L>(const uint8_t* __restrict
 }
 
 template <> __device__ __forceinline__ void dq8<T_Q4L>(const uint8_t* __restrict__ row, int sb, int j, float* v) {
-    SOLO_LS_DQ_HEAD(T_Q4L)
+    NEO_LS_DQ_HEAD(T_Q4L)
     const uint32_t q = wv[g8 * 32 + l];
     const uint32_t D = wv[8 * 32 + l], dd = ls_dd(wv + 8 * 32, l);
     const half2 dm = *(const half2*)&dd;
@@ -175,7 +175,7 @@ template <> __device__ __forceinline__ void dq8<T_Q4L>(const uint8_t* __restrict
 }
 
 template <> __device__ __forceinline__ void dq8<T_Q6L>(const uint8_t* __restrict__ row, int sb, int j, float* v) {
-    SOLO_LS_DQ_HEAD(T_Q6L)
+    NEO_LS_DQ_HEAD(T_Q6L)
     const int bit0 = 48 * g8, w0 = bit0 / 32;
     const uint32_t q[2] = {wv[w0 * 32 + l], wv[(w0 + 1) * 32 + l]};
     const float d = __half2float(((const __half*)(base + 13 * 128))[l / 4]);
@@ -185,7 +185,7 @@ template <> __device__ __forceinline__ void dq8<T_Q6L>(const uint8_t* __restrict
 }
 
 template <> __device__ __forceinline__ void dq8<T_I4L>(const uint8_t* __restrict__ row, int sb, int j, float* v) {
-    SOLO_LS_DQ_HEAD(T_I4L)
+    NEO_LS_DQ_HEAD(T_I4L)
     const uint32_t q = wv[g8 * 32 + l];
     const uint16_t* aux = (const uint16_t*)(base + 8 * 128);
     const uint2 a4 = *(const uint2*)(aux + (l & ~3));
@@ -248,8 +248,8 @@ __device__ __forceinline__ I4Tab i4_tab() {
 // four table bytes (value + 128) for the 4 indices in the low 16 bits of w
 __device__ __forceinline__ uint32_t i4_look4(const I4Tab& tb, uint32_t w) {
     const uint32_t s = w & 0x7777u;
-    const uint32_t lo = SOLO_PRMT(tb.t[0], tb.t[1], s), hi = SOLO_PRMT(tb.t[2], tb.t[3], s);
-    return SOLO_PRMT(lo, hi, ((w >> 1) & 0x4444u) | 0x3210u);
+    const uint32_t lo = NEO_PRMT(tb.t[0], tb.t[1], s), hi = NEO_PRMT(tb.t[2], tb.t[3], s);
+    return NEO_PRMT(lo, hi, ((w >> 1) & 0x4444u) | 0x3210u);
 }
 
 constexpr uint32_t LS_MAGIC = 0x4B000000u;
@@ -335,7 +335,7 @@ __device__ __forceinline__ float ls_dot1(const LSRow<T>& s, const float* xs, flo
                 const uint32_t bv = i4_look4(tb, s.q[j] >> (16 * hh));
 #pragma unroll
                 for (int k = 0; k < 4; ++k) {
-                    const float v = __uint_as_float(SOLO_PRMT(bv, LS_MAGIC, 0x7540u + k)) - (8388608.0f + 128.0f);
+                    const float v = __uint_as_float(NEO_PRMT(bv, LS_MAGIC, 0x7540u + k)) - (8388608.0f + 128.0f);
                     a[j / 4][k & 1] = fmaf(v, xs[8 * j + 4 * hh + k], a[j / 4][k & 1]);
                 }
             }
@@ -355,8 +355,8 @@ __device__ __forceinline__ void ls_g8(const LSRow<T>& s, int g8, const I4Tab& tb
     if constexpr (T == T_Q4L || T == T_I4L) {
         const uint32_t w = s.q[g8];
         if constexpr (T == T_Q4L) {
-            w0 = SOLO_PRMT(w & 0x0F0F0F0Fu, (w >> 4) & 0x0F0F0F0Fu, 0x5140u);
-            w1 = SOLO_PRMT(w & 0x0F0F0F0Fu, (w >> 4) & 0x0F0F0F0Fu, 0x7362u);
+            w0 = NEO_PRMT(w & 0x0F0F0F0Fu, (w >> 4) & 0x0F0F0F0Fu, 0x5140u);
+            w1 = NEO_PRMT(w & 0x0F0F0F0Fu, (w >> 4) & 0x0F0F0F0Fu, 0x7362u);
         } else {
             w0 = i4_look4(tb, w);
             w1 = i4_look4(tb, w >> 16);

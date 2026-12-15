@@ -1,0 +1,72 @@
+# The tests that need no card: setup, the server's request side, constrained output on the real tokenizer, and the
+# release engine built with the pinned toolchain. Each step is .github/ci/run.sh, which runs the same way by hand.
+name: tests
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python:
+    name: setup and server (Python ${{ matrix.python }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.9", "3.12"]   # the oldest Python setup supports, and Ubuntu 24.04's
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: tests
+        run: PYTHON=python .github/ci/run.sh python
+
+  pin:
+    name: setup/engine.json matches the source
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: .github/ci/run.sh pin
+
+  constrain:
+    name: constrained output (CPU-only library, real tokenizer)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@v4
+        with:
+          path: .ci/tokenizer.gguf
+          key: tokenizer-${{ hashFiles('.github/ci/tokenizer.py') }}
+      - name: tests
+        run: PYTHON=python .github/ci/run.sh constrain
+
+  engine:
+    name: release engine builds (pinned toolchain, no card)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: .neo/toolchain
+          key: toolchain-${{ hashFiles('setup/toolchain-linux-64.lock') }}
+      - name: build
+        run: JOBS=4 .github/ci/run.sh engine

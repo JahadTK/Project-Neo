@@ -3,9 +3,9 @@
 
     python bench/step_report.py DIR
 
-DIR holds steps.csv (bench_steps with SOLO_PROF=1), steps-wall.csv (the same without the profiler, for honest wall
+DIR holds steps.csv (bench_steps with NEO_PROF=1), steps-wall.csv (the same without the profiler, for honest wall
 times), steps-32k.csv (prompt slices up to 2048: bench_steps --batch 2048), tensors.csv (bench/gguf_tensors.py) and
-eids-*.bin (SOLO_DUMP_EIDS of solo_cli on several different texts: the experts each token chose, per layer).
+eids-*.bin (NEO_DUMP_EIDS of neo_cli on several different texts: the experts each token chose, per layer).
 Writes DIR/report.md and DIR/steps.png. Needs numpy and matplotlib."""
 import csv
 import glob

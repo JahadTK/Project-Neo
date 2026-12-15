@@ -3,7 +3,7 @@
 
   hesitation.py run URL OUT.jsonl [--prompts bench/hesitation_prompts.json] [--think-max 8192] [--plain-max 2500]
       [--ids c05,c07] [--temp 0] [--seed 1]
-      Sends every prompt (greedy, fixed seed) to an OpenAI-compatible server (Neo's solo_server.py or llama.cpp's
+      Sends every prompt (greedy, fixed seed) to an OpenAI-compatible server (Neo's neo_server.py or llama.cpp's
       llama-server, bench/llama_ref.sh) and appends one JSON line per answer. Resumes: ids already in OUT are skipped.
   hesitation.py report LABEL=OUT.jsonl [LABEL=OUT.jsonl ...] [--pair A,B ...] [--boot 10000]
       Counts hesitation markers per 1,000 generated tokens (reasoning + answer text, fenced code blocks excluded from

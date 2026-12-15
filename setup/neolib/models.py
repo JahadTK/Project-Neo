@@ -294,7 +294,7 @@ def running():
     """Model files of Project Neo servers that this user runs right now (started by hand, too)."""
     for d in glob.glob("/proc/[0-9]*/cmdline"):
         a = S.read(d).split("\0")
-        if any(os.path.basename(x) in ("solo_server.py", "multi_gpu_server.py") for x in a[:5]):
+        if any(os.path.basename(x) in ("neo_server.py", "solo_server.py", "multi_gpu_server.py") for x in a[:5]):
             yield from (x for x in a if x.endswith(".gguf") and not x.startswith(conf.STATE))
 
 

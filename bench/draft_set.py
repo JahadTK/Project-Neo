@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """draft_set.py OUT CORPUS.jsonl...: count the generated token ids of draft_corpus.py runs and write the ids in
 descending frequency (ties: lower id first), one per line, so the first N lines are the N-token draft set
-(SOLO_DRAFT_SET=OUT SOLO_DRAFT_VOCAB=N). Tokens never generated follow in id order to fill the vocabulary list
+(NEO_DRAFT_SET=OUT NEO_DRAFT_VOCAB=N). Tokens never generated follow in id order to fill the vocabulary list
 up to 65536. Prints coverage: the share of generated tokens inside the first N, counted on even prompts and
 measured on odd ones (held out), for the current id-order set and the new one."""
 import collections

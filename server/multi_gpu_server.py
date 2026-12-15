@@ -4,9 +4,9 @@
 # cards add throughput rather than splitting one answer. The cards share one conversation store, so a conversation parked
 # on one card can be resumed on another in ~20-50 ms instead of being read again.
 #
-# This file only sets up the cards; the HTTP side, the tokenizer and the request path are solo_server's, unchanged.
+# This file only sets up the cards; the HTTP side, the tokenizer and the request path are neo_server's, unchanged.
 #
-#   multi_gpu_server.py MODEL.gguf --gpus 0,1,2 [--port 8094] [--ctx 65536] [--lib PATH] [solo_server options]
+#   multi_gpu_server.py MODEL.gguf --gpus 0,1,2 [--port 8094] [--ctx 65536] [--lib PATH] [neo_server options]
 #
 # NEO_GPUS does the same as --gpus (server/run_unity.sh sets it).
 import argparse
@@ -16,7 +16,7 @@ import sys
 import threading
 
 import pool
-import solo_server
+import neo_server
 
 
 def parse_gpus(text):
@@ -37,14 +37,14 @@ def parse_gpus(text):
 
 
 def main():
-    # --gpus is ours; everything else belongs to solo_server, so its --help stays the truth for the rest
+    # --gpus is ours; everything else belongs to neo_server, so its --help stays the truth for the rest
     ap = argparse.ArgumentParser(add_help=False)
     ap.add_argument("--gpus", default=os.environ.get("NEO_GPUS", ""))
     known, rest = ap.parse_known_args()
     gpus = parse_gpus(known.gpus)
-    # one card works too: it is the same server, which can then take more cards while it runs (solo_server.add_card)
+    # one card works too: it is the same server, which can then take more cards while it runs (neo_server.add_card)
     sys.argv = [sys.argv[0], *rest]
-    solo_server.main(gpus=gpus)
+    neo_server.main(gpus=gpus)
 
 
 if __name__ == "__main__":

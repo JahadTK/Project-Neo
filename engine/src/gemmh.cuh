@@ -1,4 +1,4 @@
-// Project Neo: half2 prompt GEMM (SOLO_GEMM_H2, DEFAULT on since 2026-12-09, chosen after quality gates; =0 is the fp32 fallback). Included by gemm.cu only.
+// Project Neo: half2 prompt GEMM (NEO_GEMM_H2, DEFAULT on since 2026-12-09, chosen after quality gates; =0 is the fp32 fallback). Included by gemm.cu only.
 //
 // What is fp16 and why it cannot overflow:
 // - Weights: every value is written as d * q - m with q an integer, |q| <= 128, so q is exact in fp16. d (the
@@ -26,18 +26,18 @@ template <int T> __host__ __device__ constexpr bool gh_type() {
            T == T_Q5L || T == T_Q6L || T == T_I4L || T == T_IQ2_XXS || T == T_IQ2_XS || T == T_IQ2_S ||
            T == T_IQ3_XXS || T == T_IQ3_S || T == T_IQ1_M || T == T_I3L || T == T_I3L8 || d2_type<T>();
 }
-// SOLO_GH_FLUSH=32 build: fp16 partials of up to 32 terms (one per k of a per-32 scale block), activations in
+// NEO_GH_FLUSH=32 build: fp16 partials of up to 32 terms (one per k of a per-32 scale block), activations in
 // [4, 8): |sum| < 32 * 128 * 8 = 32768. Types with per-16 scales still flush every 16 terms.
-#ifndef SOLO_GH_FLUSH
-#define SOLO_GH_FLUSH 16
+#ifndef NEO_GH_FLUSH
+#define NEO_GH_FLUSH 16
 #endif
-#if SOLO_GH_FLUSH == 32
+#if NEO_GH_FLUSH == 32
 #define GH_XEXP 3
 #else
 #define GH_XEXP 4
 #endif
 template <int T> __host__ __device__ constexpr int gh_flush() {
-    return (SOLO_GH_FLUSH == 32 && !(T == T_Q6_K || T == T_Q6L || T == T_IQ2_XS || T == T_IQ2_S || T == T_IQ1_M || T == T_2XSL || T == T_2SL)) ? 32 : 16;
+    return (NEO_GH_FLUSH == 32 && !(T == T_Q6_K || T == T_Q6L || T == T_IQ2_XS || T == T_IQ2_S || T == T_IQ1_M || T == T_2XSL || T == T_2SL)) ? 32 : 16;
 }
 template <int T> __host__ __device__ constexpr bool gh_min() {
     return T == T_Q4_K || T == T_Q5_K || T == T_Q4L || T == T_Q5L;
@@ -104,7 +104,7 @@ __device__ __forceinline__ void dqi(const uint8_t* __restrict__ row, int sb, int
 #pragma unroll
         for (int e = 0; e < 8; ++e) q[e] = (int)tb.kv[hi ? (q4[e] >> 4) : (q4[e] & 0xf)];
     } else if constexpr (T == T_Q4L) {
-        SOLO_LS_DQ_HEAD(T_Q4L)
+        NEO_LS_DQ_HEAD(T_Q4L)
         const uint32_t qw = wv[g8 * 32 + l];
         const uint32_t D = wv[8 * 32 + l], dd = ls_dd(wv + 8 * 32, l);
         const half2 dm = *(const half2*)&dd;
@@ -114,7 +114,7 @@ __device__ __forceinline__ void dqi(const uint8_t* __restrict__ row, int sb, int
 #pragma unroll
         for (int e = 0; e < 8; ++e) q[e] = (int)(int)((qw >> (4 * e)) & 0xF);
     } else if constexpr (T == T_Q5L) {
-        SOLO_LS_DQ_HEAD(T_Q5L)
+        NEO_LS_DQ_HEAD(T_Q5L)
         const int bit0 = 40 * g8, w0 = bit0 / 32;
         const uint32_t qw[2] = {wv[w0 * 32 + l], wv[(w0 + 1) * 32 + l]};
         const uint32_t D = wv[10 * 32 + l], dd = ls_dd(wv + 10 * 32, l);
@@ -125,7 +125,7 @@ __device__ __forceinline__ void dqi(const uint8_t* __restrict__ row, int sb, int
 #pragma unroll
         for (int e = 0; e < 8; ++e) q[e] = (int)(int)ls_field(qw, bit0 % 32 + 5 * e, 5);
     } else if constexpr (T == T_Q6L) {
-        SOLO_LS_DQ_HEAD(T_Q6L)
+        NEO_LS_DQ_HEAD(T_Q6L)
         const int bit0 = 48 * g8, w0 = bit0 / 32;
         const uint32_t qw[2] = {wv[w0 * 32 + l], wv[(w0 + 1) * 32 + l]};
         const float dsb = __half2float(((const __half*)(base + 13 * 128))[l / 4]);
@@ -134,7 +134,7 @@ __device__ __forceinline__ void dqi(const uint8_t* __restrict__ row, int sb, int
 #pragma unroll
         for (int e = 0; e < 8; ++e) q[e] = (int)((int8_t)ls_field(qw, bit0 % 32 + 6 * e, 6) - 32);
     } else if constexpr (T == T_I4L) {
-        SOLO_LS_DQ_HEAD(T_I4L)
+        NEO_LS_DQ_HEAD(T_I4L)
         const uint32_t qw = wv[g8 * 32 + l];
         const uint16_t* aux = (const uint16_t*)(base + 8 * 128);
         const uint2 a4 = *(const uint2*)(aux + (l & ~3));

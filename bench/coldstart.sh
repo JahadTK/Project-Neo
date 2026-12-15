@@ -1,6 +1,6 @@
 #!/bin/bash
-# coldstart.sh TREE GPU PORT: SOLO_NGRAM_WARM cold-start check. Each run evicts both model files from the page cache
-# (posix_fadvise DONTNEED, no root needed), starts a fresh server with SOLO_NGRAM_WARM=1 or 0 (loop guard off), and runs
+# coldstart.sh TREE GPU PORT: NEO_NGRAM_WARM cold-start check. Each run evicts both model files from the page cache
+# (posix_fadvise DONTNEED, no root needed), starts a fresh server with NEO_NGRAM_WARM=1 or 0 (loop guard off), and runs
 # bench.py fresh right away (the first requests after a cold load), then once more (warm). Order: 1 0 1 0.
 # Results $NEO_OUT/ab/cold-warm{0,1}-runN.*  Settings: bench/env.sh.
 . "$(dirname "$0")/env.sh"
@@ -22,7 +22,7 @@ for w in 1 0 1 0; do
   n=$((n + 1))
   evict
   t0=$(date +%s.%N)
-  neo_start "$T" "$GPU" "$PORT" SOLO_NGRAM_WARM=$w SOLO_LOOP_GUARD=off || exit 1
+  neo_start "$T" "$GPU" "$PORT" NEO_NGRAM_WARM=$w NEO_LOOP_GUARD=off || exit 1
   t1=$(date +%s.%N)
   for k in 1 2; do
     neo_bench "$PORT" fresh "$OUT/cold-warm$w-run$n-$k.json"

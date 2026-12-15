@@ -24,7 +24,7 @@ int main(int argc, char** argv) {
         else if (a == "--card") card = atoi(argv[++i]);
         else if (a == "--tokfile") tokfile = argv[++i];
     }
-    setenv("SOLO_KV_STREAM", "1", 0);
+    setenv("NEO_KV_STREAM", "1", 0);
     void* L = dlopen(lib, RTLD_NOW);
     if (!L) { fprintf(stderr, "cannot load %s: %s\n", lib, dlerror()); return 2; }
     auto open_ = (void*(*)(const char*, int, int, int, int))dlsym(L, "solo_open");

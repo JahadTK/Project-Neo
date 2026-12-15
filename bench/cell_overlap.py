@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """cell_overlap.py DUMP: how much the sparse-attention block selections of neighbouring query tokens overlap.
-DUMP is written by SOLO_DUMP_CELLS (model.cu): per chunk int32 T, lmax, ncell[T], cells[T][lmax]."""
+DUMP is written by NEO_DUMP_CELLS (model.cu): per chunk int32 T, lmax, ncell[T], cells[T][lmax]."""
 import sys
 import numpy as np
 

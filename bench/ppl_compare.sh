@@ -1,5 +1,5 @@
 #!/bin/bash
-# ppl_compare.sh TEXT_PREFIX [CHUNKS] [CTK]: perplexity of llama.cpp (llama-perplexity) and Project Neo (solo_cli
+# ppl_compare.sh TEXT_PREFIX [CHUNKS] [CTK]: perplexity of llama.cpp (llama-perplexity) and Project Neo (neo_cli
 # --ppl) on the same token file, 512-token chunks, the second half of each chunk scored (llama-perplexity's method).
 # TEXT_PREFIX.txt is the text, TEXT_PREFIX.tokens its ids (ref_llama --tokenize-only). Needs LLAMA_CPP_BIN.
 # Settings: bench/env.sh.
@@ -15,6 +15,6 @@ export CUDA_VISIBLE_DEVICES=${GPU:-0}
   --chunks "$CH" 2>&1 | grep -E "Final estimate|^\[" | tail -3 > "$T.llama-$CTK.txt"
 head -n $((CH * 512)) "$T.tokens" > "$T.tokens.cut"
 KV=""; [ "$CTK" = f16 ] && KV=--f16kv
-"$E/solo_cli" "$NEO_MODEL" --tokens "$T.tokens.cut" --ppl 512 --ctx 1024 --batch 512 $KV 2>&1 | tail -2 > "$T.solo-$CTK.txt"
+"$E/neo_cli" "$NEO_MODEL" --tokens "$T.tokens.cut" --ppl 512 --ctx 1024 --batch 512 $KV 2>&1 | tail -2 > "$T.solo-$CTK.txt"
 echo "llama.cpp: $(tail -1 "$T.llama-$CTK.txt")"
 echo "neo:       $(tail -1 "$T.solo-$CTK.txt")"

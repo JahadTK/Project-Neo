@@ -10,7 +10,7 @@ the server distributes requests over the cards and moves a conversation between 
 busy. A conversation that moves must produce the same answers as one that never moved.
 
 Non-goals for 0.5.0: tensor parallelism (one request across several cards), images, the monitor page, renaming
-`SOLO_*`.
+`NEO_*`.
 
 ## 2. Decisions (confirmed by the user)
 
@@ -47,7 +47,7 @@ Non-goals for 0.5.0: tensor parallelism (one request across several cards), imag
 ## 4. Engine changes (`engine/src`)
 
 All additive: `solo_open` and every existing entry point keep their behaviour, so the 0.4.0 engine file stays usable
-and `engine/tools/solo_cli.cpp` is untouched.
+and `engine/tools/neo_cli.cpp` is untouched.
 
 ### 4.1 New C API (`api.cpp`, `api.h`)
 
@@ -103,13 +103,13 @@ at the same time.
 
 ## 5. Server changes (`server/`)
 
-`solo_server.py` is 897 lines of module-global `ENGINE`/`QUEUE`/`ARGS`. It is refactored **once** into three layers,
+`neo_server.py` is 897 lines of module-global `ENGINE`/`QUEUE`/`ARGS`. It is refactored **once** into three layers,
 with no duplicated request path:
 
 | File | Contents |
 | --- | --- |
 | `server/pool.py` *(new)* | `Worker` (one `Engine`, one `serving.Queue`, its card, its current conversation) and `Pool` (N workers, affinity map, `turn(key, client)` context manager that reserves a worker and performs the handover). No HTTP, no tokenizer: unit-testable. |
-| `server/solo_server.py` | Keeps the tokenizer, template, `chat_prompt`, `check_fields`, `generate`, `forced_call`, `Handler`, `main`. `generate`/`forced_call` take the `Worker` instead of the module globals. `main` builds a **one-worker pool** and serves. `./neo` and `server/run.sh` keep working unchanged. |
+| `server/neo_server.py` | Keeps the tokenizer, template, `chat_prompt`, `check_fields`, `generate`, `forced_call`, `Handler`, `main`. `generate`/`forced_call` take the `Worker` instead of the module globals. `main` builds a **one-worker pool** and serves. `./neo` and `server/run.sh` keep working unchanged. |
 | `server/multi_gpu_server.py` *(new, already referenced by `run_unity.sh`)* | `main` builds an N-worker pool from `NEO_GPUS`, then serves the same `Handler` on one port. |
 
 Routing in `Pool.turn(key, client)`:
@@ -195,7 +195,7 @@ Run on the test machine, 3x P100, stock clocks, 175 W, 64K context:
 | 0 | `test_shared_store`; decides §4.3 | `engine: shared store across cards, test` |
 | 1 | Engine API: `solo_open_dev`, `solo_set_device`, store injection, load mutex, budget, reclaim | `engine: device selection and a shared conversation store` |
 | 2 | Handover: `solo_conv_export/import/free`, `test_multi_ctx` | `engine: hand a parked conversation to another card` |
-| 3 | `server/pool.py` + refactor of `solo_server.py`; single card must still pass `test_api.py` | `server: worker pool, one request path` |
+| 3 | `server/pool.py` + refactor of `neo_server.py`; single card must still pass `test_api.py` | `server: worker pool, one request path` |
 | 4 | `multi_gpu_server.py`, routing, handover, `/stats` | `server: one port, several cards` |
 | 5 | `./neo` multi-card, doctor | `setup: several cards` |
 | 6 | Tests, regression gate, long context, README/CHANGELOG | `Project Neo Unity 0.5.0` |
@@ -208,7 +208,7 @@ GitHub remote is added and nothing is pushed.
 | Risk | Mitigation |
 | --- | --- |
 | Cross-device pinned memory behaves differently in one process | Phase 0 decides it before any other work; the fallback is a per-page copy. |
-| The refactor of `solo_server.py` breaks the working single-card path | Phase 3 is gated on the existing `test_api.py` passing unchanged, and on the A/B against 0.4.0. |
+| The refactor of `neo_server.py` breaks the working single-card path | Phase 3 is gated on the existing `test_api.py` passing unchanged, and on the A/B against 0.4.0. |
 | `setup/engine.json` pins the 0.4.0 engine by source hash, so `./neo setup` would build from source | Expected for this repo; the release packs a new engine file with `release/pack.sh`. |
 | Global eviction across workers is new logic on a proven path | `reclaim` only runs when the store is already over budget; 0.4.0's behaviour is the default when one worker is used. |
 | Host memory: 3 cards x 768K conversations + 41 GB table | Test at 64K; the budget is one number for the shared store and is reported by `/stats`. |

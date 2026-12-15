@@ -8,7 +8,7 @@ import sys
 import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "server"))
-import solo_server as S  # noqa: E402
+import neo_server as S  # noqa: E402
 
 PAT = re.compile("[Ѐ-ӿ؀-ۿ一-鿿฀-๿ऀ-ॿ가-힯]")
 tok, _, _ = S.build_tokenizer(S.read_gguf_kv(sys.argv[1]))

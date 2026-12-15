@@ -1,5 +1,6 @@
-// Project Neo command-line runner: prompt logits, greedy generation and timing.
-//   solo_cli MODEL.gguf --tokens IDS.txt [--gen N] [--out PREFIX] [--ctx N] [--batch T] [--f16kv]
+// Project Neo command-line runner: prompt logits, greedy generation and timing (solo_cli before 0.8.0; the build makes a
+// solo_cli copy for 0.8 and 0.9).
+//   neo_cli MODEL.gguf --tokens IDS.txt [--gen N] [--out PREFIX] [--ctx N] [--batch T] [--f16kv]
 //            [--no-prompt-logits] [--ppl CHUNK] [--windows]
 //            [--image-rows FILE --image-meta FILE [--force IDS.txt]] [--image IMG --mmproj MMPROJ.gguf]
 // Writes PREFIX.logits (fp32 [n_prompt][n_vocab]) and PREFIX.gen (greedy ids). --ppl CHUNK instead scores the
@@ -23,6 +24,7 @@ namespace solo { void gen_prof_dump(); }
 using namespace solo;
 
 int main(int argc, char** argv) {
+    env_compat();  // the old SOLO_* names (util.h)
     if (argc < 2) {
         fprintf(stderr, "usage: see source\n");
         return 2;
@@ -69,7 +71,7 @@ int main(int argc, char** argv) {
         while (f >> v) toks.push_back(v);
     }
     Model m(model, mo);
-    if (env_int("SOLO_WARMUP", 0)) m.warm_up();  // as the server does
+    if (env_int("NEO_WARMUP", 0)) m.warm_up();  // as the server does
     const int V = m.hp.n_vocab;
 
     std::vector<float> enc_rows;  // --image: our encoder's rows
@@ -131,7 +133,7 @@ int main(int argc, char** argv) {
             gen = std::min(gen, (int)forced.size());
         }
         m.reset();
-        if (env_int("SOLO_CLI_SEQPOS", 0)) m.set_positions(nullptr, 0, 0);  // test: plain positions, no 2-D grid
+        if (env_int("NEO_CLI_SEQPOS", 0)) m.set_positions(nullptr, 0, 0);  // test: plain positions, no 2-D grid
         else m.set_positions(pos4.data(), n, pos4[n - 1] + 1 - n);
         m.set_embed_override(rows.data(), n);
         std::vector<float> last(V);
@@ -206,7 +208,7 @@ int main(int argc, char** argv) {
 
     if (spec) {
         Generator g(m, go);
-        if (env_int("SOLO_CALIBRATE", 1)) g.calibrate();  // =0: prior costs (repeatable drafting)
+        if (env_int("NEO_CALIBRATE", 1)) g.calibrate();  // =0: prior costs (repeatable drafting)
         double t0 = now_s();
         g.prefill(toks, sp, 1234);
         double t1 = now_s();

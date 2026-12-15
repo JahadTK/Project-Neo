@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare the text model's answer logits on an image prompt: llama.cpp (ref_mtmd) against the engine (solo_cli
+"""Compare the text model's answer logits on an image prompt: llama.cpp (ref_mtmd) against the engine (neo_cli
 --image-rows, teacher-forced on llama.cpp's greedy answer).
 
     ref_lm_compare.py REF_PREFIX OURS_PREFIX [N]

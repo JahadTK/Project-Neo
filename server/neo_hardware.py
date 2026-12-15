@@ -11,7 +11,9 @@ Everything a request may change is checked against the fixed list in check(), so
 - Fans (the board's nct67xx chip): per header a name and a mode: "bios" (the board's own curve), "fixed" (a percentage)
   or "curve" (5 points between a sensor's min and max temperature, run every 2 s).
 - Safety: every controlled fan to 100% when the processor or a card passes full_above_c; a floor under every fixed speed
-  and curve; the fans go back to the board and the cards to stock clocks when the helper stops.
+  and curve. When the helper stops, everything goes back to what it was before the helper first changed anything
+  (hardware-before.json next to the settings): fans to the board, the cards' clocks, power limits and persistence
+  mode, the processor's boost, governor and power limit.
 - --dry-run: reads everything, changes nothing; what it would do is logged and shown on the page.
 
 Settings: /etc/neo/hardware.json (root-owned; a .bak is kept on every save). Standard library only.
@@ -197,6 +199,58 @@ class Hardware:
             done.append(f"{gpu['idle_clock']} MHz when idle")
         return done
 
+    def snapshot(self):
+        """The machine's own settings, before the helper changed anything: what stopping it puts back."""
+        rc, out, _ = smi("--query-gpu=index,power.limit,persistence_mode,clocks.applications.memory,clocks.applications.graphics,"
+                         "clocks.default_applications.memory,clocks.default_applications.graphics", "--format=csv,noheader,nounits")
+        num = lambda x: float(x) if x.replace(".", "", 1).isdigit() else None  # noqa: E731
+        cards = {}
+        for line in out.strip().splitlines() if rc == 0 else []:
+            p = [x.strip() for x in line.split(",")]
+            if len(p) == 7 and p[0].isdigit():
+                # the limit and clocks the card had, which another tool may have set: not the card's defaults
+                app = (num(p[3]), num(p[4]))
+                cards[p[0]] = {"power_limit": num(p[1]), "persistence": p[2] == "Enabled",
+                               "app_clocks": [int(app[0]), int(app[1])] if None not in app and app != (num(p[5]), num(p[6])) else None}
+        return {"fans": dict(self.defaults["fans"]), "pl1_uw": self.defaults["pl1_uw"],
+                "boost": read(self.boost) if self.boost else None,
+                "governors": {g: read(g) for g in sorted(glob.glob("/sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_governor"))},
+                "cards": cards}
+
+    def restore(self, snap):
+        """Back to snap (snapshot()): fans to the board, the clocks, power limits, processor settings and persistence mode as
+        they were. Each part on its own, so one failing does not stop the rest."""
+        done = []
+        self.all_bios()
+        done.append("fans to the board")
+        cards = snap.get("cards", {})
+        for idx in self.clocks:
+            app = (cards.get(idx) or {}).get("app_clocks")
+            if app:
+                smi("-i", str(idx), "-ac", f"{app[0]},{app[1]}")
+            else:
+                self.set_clock(idx, None)
+        done.append("clocks as before")
+        for idx, c in sorted(cards.items()):
+            if c.get("power_limit"):
+                smi("-i", idx, "-pl", f"{c['power_limit']:g}")
+                done.append(f"card {idx} {c['power_limit']:g} W")
+        pers = {c.get("persistence") for c in snap.get("cards", {}).values()}
+        if len(pers) == 1:
+            smi("-pm", "1" if pers.pop() else "0")
+        for path, gov in snap.get("governors", {}).items():
+            if gov:
+                try:
+                    write(path, gov)
+                except OSError:
+                    pass
+        if self.boost and snap.get("boost") is not None:
+            write(self.boost, snap["boost"])
+        if snap.get("pl1_uw") and os.path.exists(self.rapl):
+            write(self.rapl, snap["pl1_uw"])
+        done.append("processor settings")
+        return done
+
     def fan_bios(self, i):
         d = self.defaults["fans"].get(str(i))
         if d:
@@ -296,6 +350,22 @@ class Service:
         self.path = path
         self.hw = Hardware()
         self.hw.read_gpus()
+        # the machine's own settings, from before the helper first changed anything. Kept in a file, so that a helper
+        # restarted after a crash (or after an update) does not take its own changes for the machine's
+        self.factory_path = os.path.join(os.path.dirname(path), "hardware-before.json")
+        try:
+            with open(self.factory_path) as f:
+                self.factory = json.load(f)
+            self.hw.defaults["fans"].update(self.factory.get("fans") or {})
+            if self.factory.get("pl1_uw"):
+                self.hw.defaults["pl1_uw"] = self.factory["pl1_uw"]
+        except (OSError, ValueError):
+            self.factory = self.hw.snapshot()
+            if not DRY:
+                os.makedirs(os.path.dirname(self.factory_path), exist_ok=True)
+                with open(self.factory_path, "w") as f:
+                    json.dump(self.factory, f, indent=2)
+        self.stopping = False
         self.lock = threading.RLock()
         self.saved = self._load()
         self.live = copy.deepcopy(self.saved)
@@ -377,6 +447,8 @@ class Service:
                 self.hw.read_gpus()
                 temps = self.hw.sensors()
                 with self.lock:
+                    if self.stopping:
+                        return
                     s = self.live
                     hot = [v for k, v in temps.items() if k in ("cpu", "gpu_max") and v is not None]
                     limit = s["safety"]["full_above_c"]
@@ -484,11 +556,10 @@ def main():
         return
 
     def stop(*_):
-        log("stopping: fans back to the board, cards to stock clocks")
-        SERVICE.hw.all_bios()
-        if SERVICE.live["gpu"].get("clock_cap") or SERVICE.live["gpu"].get("idle_clock"):
-            for idx in SERVICE.hw.clocks:
-                SERVICE.hw.set_clock(idx, None)
+        with SERVICE.lock:
+            SERVICE.stopping = True  # the fan loop sets nothing more
+            done = SERVICE.hw.restore(SERVICE.factory)
+        log("stopping: " + ", ".join(done))
         sys.exit(0)
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)

@@ -122,9 +122,9 @@ int main(int argc, char** argv) {
             c1 = k == std::string::npos ? c0 + 1 : atoi(v.c_str() + k + 1);
         }
     }
-    if (lib.empty()) lib = "./libsolo_api.so";
+    if (lib.empty()) lib = "./libneo.so";
     // parking (and so handover) needs K/V streaming, which the server always sets; the engine reads it from the environment
-    setenv("SOLO_KV_STREAM", "1", 0);
+    setenv("NEO_KV_STREAM", "1", 0);
     Api a(lib.c_str());
 
     // one store for both cards, as the pool makes it; the model checks the sizes on attach

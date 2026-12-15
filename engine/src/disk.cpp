@@ -122,9 +122,9 @@ DiskStore::DiskStore(SlabStore& s, const std::string& dir, size_t limit, const s
         if (std::find(idx.begin(), idx.end(), b) == idx.end()) unlink((b + ".dat").c_str());  // never finished
     std::sort(list.begin(), list.end(), [](auto& x, auto& y) { return x->used < y->used; });
     const int other = (int)others_.size();
-    if (bad) fprintf(stderr, "solo: %d damaged conversation files deleted in %s%c", bad, dir.c_str(), 10);
+    if (bad) fprintf(stderr, "neo: %d damaged conversation files deleted in %s%c", bad, dir.c_str(), 10);
     if (!list.empty() || other)
-        fprintf(stderr, "solo: %zu parked conversations (%.1f GB) found in %s%s%c", list.size(), st_.bytes / 1e9, dir.c_str(),
+        fprintf(stderr, "neo: %zu parked conversations (%.1f GB) found in %s%s%c", list.size(), st_.bytes / 1e9, dir.c_str(),
                 other ? fmt("; %d others do not fit this model or these settings and are ignored", other).c_str() : "", 10);
     room(0, nullptr);
     th_ = std::thread([this] { run(); });
@@ -278,15 +278,15 @@ void DiskStore::write(DiskJob& j) {
     std::sort(sn.begin(), sn.end(), [](const DiskSnap& x, const DiskSnap& y) { return x.pos < y.pos; });
     struct statvfs vf;
     const size_t spare = statvfs(dir_.c_str(), &vf) ? 0 : (size_t)vf.f_bavail * vf.f_frsize;
-    // kept free on that drive: SOLO_PARK_DISK_FREE_GB, else 5 GB or a twentieth of it, whichever is more
-    const int fg = env_int("SOLO_PARK_DISK_FREE_GB", -1);
+    // kept free on that drive: NEO_PARK_DISK_FREE_GB, else 5 GB or a twentieth of it, whichever is more
+    const int fg = env_int("NEO_PARK_DISK_FREE_GB", -1);
     const size_t floor = fg >= 0 ? (size_t)fg * 1000000000 : statvfs(dir_.c_str(), &vf) ? 0 : std::max<size_t>((size_t)5 << 30, (size_t)vf.f_blocks * vf.f_frsize / 20);
     bool ok;
     {
         std::lock_guard<std::mutex> l(mu_);
         ok = room(need, j.conv.get());
         if (ok && spare < need + floor) {
-            fprintf(stderr, "solo: a conversation of %zu tokens is not stored: only %.1f GB is free in %s (%.1f GB is kept free)%c", j.seq.size(),
+            fprintf(stderr, "neo: a conversation of %zu tokens is not stored: only %.1f GB is free in %s (%.1f GB is kept free)%c", j.seq.size(),
                     spare / 1e9, dir_.c_str(), floor / 1e9, 10);
             ok = false;
         }
@@ -338,13 +338,13 @@ void DiskStore::write(DiskJob& j) {
     if (ok) {
         list.push_back(c);
         st_.stored++;
-        fprintf(stderr, "solo: conversation of %zu tokens stored: %.2f GB written in %.1f s (%.1f of %.1f GB used)%c", c->seq.size(), wrote / 1e9,
+        fprintf(stderr, "neo: conversation of %zu tokens stored: %.2f GB written in %.1f s (%.1f of %.1f GB used)%c", c->seq.size(), wrote / 1e9,
                 st_.last_write_s, st_.bytes / 1e9, limit_ / 1e9, 10);
     } else {
         if (need || wrote) st_.bytes -= std::min(st_.bytes, j.conv ? j.conv->bytes + (wrote ? need : 0) : need);
         if (wrote || !fresh) remove_files(*c);
         else unlink((c->name + ".dat").c_str());
-        if (wrote) fprintf(stderr, "solo: storing a conversation failed (%s); it will be read again if it comes back%c", strerror(errno), 10);
+        if (wrote) fprintf(stderr, "neo: storing a conversation failed (%s); it will be read again if it comes back%c", strerror(errno), 10);
     }
 }
 

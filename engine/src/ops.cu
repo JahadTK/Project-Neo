@@ -244,7 +244,7 @@ __global__ void __launch_bounds__(32) k_gdn_delta(const float* __restrict__ qkv,
         if (commit) S[i * SD + j] = s[i];
 }
 
-// Prompt GDN (SOLO_GDN2, default on for windows of 17+ tokens), in two kernels:
+// Prompt GDN (NEO_GDN2, default on for windows of 17+ tokens), in two kernels:
 // k_gdn_qk: the L2-normalized q and k of every (token, key head), exactly as k_gdn_delta computes them;
 // k_gdn_delta2: one warp per (value head, 8 state columns); lane l keeps rows l + 32 r (r < 4) of the 8 columns, so a
 // value head's state is spread over 16 warps (512 warps in all instead of 128). Per token: S *= exp(g), the column
@@ -462,7 +462,7 @@ __global__ void __launch_bounds__(128) k_gdn_fused(const float* __restrict__ qkv
 
 // Round 6: k_gdn_fused with 4 threads per state column (512 threads per value head, 16 warps): part p = tid / 128
 // holds rows [32 p, 32 p + 32) of column j = tid % 128 (32 registers of state instead of 128), the two sums over the
-// 128 rows are 4 partial sums of 32 added in part order (an fp32 regrouping of k_gdn_fused's sums; SOLO_GDN4=0
+// 128 rows are 4 partial sums of 32 added in part order (an fp32 regrouping of k_gdn_fused's sums; NEO_GDN4=0
 // restores it). The old kernel ran 4 warps on 32 SMs and was latency-bound (~210 GB/s on the state).
 __global__ void __launch_bounds__(512) k_gdn_fused4(const float* __restrict__ qkv, const float* __restrict__ x,
                                                     const uint16_t* __restrict__ wba, const float* __restrict__ dt,
@@ -732,7 +732,7 @@ __global__ void __launch_bounds__(256) k_qsa_attend(const float* __restrict__ q,
     const int limit = nl >= 0 ? nl : pos0 + t + 1;
     // chunk length from the position alone for windows of up to 16 tokens: every window size splits the keys
     // the same way, so a verified token gets the same sums as when decoded alone
-    // cell_chunk > 0 (SOLO_ATTN_CELLS): a selected token's chunks have a fixed number of cells (about 2,050 whatever the position)
+    // cell_chunk > 0 (NEO_ATTN_CELLS): a selected token's chunks have a fixed number of cells (about 2,050 whatever the position)
     const int chunk = nl >= 0 && cell_chunk > 0 ? cell_chunk
                                                 : (pos0 + max((int)gridDim.z, 16) + (int)gridDim.y - 1) / (int)gridDim.y;
     const int p0 = c * chunk, p1 = min(limit, p0 + chunk);
@@ -982,7 +982,7 @@ __device__ __forceinline__ void gn_kv16(const block_q8_0* row, int seg, float* v
     }
 }
 
-// Sparse prompt attention (QSA cell lists, windows of 17+ tokens, int8 cache; SOLO_ATTN_S, default on): grid
+// Sparse prompt attention (QSA cell lists, windows of 17+ tokens, int8 cache; NEO_ATTN_S, default on): grid
 // (n_kv, n_chunks, T), one token and the 8 q heads of one KV head per block. Keys go in sub-chunks of up to SC:
 // pass 1 scores every key of the sub-chunk against the 8 heads (each K tile dequantized to fp32 in shared memory once
 // for all heads; thread = 2 heads x 2 keys x one 32-dim q8_0 block, the partial dots summed over the 8 blocks by
@@ -990,8 +990,29 @@ __device__ __forceinline__ void gn_kv16(const block_q8_0* row, int seg, float* v
 // adds p v (each V tile dequantized once; thread = 4 heads x 2 dims). fp32 throughout, the same products as
 // k_qsa_attend regrouped (and v = q d formed before the multiply by p). Output as k_qsa_attend (k_qsa_combine).
 constexpr int SC = 256, ST = 16;
-template <bool S_>
-__global__ void __launch_bounds__(256) k_qsa_attend_s(const float* __restrict__ q, KVView kv, float* __restrict__ part,
+// gn_kv16 in two halves, so that the loads of the next tile can be issued before the current one is used: the raw
+// 16-bit words, then the same conversion (the same floats)
+struct KvRaw {
+    uint32_t w[8], d;
+};
+__device__ __forceinline__ void kv16_load(const block_q8_0* row, int seg, KvRaw& r) {
+    const block_q8_0* b = row + seg / 2;
+    r.d = *(const uint16_t*)&b->d;
+    const uint16_t* w = (const uint16_t*)(b->qs + (seg % 2) * 16);
+#pragma unroll
+    for (int e = 0; e < 8; ++e) r.w[e] = w[e];
+}
+__device__ __forceinline__ void kv16_conv(const KvRaw& r, float* v) {
+    const float d = __half2float(__ushort_as_half((unsigned short)r.d));
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        const uint32_t x = r.w[e] ^ 0x8080u;
+        v[2 * e] = gn_q8f(x, 0) * d;
+        v[2 * e + 1] = gn_q8f(x, 1) * d;
+    }
+}
+template <bool S_, bool PF>
+__global__ void __launch_bounds__(256, PF ? 2 : 1) k_qsa_attend_s(const float* __restrict__ q, KVView kv, float* __restrict__ part,
                                                       const int* __restrict__ dpos, int T, int n_head, int n_kv,
                                                       float scale, const int* __restrict__ cells,
                                                       const int* __restrict__ ncell, int lmax, int t1) {
@@ -1026,14 +1047,24 @@ __global__ void __launch_bounds__(256) k_qsa_attend_s(const float* __restrict__ 
             pos_s[i] = S_ ? kvs_code(kv, p) : p;
         }
         __syncthreads();
+        // PF: the next tile's words are requested before the current tile is multiplied
+        const int lr = tid >> 4, lseg = tid & 15;
+        auto krow = [&](int k) {
+            return S_ ? kvs_row(kv, pos_s[k], kvh, 0) : (const block_q8_0*)kv.k + ((size_t)pos_s[k] * n_kv + kvh) * (HD / 32);
+        };
+        auto vrow = [&](int k) {
+            return S_ ? kvs_row(kv, pos_s[k], kvh, 1) : (const block_q8_0*)kv.v + ((size_t)pos_s[k] * n_kv + kvh) * (HD / 32);
+        };
+        KvRaw nx;
+        if (PF && lr < ns) kv16_load(krow(lr), lseg, nx);
         for (int k0 = 0; k0 < ns; k0 += ST) {  // pass 1: scores
             const int nk = min(ST, ns - k0);
             {
                 const int r = tid >> 4, seg = tid & 15;
                 if (r < nk) {
                     float v[16];
-                    gn_kv16(S_ ? kvs_row(kv, pos_s[k0 + r], kvh, 0)
-                               : (const block_q8_0*)kv.k + ((size_t)pos_s[k0 + r] * n_kv + kvh) * (HD / 32), seg, v);
+                    if (PF) kv16_conv(nx, v);
+                    else gn_kv16(krow(k0 + r), seg, v);
                     const int bb = seg / 2, i0 = (seg % 2) * 16;
 #pragma unroll
                     for (int e = 0; e < 16; e += 4)
@@ -1041,6 +1072,7 @@ __global__ void __launch_bounds__(256) k_qsa_attend_s(const float* __restrict__ 
                 }
             }
             __syncthreads();
+            if (PF && k0 + ST + lr < ns) kv16_load(krow(k0 + ST + lr), lseg, nx);
             float sc[2][2] = {{0.f, 0.f}, {0.f, 0.f}};
 #pragma unroll
             for (int i = 0; i < 32; i += 4) {
@@ -1094,6 +1126,7 @@ __global__ void __launch_bounds__(256) k_qsa_attend_s(const float* __restrict__ 
             }
         }
         __syncthreads();
+        if (PF && lr < ns) kv16_load(vrow(lr), lseg, nx);
 #pragma unroll
         for (int h = 0; h < 4; ++h) {
             const float cr = Ch[4 * hq + h];
@@ -1106,14 +1139,15 @@ __global__ void __launch_bounds__(256) k_qsa_attend_s(const float* __restrict__ 
                 const int r = tid >> 4, seg = tid & 15;
                 if (r < nk) {
                     float v[16];
-                    gn_kv16(S_ ? kvs_row(kv, pos_s[k0 + r], kvh, 1)
-                               : (const block_q8_0*)kv.v + ((size_t)pos_s[k0 + r] * n_kv + kvh) * (HD / 32), seg, v);
+                    if (PF) kv16_conv(nx, v);
+                    else gn_kv16(vrow(k0 + r), seg, v);
 #pragma unroll
                     for (int e = 0; e < 16; e += 4)
                         *(float4*)&buf[r][seg * 16 + e] = make_float4(v[e], v[e + 1], v[e + 2], v[e + 3]);
                 }
             }
             __syncthreads();
+            if (PF && k0 + ST + lr < ns) kv16_load(vrow(k0 + ST + lr), lseg, nx);
             for (int j = 0; j < nk; ++j) {
                 const float2 v = *(const float2*)&buf[j][dv];
                 const float4 p = *(const float4*)&S[k0 + j][4 * hq];
@@ -2145,7 +2179,7 @@ void launch_shared(const DW& g, const DW& u, const DW& d, const float* wsg, cons
                    float* moe, int T, cudaStream_t st) {
     if (u.type != g.type || d.type != g.type || g.K % 256 || d.K % 256) throw std::runtime_error("shared expert shapes");
     if constexpr (TS == T_Q8L) {
-        static const int on = env_int("SOLO_Q8L_MV", 1);
+        static const int on = env_int("NEO_Q8L_MV", 1);
         if (on && g.K == 2048 && d.K == 512 && d.M % 4 == 0) {
             k_q8l_shared_gu<4><<<dim3((unsigned)((g.M + 1 + 3) / 4), (unsigned)T), 128, 0, st>>>(
                 g.d, u.d, g.row_bytes, (int)g.M, wsg, x, h, sg);
@@ -2258,7 +2292,7 @@ void launch_hc_up_mix(const DW& up, const float* part, int P, int nr, bool has_i
                       float* inject, int T, int n_embd, cudaStream_t st) {
     if (up.K != 256 || up.M != 4 * n_embd) throw std::runtime_error("hc up: shape");
     if constexpr (TU == T_Q8L) {
-        static const int on = env_int("SOLO_Q8L_MV", 1);
+        static const int on = env_int("NEO_Q8L_MV", 1);
         if (on) {
             k_q8l_hc_up_mix<<<dim3((unsigned)((n_embd + 15) / 16), (unsigned)T), 256, 0, st>>>(
                 up.d, up.row_bytes, part, P, nr, has_inject ? 1 : 0, xn, mixed, inject, n_embd);
@@ -2362,7 +2396,7 @@ void launch_gate_up_u(const DW& g, const DW& u, const float* x, const int* ids, 
     if (u.type != g.type || g.K != 2048 || g.row_bytes % 4)
         throw std::runtime_error("moe: gate/up experts: one type, K = 2048, 4-byte rows");
     if constexpr (xd_type<TG>()) {
-        static const int xd = env_int("SOLO_XD", 1);
+        static const int xd = env_int("NEO_XD", 1);
         if (xd && n_used == 8) {
             const int per = (8 * (int)g.M + XD_BPT * XD_NW - 1) / (XD_BPT * XD_NW);
             k_xd_gu<TG><<<dim3(XD_BPT, T), XD_NW * 32, 0, st>>>(g.d, u.d, g.row_bytes, u.row_bytes, (int)g.M, x, ids,
@@ -2380,7 +2414,7 @@ void launch_down(const DW& d, const float* h, const int* ids, const float* w, fl
                  cudaStream_t st) {
     if (d.K != 512 || d.row_bytes % 4 || n_used != 8) throw std::runtime_error("moe: down experts: K = 512, top-8");
     if constexpr (xd_type<TD>()) {
-        static const int xd = env_int("SOLO_XD", 1);
+        static const int xd = env_int("NEO_XD", 1);
         if (xd) {
             const int per = ((int)d.M + XD_BPT * XD_NW - 1) / (XD_BPT * XD_NW);
             k_xd_dn<TD><<<dim3(XD_BPT, T), XD_NW * 32, 0, st>>>(d.d, d.row_bytes, (int)d.M, h, ids, w, y, per);
@@ -2393,7 +2427,7 @@ void launch_down(const DW& d, const float* h, const int* ids, const float* w, fl
 }
 }  // namespace
 
-#define SOLO_TYPE_SWITCH(t, F, ...)                                                              \
+#define NEO_TYPE_SWITCH(t, F, ...)                                                              \
     switch (t) {                                                                                 \
         case T_F32: F<T_F32>(__VA_ARGS__); break;                                                \
         case T_BF16: F<T_BF16>(__VA_ARGS__); break;                                              \
@@ -2412,7 +2446,7 @@ void launch_down(const DW& d, const float* h, const int* ids, const float* w, fl
         default: throw std::runtime_error(fmt("unsupported expert type %u", (unsigned)t));       \
     }
 
-#define SOLO_QTYPE_SWITCH(t, F, ...)                                                             \
+#define NEO_QTYPE_SWITCH(t, F, ...)                                                             \
     switch (t) {                                                                                 \
         case T_Q8_0: F<T_Q8_0>(__VA_ARGS__); break;                                              \
         case T_Q8L: F<T_Q8L>(__VA_ARGS__); break;                                                \
@@ -2462,11 +2496,11 @@ void gdn_gates(const float* ba, const float* dt, const float* a, float* beta, fl
 }
 void gdn_delta(const float* qkv, float* state, const float* beta, const float* g, float* out, int T, int nkh, int nvh, bool commit,
                float eps, cudaStream_t st, float* kq) {
-    static const int gdn2 = env_int("SOLO_GDN2", 1);
+    static const int gdn2 = env_int("NEO_GDN2", 1);
     if (gdn2 && T >= 17) {
         const size_t n = (size_t)T * nkh * SD;
         if (!kq) throw std::runtime_error("gdn_delta: scratch needed from 17 tokens on");
-        static const int chk = env_int("SOLO_GDN_CHECK", 0);  // test: against k_gdn_delta (no commit)
+        static const int chk = env_int("NEO_GDN_CHECK", 0);  // test: against k_gdn_delta (no commit)
         static float* o2 = nullptr;
         const size_t no = (size_t)T * nvh * SD;
         if (chk) {
@@ -2526,10 +2560,10 @@ void qsa_attend(const float* q, KVView kv, float* out, float* part, int pos0, co
         const int max_nch = std::max(1, (int)(64 * 1024 * 1024 / ((size_t)T * n_head * (HD + 2) * 4)));
         nch = std::max(1, std::min(nch, std::min(64, max_nch)));
     }
-    // SOLO_ATTN_CELLS=n: decode windows split a token's selected cells in chunks of n, so that every chunk has work; 0
+    // NEO_ATTN_CELLS=n: decode windows split a token's selected cells in chunks of n, so that every chunk has work; 0
     // splits the position range, which leaves most chunks empty in a long context (the earlier behaviour). The fp32 sums
     // group the cells differently. 80: the fastest of 48 - 160
-    static const int cells_on = env_int("SOLO_ATTN_CELLS", 80);
+    static const int cells_on = env_int("NEO_ATTN_CELLS", 80);
     int cell_chunk = 0;
     if (cells_on > 0 && cells && T <= 16 && nch_force <= 0) {
         cell_chunk = cells_on;
@@ -2538,12 +2572,17 @@ void qsa_attend(const float* q, KVView kv, float* out, float* part, int pos0, co
     }
     const int G = n_head / n_kv;
     if (G != 8) throw std::runtime_error("attention: 8 query heads per KV head expected");
-    static const int tq_on = env_int("SOLO_ATTN_TQ", 1);
-    static const int s_on = env_int("SOLO_ATTN_S", 1);
+    static const int tq_on = env_int("NEO_ATTN_TQ", 1);
+    static const int s_on = env_int("NEO_ATTN_S", 1);
     if ((s_on || S) && cells && T > 16 && kv.int8) {
         // part and out are indexed by the token's place in the chunk
-        if (S) k_qsa_attend_s<true><<<dim3(n_kv, nch, t2 - t1), 256, 0, st>>>(q, kv, part, dpos, T, n_head, n_kv, scale, cells, ncell, lmax, t1);
-        else k_qsa_attend_s<false><<<dim3(n_kv, nch, t2 - t1), 256, 0, st>>>(q, kv, part, dpos, T, n_head, n_kv, scale, cells, ncell, lmax, t1);
+        // NEO_ATTN_PF: the next K/V tile requested before the current one is used (the same arithmetic: bit-identical)
+        static const int pf = env_int("NEO_ATTN_PF", 1);
+        const dim3 g(n_kv, nch, t2 - t1);
+        if (S && pf) k_qsa_attend_s<true, true><<<g, 256, 0, st>>>(q, kv, part, dpos, T, n_head, n_kv, scale, cells, ncell, lmax, t1);
+        else if (S) k_qsa_attend_s<true, false><<<g, 256, 0, st>>>(q, kv, part, dpos, T, n_head, n_kv, scale, cells, ncell, lmax, t1);
+        else if (pf) k_qsa_attend_s<false, true><<<g, 256, 0, st>>>(q, kv, part, dpos, T, n_head, n_kv, scale, cells, ncell, lmax, t1);
+        else k_qsa_attend_s<false, false><<<g, 256, 0, st>>>(q, kv, part, dpos, T, n_head, n_kv, scale, cells, ncell, lmax, t1);
         if (t2 < T) return;  // the last group combines the whole chunk
     }
     else if (tq_on && !cells && T > 16)  // positions below 2,051: in the ring, unwrapped
@@ -2554,7 +2593,7 @@ void qsa_attend(const float* q, KVView kv, float* out, float* part, int pos0, co
     else
         k_qsa_attend<false><<<dim3(n_kv, nch, T), 256, 0, st>>>(q, kv, part, dpos, n_head, n_kv, scale, cells, ncell, lmax, cell_chunk);
     k_qsa_combine<<<dim3(T, n_head), HD, 0, st>>>(part, out, n_head, nch, kv.int8 ? 1 : 0);
-    static const int chk = env_int("SOLO_ATTN_CHECK", 0);  // test: k_qsa_attend_s against k_qsa_attend
+    static const int chk = env_int("NEO_ATTN_CHECK", 0);  // test: k_qsa_attend_s against k_qsa_attend
     if (chk && s_on && !S && cells && T > 16 && kv.int8) {
         static float* o2 = nullptr;
         static size_t o2n = 0;
@@ -2608,21 +2647,21 @@ void moe_gate_up(const DW& g, const DW& u, const float* x, const int* ids, float
     }
     if (g.type == T_I3L) {
         if (u.type != T_I3L || g.K != 2048 || n_used != 8 || g.M % I3_R) throw std::runtime_error("moe: I3L gate/up");
-        static const int xe = env_int("SOLO_XE", 1);
+        static const int xe = env_int("NEO_XE", 1);
         if (xe) {
             const int per = (8 * (int)g.M + XE_BPT * XE_NW - 1) / (XE_BPT * XE_NW);
             k_xe_gu<32><<<dim3(XE_BPT, T), XE_NW * 32, 0, st>>>(g.d, u.d, g.row_bytes, (int)g.M, x, ids, h, per);
             CK(cudaGetLastError());
             return;
         }
-        static const int blocks = env_int("SOLO_I3L_BLOCKS", 224);
+        static const int blocks = env_int("NEO_I3L_BLOCKS", 224);
         const int nunits = T * 8 * (int)g.M / I3_R;
         k_gu_i3l<<<std::min(blocks, (nunits + 3) / 4), 128, 0, st>>>(g.d, u.d, g.row_bytes, (int)g.M, x, ids, h,
                                                                      T * 8);
         CK(cudaGetLastError());
         return;
     }
-    SOLO_QTYPE_SWITCH(g.type, launch_gate_up_u, g, u, x, ids, h, T, n_used, st);
+    NEO_QTYPE_SWITCH(g.type, launch_gate_up_u, g, u, x, ids, h, T, n_used, st);
 }
 void moe_down(const DW& d, const float* h, const int* ids, const float* w, float* y, int T, int n_used,
               cudaStream_t st) {
@@ -2635,30 +2674,30 @@ void moe_down(const DW& d, const float* h, const int* ids, const float* w, float
     }
     if (d.type == T_I3L8 && d.K == 512) {
         if (d.K != 512 || n_used != 8 || d.M % 4) throw std::runtime_error("moe: I3L8 down");
-        static const int xe = env_int("SOLO_XE", 1);
+        static const int xe = env_int("NEO_XE", 1);
         if (xe) {
             const int per = ((int)d.M + XE_BPT * XE_NW - 1) / (XE_BPT * XE_NW);
             k_xe_dn<<<dim3(XE_BPT, T), XE_NW * 32, 0, st>>>(d.d, d.row_bytes, (int)d.M, h, ids, w, y, per);
             CK(cudaGetLastError());
             return;
         }
-        static const int blocks = env_int("SOLO_I3L_BLOCKS", 224);
+        static const int blocks = env_int("NEO_I3L_BLOCKS", 224);
         const int nunits = T * (int)d.M / 4;
         k_dn_i3l<<<std::min(blocks, (nunits + 3) / 4), 128, 0, st>>>(d.d, d.row_bytes, (int)d.M, h, ids, w, y, nunits);
         CK(cudaGetLastError());
         return;
     }
-    SOLO_QTYPE_SWITCH(d.type, launch_down, d, h, ids, w, y, T, n_used, st);
+    NEO_QTYPE_SWITCH(d.type, launch_down, d, h, ids, w, y, T, n_used, st);
 }
 
 // IQ3_S expert matrix (nrows rows of K) -> I3L in place, in slabs through a scratch copy; every value of every row
 // is compared with the original bit for bit (throws on any difference). Returns T_I3L or T_I3L8.
 uint32_t i3l_repack(uint8_t* d, int64_t K, int64_t nrows, cudaStream_t st) {
     if (!(K % 2048 == 0 || K == 512)) throw std::runtime_error("i3l_repack: K");
-    // 8-slice chunks for every K by default (SOLO_I3L_L32=1: 32-slice chunks for K = 2048): the half2 prompt GEMM
+    // 8-slice chunks for every K by default (NEO_I3L_L32=1: 32-slice chunks for K = 2048): the half2 prompt GEMM
     // reads rows by k-slice, and 32-slice chunks spread a slice over 6 sectors 128 bytes apart (gate/up GEMM 2.2x
     // slower); 8-slice chunks keep the decode loads coalesced (4 full sectors per warp load)
-    static const int l32 = env_int("SOLO_I3L_L32", 0);
+    static const int l32 = env_int("NEO_I3L_L32", 0);
     const int l8 = (K == 512 || !l32) ? 1 : 0;
     const uint32_t lt = l8 ? T_I3L8 : T_I3L;
     const size_t rb = (size_t)K / 256 * 110;
@@ -2778,18 +2817,18 @@ void mtp_prep(const float* x0, const float* hin, const float* enorm, const float
 namespace solo {
 void moe_gate_up_g(const DW& g, const DW& u, const float* x, const int* pairs, const int* toks, const GTile* tiles,
                    const int* ntiles, int max_tiles, float* eg, float* eu, cudaStream_t st) {
-    SOLO_QTYPE_SWITCH(g.type, launch_gate_up_g, g, u, x, pairs, toks, tiles, ntiles, max_tiles, eg, eu, st);
+    NEO_QTYPE_SWITCH(g.type, launch_gate_up_g, g, u, x, pairs, toks, tiles, ntiles, max_tiles, eg, eu, st);
 }
 void moe_down_g(const DW& d, const float* h, const int* pairs, const GTile* tiles, const int* ntiles, int max_tiles,
                 float* yp, cudaStream_t st) {
-    SOLO_QTYPE_SWITCH(d.type, launch_down_g, d, h, pairs, tiles, ntiles, max_tiles, yp, st);
+    NEO_QTYPE_SWITCH(d.type, launch_down_g, d, h, pairs, tiles, ntiles, max_tiles, yp, st);
 }
 }  // namespace solo
 
 namespace solo {
 // router logits + shared expert gate/up in one launch (decode/windows), the shared down projection later
 bool shared_router_fusable(const DW& g, const DW& u, const DW& d, const DW& router) {
-    static const int on = env_int("SOLO_ROUTER_FUSE", 1) && env_int("SOLO_Q8L_MV", 1);
+    static const int on = env_int("NEO_ROUTER_FUSE", 1) && env_int("NEO_Q8L_MV", 1);
     return on && g.type == T_Q8L && u.type == T_Q8L && d.type == T_Q8L && g.K == 2048 && d.K == 512 && d.M % 4 == 0 &&
            router.type == T_F32 && router.K == 2048 && router.E == 1;
 }
@@ -2806,14 +2845,14 @@ void shared_down_q8l(const DW& d, const float* h, const float* sg, float* moe, i
 
 void shared_ffn(const DW& g, const DW& u, const DW& d, const float* wsg, const float* x, float* h, float* sg,
                 float* moe, int T, cudaStream_t st) {
-    SOLO_QTYPE_SWITCH(g.type, launch_shared, g, u, d, wsg, x, h, sg, moe, T, st);
+    NEO_QTYPE_SWITCH(g.type, launch_shared, g, u, d, wsg, x, h, sg, moe, T, st);
 }
 }  // namespace solo
 
 namespace solo {
 void hc_up_mix(const DW& up, const float* part, int P, int nr, bool has_inject, const float* xn, float* mixed, float* inject,
                int T, int n_embd, cudaStream_t st) {
-    SOLO_TYPE_SWITCH(up.type, launch_hc_up_mix, up, part, P, nr, has_inject, xn, mixed, inject, T, n_embd, st);
+    NEO_TYPE_SWITCH(up.type, launch_hc_up_mix, up, part, P, nr, has_inject, xn, mixed, inject, T, n_embd, st);
 }
 }  // namespace solo
 
@@ -2821,7 +2860,7 @@ namespace solo {
 void gdn_fused(const float* qkv, const float* x, const uint16_t* wba, const float* dt, const float* a, float* state,
                const float* z, int ldz, const float* nw, float* out, int T, int nkh, int nvh, int K, float eps,
                bool commit, float* beta_out, float* g_out, cudaStream_t st) {
-    static const int g4 = env_int("SOLO_GDN4", 1);
+    static const int g4 = env_int("NEO_GDN4", 1);
     if (g4)
         k_gdn_fused4<<<nvh, 512, 0, st>>>(qkv, x, wba, dt, a, state, z, ldz, nw, out, T, nkh, nvh, K, eps, commit ? 1 : 0,
                                           beta_out, g_out);
@@ -2836,10 +2875,10 @@ namespace solo {
 #define g_hct_part (scratch().hct_part)
 #define g_hct_bar (scratch().hct_bar)
 #define g_hct_nsm (scratch().hct_nsm)
-size_t hc_tail_vram() { return gpu_round((size_t)hct::P * 8 * 260 * 4) + gpu_round(8); }
+size_t hc_tail_vram() { return gpu_round((size_t)hct::P * 16 * 260 * 4) + gpu_round(8); }
 void hc_tail_init() {
     if (g_hct_part) return;
-    g_hct_part = (float*)gpu_alloc((size_t)hct::P * 8 * 260 * 4, "hc scratch");
+    g_hct_part = (float*)gpu_alloc((size_t)hct::P * 16 * 260 * 4, "hc scratch");
     g_hct_bar = (unsigned long long*)gpu_alloc(8, "hc scratch");
     CK(cudaMemset(g_hct_bar, 0, 8));
     // the SM count of this model's card, not of card 0
@@ -2849,7 +2888,7 @@ void hc_tail_init() {
 }
 bool hc_tail(const DW& di, const DW& up, float* res, const float* out, const float* inject_in, const float* nw,
              float* xn, float* mixed, float* inject_out, int mode, int T, int n_embd, float eps, cudaStream_t st) {
-    if (T < 1 || T > 8 || n_embd != hct::E || di.type != T_Q8L || up.type != T_Q8L || di.K != hct::KDI ||
+    if (T < 1 || T > 16 || n_embd != hct::E || di.type != T_Q8L || up.type != T_Q8L || di.K != hct::KDI ||
         (di.M != 256 && di.M != 260) || up.K != 256 || up.M != 4 * n_embd)
         return false;
     if (!g_hct_part) hc_tail_init();

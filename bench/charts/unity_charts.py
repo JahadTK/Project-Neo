@@ -161,7 +161,7 @@ spec5 = {"theme": "stripes", "title": "One Tesla P100 against two",
          "link": LINK}
 bt.render(spec5, os.path.join(OUT, "neo-vs-2card.png"))
 # ---- 6) Swift against ISTA, one card (GPU 0), same settings, 14 Dec 2026 (bench/variants.py, bench/cards.py,
-# solo_cli --ppl). Thinking: 54 reasoning-on prompts (the 24 of hesitation_prompts.json, the 30 of known_answers.json),
+# neo_cli --ppl). Thinking: 54 reasoning-on prompts (the 24 of hesitation_prompts.json, the 30 of known_answers.json),
 # greedy, reasoning xhigh; tokens counted with the model's tokenizer. Speed: mean of two clean runs each.
 sw = dict(r_mean=795.3, r_med=192, a_mean=521.9, secs=12.7, fresh=100.8, long=93.2, ppl1=2.1832, ppl2=3.3216, right=30)
 ia = dict(r_mean=850.8, r_med=236, a_mean=643.1, secs=14.4, fresh=101.3, long=94.6, ppl1=2.2014, ppl2=3.3893, right=30)

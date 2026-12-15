@@ -1,7 +1,7 @@
 """Constrained output without a card: schemas, regular expressions and tool schemas to grammars (server/constrain.py), and
 the engine's constraint (engine/src/constrain.cpp) following real tokenizations through them.
 
-    python3 server/tests/test_constrain.py MODEL.gguf [engine/build/libsolo_api.so]
+    python3 server/tests/test_constrain.py MODEL.gguf [engine/build/libneo.so]
 
 For each case, texts that fit must be taken token by token to the end (and the end token then allowed), texts that do not
 fit must be refused at some token, and at every position the mask must hold every token allows() takes. Schemas the server
@@ -16,10 +16,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
 import constrain as C  # noqa: E402
 import logprobs  # noqa: E402
-import solo_server as S  # noqa: E402
+import neo_server as S  # noqa: E402
 
 MODEL = sys.argv[1]
-LIB = sys.argv[2] if len(sys.argv) > 2 else os.path.join(HERE, "../../engine/build/libsolo_api.so")
+LIB = sys.argv[2] if len(sys.argv) > 2 else os.path.join(HERE, "../../engine/build/libneo.so")
 bad = 0
 
 

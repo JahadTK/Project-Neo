@@ -16,7 +16,7 @@ void gemm_tiles(const DW& W, const float* X, int ldx, const int* xrow, float* Y,
                 const GTile* tiles, const int* ntiles_dev, int max_tiles, int mode, cudaStream_t st, int bt = 64,
                 int ks = 1, float* part = nullptr, size_t pstride = 0, int xrows = 0, bool prep = true);
 
-// SOLO_GEMM_H2 (default on): load-time check that every value of W decomposes exactly as d q - m (throws if not)
+// NEO_GEMM_H2 (default on): load-time check that every value of W decomposes exactly as d q - m (throws if not)
 void gemm_h2_check(const DW& W, const char* name);
 
 // dense: Y[T][ldy] (+)= W X for X [T][K]

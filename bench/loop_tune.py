@@ -16,7 +16,7 @@ import sys
 from collections import defaultdict
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "server"))
-import solo_server as S  # noqa: E402  (its GGUF tokenizer)
+import neo_server as S  # noqa: E402  (its GGUF tokenizer)
 
 
 def detect_a(toks, N, R, W, C=64):

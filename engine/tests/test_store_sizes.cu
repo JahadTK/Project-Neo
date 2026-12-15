@@ -13,10 +13,10 @@
 int main(int argc, char** argv) {
     if (argc < 2) { fprintf(stderr, "usage: test_store_sizes MODEL.gguf [--lib PATH]\n"); return 2; }
     const char* model = argv[1];
-    std::string lib = "./libsolo_api.so";
+    std::string lib = "./libneo.so";
     for (int i = 2; i < argc; ++i)
         if (std::string(argv[i]) == "--lib" && i + 1 < argc) lib = argv[++i];
-    setenv("SOLO_KV_STREAM", "1", 0);
+    setenv("NEO_KV_STREAM", "1", 0);
     void* L = dlopen(lib.c_str(), RTLD_NOW);
     if (!L) { fprintf(stderr, "cannot load %s: %s\n", lib.c_str(), dlerror()); return 2; }
     auto sizes = (int(*)(const char*, int, long*))dlsym(L, "solo_store_sizes");

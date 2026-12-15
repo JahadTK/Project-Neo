@@ -83,6 +83,12 @@ public:
     // Several cards share one store: when it is over budget and this worker has nothing left to evict, the store asks the
     // pool to make room (pages.h). Returns false when nothing could be given back.
     bool reclaim(size_t target);
+    // The parked conversation used longest ago goes out of RAM (to storage, or dropped): exactly one, whatever storage is
+    // doing. False when none is parked. For the several-card order in api.cpp (the oldest of all cards first).
+    bool evict_oldest(const char* why = "the reclaim hook");
+    // several cards on one store (api.cpp sets it): evicts another card's parked conversation if it was used more than
+    // age_s seconds ago, and says whether it did; called without this generator's locks
+    std::function<bool(double age_s)> evict_older_elsewhere;
     // Handover between cards: the parked conversation that shares the longest start with `prompt`, moved out of this list
     // with its references (the engine's own matching rule, the same one prefill uses). A default Conv when none is parked.
     Conv export_conv(const std::vector<int>& prompt);
@@ -175,7 +181,9 @@ private:
     std::vector<float> img_chunk_;  // one chunk's image rows, gathered from img_src_
     bool parking_ = false;
     bool set_store_budget_ = true;  // false: the pool owns the one budget of a shared store
-    std::list<Conv> parked_;  // least recently used first
+    std::list<Conv> parked_;  // least recently used first (by Conv.used; put_parked keeps that order)
+    void put_parked(Conv&& c);  // into parked_ by c.used (parked_mu_ held)
+    double active_at_ = 0;  // when the running conversation last read a prompt or wrote a token (0: not yet)
     // Handover between cards reads and moves parked conversations from another thread while this one is mid-prefill on a
     // different conversation, and prefill mutates the list (park, resume, evict). Held only around list operations, never
     // around a request. Slabs are refcounted, so a Conv moved out under it stays valid.
@@ -185,7 +193,7 @@ private:
     void drop_snaps(std::vector<Snap>& v, int above);  // those with pos > above
     int slab_for(SlabStore::Kind k, bool must);        // evicts parked conversations for it
     void free_conv(Conv& c);
-    void evict(Conv& c);  // out of RAM: to storage, or gone
+    void evict(Conv& c, const char* why);  // out of RAM: to storage, or gone; why: the path that chose it (logged)
     bool park();  // false: parking is off, or the sequence is too short to matter
     size_t conv_bytes(const Conv& c) const;
     Model& m_;

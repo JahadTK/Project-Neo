@@ -1,5 +1,92 @@
 # Changes
 
+## 0.8.0 (2026-12-15)
+
+- **The names: `SOLO_*` switches are `NEO_*`,** and the files with them: `libsolo_api.so` is `libneo.so`, `solo_cli` is
+  `neo_cli`, `server/solo_server.py` is `server/neo_server.py`; log lines start with `neo:`, and `/v1/models` says
+  `owned_by: "project-neo"`. Every switch keeps the rest of its name (`SOLO_PARK_GB` -> `NEO_PARK_GB`). **The old names
+  still work in 0.8 and 0.9** and are dropped in 0.10.0: a `SOLO_X` that is set counts as `NEO_X` (`NEO_X` wins if both
+  are set), with one line in the log for each; `server/solo_server.py` starts `neo_server.py`; the build makes a
+  `solo_cli` copy and a `libsolo_api.so` link, and the release file carries the link; setup and `server/run.sh` count a
+  `SOLO_X` from the environment before their own defaults. The C API keeps its function names
+  (`solo_open`, ...). The fingerprint of stored conversations reads the engine's `NEO_*` switches and leaves out setup's and
+  the server's own (`NEO_MODEL`, `NEO_API_KEY`, ...) and any name that looks like a secret, since it is written next to
+  the conversations in plain text; `server/tests/test_env_names.py` keeps that list complete. See
+  [Configuration](https://github.com/JahadTK/Project-Neo/wiki/Configuration#the-names-since-080).
+- **Drafting windows of 9 to 16 tokens are faster:** their hc chain runs in the persistent fp32 kernel that windows of 1
+  to 8 already used (`NEO_HC_TAIL_MAX`, 16; 0.7.0: 8), and a window of 9 takes its 9 columns in one pass of `k_ls_mvs`
+  (`NEO_MVS_9`). A step of 9 tokens takes 43.3 ms instead of 50.3, 12 tokens 52.6 instead of 58.9, 16 tokens 71.4
+  instead of 74.9 (at depth 1K); windows of up to 8 and single-token decode are unchanged. Code edits, which draft long
+  windows, gain the most (see Speed below), with the same text as under 0.7.0's settings.
+  It is a numeric change, taken after gates (path_kl, every window deferred, against one token at a time; 0.7.0's
+  settings -> 0.8.0's): Vim's `version9.txt`, 16 chunks of 512, perplexity 5.1407 -> 5.1419 in windows of 9, 5.1652 ->
+  5.1467 in windows of 12, 5.1651 -> 5.1461 (13), 5.1476 -> 5.1503 (14), 5.1570 -> 5.1408 (15); in windows of 12 the
+  mean KL went from 1.11e-2 to 1.23e-2 with the 99th percentile from 0.160 to 0.128 and top-1 from 96.45 to 96.72%, and
+  **one token reached KL 6.1** (deterministic; 0.7.0's largest there was 0.79). The ggml-cuda source: 2.7812 -> 2.7785
+  (12), 2.7776 -> 2.7804 (16). Full texts: Vim 3.3826 -> 3.3844 (12) and 3.3816 -> 3.3849 (16), one token at a time
+  3.3832; ggml-cuda 2.1973 -> 2.2010 and 2.1997 -> 2.1985, one token at a time 2.2020. Needles 3/3 with both. **`NEO_HC_TAIL_MAX=8
+  NEO_MVS_9=0` restore 0.7.0's arithmetic bit for bit**: the 28 golden answers are byte-identical to 0.7.0's with them,
+  under the new names and the old. With the defaults 27 of 28 are, and the other differs in one phrase. Details in
+  [Numerics](https://github.com/JahadTK/Project-Neo/wiki/Numerics).
+- **A conversation branched far back resumes from what it shares.** A prompt that leaves the running conversation 4,096
+  tokens or more before its end (an earlier message edited or regenerated in a long conversation, or a new question over
+  the same long document) read everything again: the snapshot it shares went with the conversation being set aside, and
+  the search then asked for a better one than that, which there was not. Now it continues from that snapshot: a 40K-token document asked a second question over
+  its first 35.3K tokens reads 2,512 tokens (3.0 s) instead of 35,280 (38.9 s), with an answer byte-identical to a fresh
+  server's.
+- **Prompt path:** the expert combine takes four values per thread with all loads in flight (`NEO_COMBINE4`), sparse
+  prompt attention requests the next K/V tile before using the current one (`NEO_ATTN_PF`), one-row F32 matrices skip the
+  tiled GEMM (`NEO_ROW1`), and rows are gathered while the MTP catch-up runs and reused by it (`NEO_UP_EV`,
+  `NEO_MTP_ROWS`). All give the same bits; together they are within the noise of prompt reading (+0.1 to 0.3%).
+- **Speed, one card** (four runs each, 0.7.0 and 0.8.0 alternating, a fresh server per run, clocks logged; tokens/s): a
+  code edit at temperature 1.0, which drafts long windows, 171.7 -> 183.8 (+7.1%), greedy 192.1 -> 201.8 (+5.1%). The rest
+  is within noise: decode of fresh text (`bench.py`) 108.6 -> 109.5, after a 16.9K-token prompt 109.4 -> 110.4, drafting
+  tasks at the start of the context 119.2 -> 120.3 and at ~15K tokens 104.9 -> 104.3, prompt reading at 4K / 15K / 64K
+  tokens 888 / 891 / 891 -> 896 / 893 / 893 (runs 2 to 4 of each: 0.7.0's first run, on a cold card at a higher clock,
+  read at 911 / 918 / 912).
+  Several cards (`bench/cards.py`, two runs each, alternating): unchanged within noise, as these tasks rarely draft
+  past 8 tokens; three conversations on three cards decode at 108.1 tokens/s each and 323.6 summed on 300-token answers
+  (0.7.0: 108.5 and 324.4), 98.2 and 294.5 on 2,048-token answers (0.7.0: 99.3 and 298.0).
+- **`sudo ./neo hardware disable` leaves nothing that could apply at boot:** the saved settings stay in
+  `/etc/neo/hardware.json`, but with "apply at boot" off (also in its `.bak`), and disable says so; a helper enabled
+  again starts by changing nothing. The live test puts back the saved file it found.
+- **"Check for updates" on the web page** (Advanced tab): the server asks GitHub for the latest release when the button
+  is clicked, and only then, and shows the installed version, the latest one and its release notes, and `./neo update`
+  when it is newer. It works through the API key like every `/neo/` address, says so plainly when there is no network or
+  GitHub's hourly limit is used up, and asks at most once a minute however often it is clicked. It never updates by itself.
+- **The Hardware tab's helper puts everything back when it stops.** Until now, stopping it (and `sudo ./neo hardware
+  disable`) gave the fans back to the board and, if a cap was set, reset the clocks, but left the cards' power limits and
+  persistence mode and the processor's boost, governor and power limit as the page had set them. It now records the
+  machine as it was before it first changed anything (`/etc/neo/hardware-before.json`: the limits and clocks the cards had,
+  which another tool may have set, not their defaults) and puts all of it back; a helper restarted after a crash no longer
+  takes its own fan settings for the board's. `server/tests/hardware_live.py` tests the tab on a real machine (`--dry`
+  changes nothing).
+- **Tests on GitHub** (`.github/workflows/tests.yml`, no card needed): setup, the pool, tool calls, images, the Anthropic
+  API, the update check, constrained output on the model's real tokenizer with a CPU-only build of the constraint code
+  (`engine/CMakeLists.txt`, `NEO_CPU_ONLY`), and the release engine built from the pinned toolchain.
+  `.github/ci/run.sh` runs each step by hand.
+- **Contexts up to 1M** (1,048,576 tokens, the model's own limit): `./neo config context 1M`, in setup and on the web
+  page. Only setup's checks held it at 768K. At 1M prompts are read 512 tokens at a time (the larger chunks do not fit
+  next to the index); a 1,003,754-token prompt was read in 36.5 minutes, and codes hidden at four depths of it (2, 33, 66
+  and 97%) were all found. A full 1M conversation takes about 16 GB of system memory besides the n-gram table.
+- **Stored conversations know the engine's arithmetic by themselves.** At load (about 1 s per card) the engine runs a
+  fixed 340-token input through the paths that write what is stored (a prompt chunk, single tokens, and drafting windows
+  of 4, 9, 12 and 15 tokens) and hashes the K/V rows, index keys and recurrent state they leave; that hash is part of what
+  a stored conversation must match, where NEO_ARITH had to be raised by hand until now (`NEO_ARITH_PROBE=0` skips it, and
+  then nothing stored is continued). The windows of 9 to 16 above change the hash, so **conversations stored by 0.7.0 are
+  read again when they come back, not continued.**
+- **With several cards, the oldest parked conversation goes first,** across all cards. Until now a card short of memory
+  dropped (or stored) all of its own parked conversations, however recent, before any other card's. A conversation now
+  counts as used when it last read a prompt or wrote a token (it was the time it was parked, which on several cards can be
+  much later), the parked list stays in that order whatever is put back into it, and a card over its budget right after
+  parking takes an older conversation of another card before one of its own. Each eviction is logged when it is decided
+  (`neo: evicted: ...`: which conversation, how long ago it was used, which path chose it, dropped or to the drive, and the
+  memory in use). Measured on two cards with `bench/evict_cards.py` (one card kept busy while conversations come and go on
+  the other), four seeds: with storage on 93 of 93 evictions took the conversation used longest ago, without storage 84 of
+  84 (0.7.0: 5 of 17 without storage). The test now reads the decision lines: before, a conversation sent to the drive
+  was logged only when its write had finished, often after the request had returned, and was scored against the wrong
+  turn.
+
 ## 0.7.0 (2026-12-15)
 
 - **Faster decode:** the verify windows of drafting (2 to 16 tokens) on the lane-sliced matrices (Q4_K, Q5_K, Q6_K,

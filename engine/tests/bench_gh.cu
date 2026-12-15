@@ -1,5 +1,5 @@
 // Project Neo microbenchmark: prompt GEMMs of one layer on real weights (repacked as the model does), T tokens.
-// For every matrix: fp32 GEMM (reference), k_gemmH (SOLO_GEMM_N=0) and k_gemmN; time per call, TFLOP/s, and the
+// For every matrix: fp32 GEMM (reference), k_gemmH (NEO_GEMM_N=0) and k_gemmN; time per call, TFLOP/s, and the
 // error of each half2 kernel against the fp32 one (rms of the difference / rms of the reference, max |diff| / rms).
 // usage: bench_gh MODEL.gguf LAYER [T] [ITERS] [filter-substring]
 #include "../src/gemm.h"
@@ -111,7 +111,7 @@ int main(int argc, char** argv) {
     std::normal_distribution<float> nd(0.f, 1.f);
     const int NU = 8, NE = 256;
     const int BT = env_int("GH_BT", 32);  // expert tile width
-    // routing: T tokens x 8 distinct experts, uniform; or GH_IDS=FILE (SOLO_DUMP_EIDS records) GH_REC=n: a real one
+    // routing: T tokens x 8 distinct experts, uniform; or GH_IDS=FILE (NEO_DUMP_EIDS records) GH_REC=n: a real one
     std::vector<int> ids;
     const char* idf = getenv("GH_IDS");
     if (idf) {
@@ -233,7 +233,7 @@ int main(int argc, char** argv) {
             w.type = ls_repack(w.type, (uint8_t*)w.d, w.K, w.M, st);
         else if (exps && w.type == T_IQ3_S && (w.K == 2048 || w.K == 512))
             w.type = i3l_repack((uint8_t*)w.d, w.K, w.M * w.E, st);
-        else if (exps && d2l_of(w.type) && env_int("SOLO_D2L", 1))
+        else if (exps && d2l_of(w.type) && env_int("NEO_D2L", 1))
             w.type = d2l_repack(w.type, (uint8_t*)w.d, w.K, w.M * w.E, st);
         gemm_h2_check(w, n.c_str());
         switch (w.type) {

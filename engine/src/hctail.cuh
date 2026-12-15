@@ -1,4 +1,4 @@
-// Project Neo: the decode hc chain in one persistent launch (round 7, SOLO_HC_TAIL).
+// Project Neo: the decode hc chain in one persistent launch (round 7, NEO_HC_TAIL).
 //
 // Replaces k_hc_post_norm (or k_hc_norm) + the down_inject matvec (k_q8l_mv1<2,2>, split-K P = 8) + k_q8l_hc_up_mix
 // for windows of T <= 8 tokens: one block per SM, three phases separated by grid barriers:
@@ -96,8 +96,11 @@ __global__ void __launch_bounds__(NTHR, 1)
               float* __restrict__ mixed, float* __restrict__ inject_out, int mode, int nr, float eps,
               unsigned long long* __restrict__ bar) {
     __shared__ float sh[32];
-    __shared__ __align__(16) float lo[NT][NLO];
-    __shared__ __align__(16) float xs[2][NT < 4 ? NT : 4][1024];
+    // xs (phase B) and lo (phase C) are never live together (barrier 2 between them): one buffer, so that 16 tokens fit
+    constexpr int XC = NT < 4 ? NT : 4, NXS = 2 * XC * 1024, NLS = NT * NLO;
+    __shared__ __align__(16) float su[NXS > NLS ? NXS : NLS];
+    float(*lo)[NLO] = reinterpret_cast<float(*)[NLO]>(su);
+    float(*xs)[XC][1024] = reinterpret_cast<float(*)[XC][1024]>(su);
     TS(0);
     const int lane = threadIdx.x & 31;
     const int gw = blockIdx.x * NWARP + (threadIdx.x >> 5);
@@ -159,6 +162,38 @@ __global__ void __launch_bounds__(NTHR, 1)
             for (int k = 0; k < 4; ++k) {
                 const int i = threadIdx.x + 512 * k;
                 o[i] = (v[k] * scale) * ws[i];
+            }
+        }
+    }
+    // more token-streams than blocks (T > 14 on 56 SMs): the first blocks take a second one, the same expressions
+    if (mode && NT * 4 > (int)gridDim.x && blockIdx.x + gridDim.x < NT * 4) {
+        const int ts2 = blockIdx.x + gridDim.x, t2 = ts2 / 4, s2 = ts2 % 4;
+        float* xb = res + (size_t)ts2 * E;
+        const float* ob = out + (size_t)t2 * E;
+        const float wj = mode == 2 ? sigm_(inject_in[t2 * 4 + s2]) * 2.0f : 0.f;
+        float u[4];
+        float ss = 0.f;
+        if (threadIdx.x < 512) {
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int i = threadIdx.x + 512 * k;
+                u[k] = mode == 2 ? xb[i] + ob[i] * wj : xb[i];
+            }
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                if (mode == 2) xb[threadIdx.x + 512 * k] = u[k];
+                ss += u[k] * u[k];
+            }
+        }
+        ss = bsum512(ss, sh);
+        const float scale = rsqrtf(ss / E + eps);
+        const float* ws = nw + (size_t)s2 * E;
+        float* o = xn + (size_t)ts2 * E;
+        if (threadIdx.x < 512) {
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int i = threadIdx.x + 512 * k;
+                o[i] = (u[k] * scale) * ws[i];
             }
         }
     }
@@ -292,6 +327,7 @@ inline void hc_tail_launch(const uint8_t* Wdi, size_t rbdi, const uint8_t* Wup, 
         break;
     switch (T) {
         HCT(1) HCT(2) HCT(3) HCT(4) HCT(5) HCT(6) HCT(7) HCT(8)
+        HCT(9) HCT(10) HCT(11) HCT(12) HCT(13) HCT(14) HCT(15) HCT(16)
     }
 #undef HCT
 }

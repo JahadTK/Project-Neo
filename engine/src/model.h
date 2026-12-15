@@ -89,7 +89,7 @@ public:
     // Ids at or above n_vocab stand for an image token, with the image's content hash in them, so prefix matching and
     // parking tell images apart. The model itself sees hp.ple_image there (its rows come from set_embed_override).
     int real_tok(int t) const { return t >= hp.n_vocab ? hp.ple_image : t; }
-    // SOLO_NGRAM=ssd: ask the disk for the n-gram rows of tokens [pos, pos + T) of a sequence (returns at once)
+    // NEO_NGRAM=ssd: ask the disk for the n-gram rows of tokens [pos, pos + T) of a sequence (returns at once)
     void prefetch_rows(const int* seq, int pos, int T);
     void ngram_rows(const int* seq, int p, size_t* rows) const;  // the table rows of token p: hp.ple_heads of them
     void commit(int n);
@@ -130,8 +130,8 @@ public:
     std::shared_ptr<SlabStore> store;
     // run every kernel path once at full size (the driver sizes its own buffers then), seal the GPU memory (mem.h)
     void warm_up();
-#ifdef SOLO_TIMING
-    // bench_steps (built with -DSOLO_TIMING, SOLO_PROF=1): the profile of the calls of T tokens, by part, taken and cleared
+#ifdef NEO_TIMING
+    // bench_steps (built with -DNEO_TIMING=ON, NEO_PROF=1): the profile of the calls of T tokens, by part, taken and cleared
     void prof_set_T(int T);
     std::vector<std::pair<std::string, double>> prof_take(int* calls);
 #endif

@@ -12,7 +12,7 @@ export CUDA_VISIBLE_DEVICES=$G
 for n in $(seq 1 "$R"); do
   for t in A B; do
     e=$EA; [ $t = B ] && e=$EB
-    r=$(env $e "$TR/engine/build/solo_cli" "$NEO_MODEL" --tokens "$TK" --gen 200 --out "$O/$t$n" --ctx 4096 --no-prompt-logits 2>&1 | grep -E "^decode|rows differ|error" | tr "\n" " ")
+    r=$(env $e "$TR/engine/build/neo_cli" "$NEO_MODEL" --tokens "$TK" --gen 200 --out "$O/$t$n" --ctx 4096 --no-prompt-logits 2>&1 | grep -E "^decode|rows differ|error" | tr "\n" " ")
     same=$(cmp -s "$O/A1.gen" "$O/$t$n.gen" && echo same || echo DIFF)
     echo "$t run $n: $r tokens-vs-A1: $same"
   done

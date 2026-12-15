@@ -40,11 +40,11 @@ inline float gelu_exact(float x) {
     return 0.5f * x * (1.0f + tanhf(k * (x + 0.044715f * x * x * x)));
 }
 
-// SOLO_VIS_REF16=1, for checking against llama.cpp only: it copies llama.cpp's two 16-bit shortcuts on the CPU, so the
+// NEO_VIS_REF16=1, for checking against llama.cpp only: it copies llama.cpp's two 16-bit shortcuts on the CPU, so the
 // rest can be compared to fp32 rounding. Its GELU is a table indexed by the input rounded to fp16, holding fp16 results
 // (ggml-cpu vec.h, GGML_GELU_FP16), and its patch convolution rounds the image to fp16 (ggml_conv_2d's im2col is F16 even
 // with F32 weights). Off, ours is fp32 throughout.
-const bool g_ref16 = getenv("SOLO_VIS_REF16") != nullptr;
+const bool g_ref16 = getenv("NEO_VIS_REF16") != nullptr;
 
 inline float gelu(float x) {
     if (!g_ref16) return gelu_exact(x);
@@ -70,18 +70,18 @@ void layernorm(const float* x, const float* w, const float* b, float* out, int n
 bool have_avx2() {
 #if defined(__x86_64__) || defined(__i386__)
     static const bool ok = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") &&
-                           !(getenv("SOLO_VIS_ISA") && !strcmp(getenv("SOLO_VIS_ISA"), "scalar"));
+                           !(getenv("NEO_VIS_ISA") && !strcmp(getenv("NEO_VIS_ISA"), "scalar"));
     return ok;
 #else
     return false;
 #endif
 }
 
-// AVX-512 when the CPU has it, picked at run time like AVX2. SOLO_VIS_ISA=avx2 (or scalar) chooses a lower one, to compare.
+// AVX-512 when the CPU has it, picked at run time like AVX2. NEO_VIS_ISA=avx2 (or scalar) chooses a lower one, to compare.
 bool have_avx512() {
 #if defined(__x86_64__)
     static const bool ok = have_avx2() && __builtin_cpu_supports("avx512f") &&
-                           !(getenv("SOLO_VIS_ISA") && (!strcmp(getenv("SOLO_VIS_ISA"), "avx2") || !strcmp(getenv("SOLO_VIS_ISA"), "scalar")));
+                           !(getenv("NEO_VIS_ISA") && (!strcmp(getenv("NEO_VIS_ISA"), "avx2") || !strcmp(getenv("NEO_VIS_ISA"), "scalar")));
     return ok;
 #else
     return false;
@@ -135,9 +135,9 @@ void matmul_mt(const float* W, const float* X, float* Y, int M, int K, int T, in
     for (auto& x : th) x.join();
 }
 
-// The largest image accepted, in pixels and per side (SOLO_VISION_MAX_PIXELS): it is scaled down to at most max_tokens
+// The largest image accepted, in pixels and per side (NEO_VISION_MAX_PIXELS): it is scaled down to at most max_tokens
 // anyway, so this only bounds what decoding it costs (3 bytes a pixel) and refuses decompression bombs.
-const int64_t g_max_pixels = (int64_t)env_int("SOLO_VISION_MAX_PIXELS", 50000000);
+const int64_t g_max_pixels = (int64_t)env_int("NEO_VISION_MAX_PIXELS", 50000000);
 constexpr int kMaxSide = 32768;
 
 bool is_webp(const uint8_t* d, size_t n) { return n >= 12 && !memcmp(d, "RIFF", 4) && !memcmp(d + 8, "WEBP", 4); }
@@ -389,7 +389,7 @@ struct VisionEncoder::Impl {
         p.n_ff = (int)G.get_int(a + "feed_forward_length", 4304);
         p.proj_dim = (int)G.get_int(a + "projection_dim", 2048);
         // the encode-time cap: a larger image is scaled down to this many tokens (see vision.h)
-        p.max_tokens = env_int("SOLO_VISION_MAX_TOKENS", p.max_tokens);
+        p.max_tokens = env_int("NEO_VISION_MAX_TOKENS", p.max_tokens);
         if (p.max_tokens < p.min_tokens) p.max_tokens = p.min_tokens;
         p.eps = (float)G.get_float(a + "attention.layer_norm_epsilon");
         if (G.has(a + "image_mean")) {
@@ -532,7 +532,7 @@ VisionResult VisionEncoder::encode_image(const struct Image& src) const {
     res.nx = px / p.merge;
     res.ny = py / p.merge;
     res.n_tokens = res.nx * res.ny;
-    const bool raw = getenv("SOLO_VIS_RAW") != nullptr;
+    const bool raw = getenv("NEO_VIS_RAW") != nullptr;
     // Patch order: 2x2 blocks, as qwen3vl.cpp's "spatial merge" permute leaves them (and as mtmd sets the positions):
     // for each block row, each block, then dy, dx. So the four patches of one output token are consecutive, and the
     // final merge is a plain reshape of four consecutive patches.
@@ -558,7 +558,7 @@ VisionResult VisionEncoder::encode_image(const struct Image& src) const {
                     for (int i = 0; i < p.patch; ++i) {
                         const int sy = yy * p.patch + j, sx = xx * p.patch + i;
                         const float v = img.rgb[((size_t)sy * res.width + sx) * 3 + c] / 255.0f;
-                        // SOLO_VIS_RAW=1: no normalisation, which is what llama.cpp's debug tool feeds (it takes the
+                        // NEO_VIS_RAW=1: no normalisation, which is what llama.cpp's debug tool feeds (it takes the
                         // values as given). Only for comparing against it; the server always normalises.
                         const float nv = raw ? v : (v - p.image_mean[c]) / p.image_std[c];
                         o[(c * p.patch + j) * p.patch + i] = g_ref16 ? (float)(_Float16)nv : nv;
@@ -573,9 +573,9 @@ VisionResult VisionEncoder::encode_image(const struct Image& src) const {
     // in the 2x2 block order built above; the 27 blocks run at n_embd over all px*py patches; the 2x2 merge to 4*n_embd
     // is a reshape of four consecutive patches just before mm.0.
     //
-    // SOLO_VIS_DUMP=DIR writes each stage as DIR/<name>.f32 under the name llama.cpp's graph gives the same tensor, in the
+    // NEO_VIS_DUMP=DIR writes each stage as DIR/<name>.f32 under the name llama.cpp's graph gives the same tensor, in the
     // same layout ([token][channel]), so tools/ref_compare.py can compare them one for one.
-    const char* dump_dir = getenv("SOLO_VIS_DUMP");
+    const char* dump_dir = getenv("NEO_VIS_DUMP");
     auto stage = [&](const std::string& name, const std::vector<float>& v, size_t n) {
         if (!dump_dir) return;
         if (FILE* f = fopen((std::string(dump_dir) + "/" + name + ".f32").c_str(), "wb")) {
@@ -586,9 +586,9 @@ VisionResult VisionEncoder::encode_image(const struct Image& src) const {
     const double t1 = now_s();
     const int E = p.n_embd, HD = E / p.n_head;
     const int N = N0;  // patches, which are the tokens through the blocks
-    // SOLO_VIS_THREADS: how many threads the encoder uses; default one per physical core (measured: the second thread of a
+    // NEO_VIS_THREADS: how many threads the encoder uses; default one per physical core (measured: the second thread of a
     // core makes the matmuls slower, not faster), which also leaves those for the cards' own threads
-    static const int nthreads = std::max(1, env_int("SOLO_VIS_THREADS", physical_cores()));
+    static const int nthreads = std::max(1, env_int("NEO_VIS_THREADS", physical_cores()));
     const int M = res.nx * res.ny;  // output tokens after the final merge
 
     // Patch embedding: two convs summed (mtmd-graph.cpp build_inp_temporal_merge). ggml_conv_2d's weight reshapes to
@@ -659,8 +659,8 @@ VisionResult VisionEncoder::encode_image(const struct Image& src) const {
         }
     }
 
-    // SOLO_VIS_PROF=1: where the time goes (matmuls, attention, the rest), on stderr
-    static const bool g_prof = getenv("SOLO_VIS_PROF") != nullptr;
+    // NEO_VIS_PROF=1: where the time goes (matmuls, attention, the rest), on stderr
+    static const bool g_prof = getenv("NEO_VIS_PROF") != nullptr;
     double prof[2] = {0, 0};
     for (int il = 0; il < p.n_layer; ++il) {
         const Impl::Blk& B = im->blk[il];

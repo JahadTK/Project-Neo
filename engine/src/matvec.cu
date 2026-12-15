@@ -19,7 +19,7 @@ namespace {
 
 constexpr int WPB = 4;  // warps per block
 
-// Split-K finish inside the matvec (SOLO_SK_FUSE, default off). After a warp's last unit, lane 0 (which stored all of
+// Split-K finish inside the matvec (NEO_SK_FUSE, default off). After a warp's last unit, lane 0 (which stored all of
 // the warp's partial sums) fences once; then the lanes take the warp's units and count arrivals per row group in
 // parallel. The last of the P parts of a group to arrive sums its P partials in part order, exactly as k_reduce does
 // (same operations, same order: bit-identical), and resets the counter for the next launch. cnt == nullptr keeps the
@@ -112,10 +112,10 @@ struct MvGeo {
 // HX = 1 (half2 test path): x is fp16 activations from k_x_to_h; xaux holds the per-(column, super-block) inverse
 // scales [NC][nsb], then the fp32 sums of each 8 activations [NC][K/8] (for the Q4_K/Q5_K mins).
 template <int T, int NC, int R, int HX = 0>
-#ifndef SOLO_MV_MINB
-#define SOLO_MV_MINB 1
+#ifndef NEO_MV_MINB
+#define NEO_MV_MINB 1
 #endif
-__global__ void __launch_bounds__(SWPB * 32, SOLO_MV_MINB) k_matvec_p(const uint8_t* __restrict__ W, size_t rb, int K, int r0, int nr,
+__global__ void __launch_bounds__(SWPB * 32, NEO_MV_MINB) k_matvec_p(const uint8_t* __restrict__ W, size_t rb, int K, int r0, int nr,
                                                         const float* __restrict__ x, float* __restrict__ y, int ldy,
                                                         int mode, float* __restrict__ part, int P,
                                                         const int* __restrict__ ids, int Me, int xdiv, int xsm,
@@ -255,7 +255,7 @@ __global__ void __launch_bounds__(SWPB * 32, SOLO_MV_MINB) k_matvec_p(const uint
 #pragma unroll
             for (int i = 0; i < R; ++i) {
                 if (i >= nrow) break;
-#ifdef SOLO_MV_NODOT
+#ifdef NEO_MV_NODOT
                 acc[i][0] += __uint_as_float(sm[wi][i][(s * SBB / 4 + lane) % ROWW]) * xv[0][0];
 #else
                 dotq<T, NC>((const uint8_t*)sm[wi][i] + cmis[i], s, lane, xv, acc[i], tb);
@@ -347,7 +347,7 @@ __global__ void k_reduce(const float* __restrict__ part, int P, int nc, int nr, 
 
 constexpr int CNT_N = 1 << 18;
 inline int* sk_cnt(long ngroups) {
-    static const int on = env_int("SOLO_SK_FUSE", 0);  // off: edits -15% in the server, cause not found yet
+    static const int on = env_int("NEO_SK_FUSE", 0);  // off: edits -15% in the server, cause not found yet
     return on && scratch().cnt && ngroups <= CNT_N ? scratch().cnt : nullptr;
 }
 // decode scratch of the model this thread serves (scratch.h)
@@ -785,7 +785,7 @@ __global__ void __launch_bounds__(MVS_WARPS * 32, 2) k_ls_mvs(const uint8_t* __r
             }
         }
         } else {
-        // HP = 2 (SOLO_MVS_H16, default; 0 gives HP = 1, bit-identical to k_ls_mvw): two 8-value groups per fp16 partial, 16 products per half2 (8 per
+        // HP = 2 (NEO_MVS_H16, default; 0 gives HP = 1, bit-identical to k_ls_mvw): two 8-value groups per fp16 partial, 16 products per half2 (8 per
         // half) before the fp32 conversion. The pair shares its scale (Q4L/Q5L/I4L: per 32 values; Q6L: per 16).
         // Bounds per half: 8 |q x| < 8 x 128 x 64 = 65536 only for I4L's extreme |q| = 127 (8128 x 8 = 65024 < 65504).
 #pragma unroll
@@ -848,6 +848,12 @@ __global__ void __launch_bounds__(MVS_WARPS * 32, 2) k_ls_mvs(const uint8_t* __r
     rs_group<0, R * NC, R * NC>(flat, lane, out);
 }
 
+// NEO_MVS_9: windows of 9 in one 9-column pass (half2 for all 9, like 10-16); 0: 8 columns + the 9th on the fp32
+// single-column kernel, as in 0.7.0
+static bool mvs9() {
+    static const bool on = env_int("NEO_MVS_9", 1) != 0;
+    return on;
+}
 template <int T>
 void launch_ls(const DW& W, int64_t r0, int64_t nr, const float* x, float* y, int nc, int ldy, int mode,
                cudaStream_t st) {
@@ -861,11 +867,11 @@ void launch_ls(const DW& W, int64_t r0, int64_t nr, const float* x, float* y, in
         S.part_n = std::max((size_t)1 << 20, (size_t)nch * nc * nr);
         S.part = (float*)gpu_alloc(S.part_n * 4, "split-K sums (decode)");
     }
-    static const int blocks = env_int("SOLO_LS_BLOCKS", LS_BLOCKS);
+    static const int blocks = env_int("NEO_LS_BLOCKS", LS_BLOCKS);
     // windows keep k_reduce: their finish (up to R x NC outputs x P parts in one lane) measured slower (edits -15%)
     int* cnt = nch > 1 && nc == 1 ? sk_cnt(nr) : nullptr;
-    static const int h2_on = env_int("SOLO_HALF2", 1), h2_minc = env_int("SOLO_HALF2_MINC", 2);
-    static const int mvs_on = env_int("SOLO_LS_MVS", 1);
+    static const int h2_on = env_int("NEO_HALF2", 1), h2_minc = env_int("NEO_HALF2_MINC", 2);
+    static const int mvs_on = env_int("NEO_LS_MVS", 1);
     const bool hx = nc > 1 && h2_on && nc >= h2_minc && K <= H2_MAXK && S.mv_xhl;
     if (nc > 8 && !(hx && mvs_on)) {  // the 8-column kernels in parts (as mm() did before 16-column windows)
         for (int c0 = 0; c0 < nc; c0 += 8)
@@ -874,21 +880,21 @@ void launch_ls(const DW& W, int64_t r0, int64_t nr, const float* x, float* y, in
     }
     if (nc == 1) {
         k_ls_mv1<T><<<blocks, 128, 0, st>>>(W.d, W.row_bytes, K, (int)r0, (int)nr, x, y, mode, S.part, cnt);
-    } else if (hx && mvs_on && nc == 9) {  // 8 + 1: the 9th column on the fp32 single-column kernel, as before
+    } else if (hx && mvs_on && nc == 9 && !mvs9()) {  // 8 + 1: the 9th column on the fp32 single-column kernel (0.7.0)
         launch_ls<T>(W, r0, nr, x, y, 8, ldy, mode, st);
         launch_ls<T>(W, r0, nr, x + (size_t)8 * K, y + (size_t)8 * ldy, 1, ldy, mode, st);
         return;
     } else if (hx && mvs_on) {
         k_x_to_h_ls<<<dim3((unsigned)nsb, (unsigned)nc), 32, 0, st>>>(x, K, nc, S.mv_xhl, S.mv_xauxl);
-        // rows per warp: R x NC accumulators; SOLO_MVS_R forces 1, 2 or 4 (4 only up to 8 columns), for tests
-        static const int r_env = env_int("SOLO_MVS_R", 0);
-        static const bool h16 = env_int("SOLO_MVS_H16", 1) != 0;  // 16-product fp16 partials (gated: path_kl, needles, temperature 1)
+        // rows per warp: R x NC accumulators; NEO_MVS_R forces 1, 2 or 4 (4 only up to 8 columns), for tests
+        static const int r_env = env_int("NEO_MVS_R", 0);
+        static const bool h16 = env_int("NEO_MVS_H16", 1) != 0;  // 16-product fp16 partials (gated: path_kl, needles, temperature 1)
         const int R = r_env == 1 || r_env == 2 || (r_env == 4 && nc <= 8) ? r_env : mvs_rows(nc, (long)nr);
         const unsigned grid = (unsigned)(((nr + MVS_WARPS * R - 1) / (MVS_WARPS * R)) * nch);
 #define C1(n, r) do { if (h16) k_ls_mvs<T, n, r, 2><<<grid, MVS_WARPS * 32, mvs_smem<T, n>(), st>>>(W.d, W.row_bytes, K, (int)r0, (int)nr, S.mv_xhl, y, ldy, mode, S.part, S.mv_xauxl); \
                  else k_ls_mvs<T, n, r><<<grid, MVS_WARPS * 32, mvs_smem<T, n>(), st>>>(W.d, W.row_bytes, K, (int)r0, (int)nr, S.mv_xhl, y, ldy, mode, S.part, S.mv_xauxl); } while (0)
 #define C(n) case n: if (R == 1) C1(n, 1); else if (R == 2 || n > 8) C1(n, 2); else C1(n, (n <= 8 ? 4 : 2)); break;
-        switch (nc) { C(2) C(3) C(4) C(5) C(6) C(7) C(8) C(10) C(11) C(12) C(13) C(14) C(15) C(16) default: throw std::runtime_error("ls matvec: bad ncols"); }
+        switch (nc) { C(2) C(3) C(4) C(5) C(6) C(7) C(8) C(9) C(10) C(11) C(12) C(13) C(14) C(15) C(16) default: throw std::runtime_error("ls matvec: bad ncols"); }
 #undef C
 #undef C1
     } else {
@@ -921,7 +927,7 @@ void launch_mv(const DW& W, int64_t r0, int64_t nr, const float* x, float* y, in
                          xdiv, st, p_out);
         return;
     }
-    static const int q8l_mv = env_int("SOLO_Q8L_MV", 1);
+    static const int q8l_mv = env_int("NEO_Q8L_MV", 1);
     if constexpr (T == T_Q8L) {
         if (q8l_mv && nc == 1 && !ids && W.K % 512 == 0) {
             const int nch = (int)(W.K / 512);
@@ -952,13 +958,13 @@ void launch_mv(const DW& W, int64_t r0, int64_t nr, const float* x, float* y, in
 #undef Q8C
         }
     }
-    static const int staged = env_int("SOLO_MV_STAGED", 1);
+    static const int staged = env_int("NEO_MV_STAGED", 1);
     if (staged && W.row_bytes % 4 == 0 && ((uintptr_t)W.d & 3) == 0) {
         const int nsb = (int)(W.K / 256);
-        static const int r_force = env_int("SOLO_MV_R", 0);
+        static const int r_force = env_int("NEO_MV_R", 0);
         int R = nr >= 8192 ? 4 : (nr >= 2048 ? 2 : 1);
         if (r_force) R = std::min(R, r_force);
-        static const int r_wide = env_int("SOLO_MV_RWIDE", 4);
+        static const int r_wide = env_int("NEO_MV_RWIDE", 4);
         if (nc > 4) R = std::min(R, r_wide);
         const int64_t warps = (nr + R - 1) / R;
         int P = 1;
@@ -975,14 +981,14 @@ void launch_mv(const DW& W, int64_t r0, int64_t nr, const float* x, float* y, in
         }
         const long nunits = warps * P;
         int* cnt = P > 1 && !p_out && nc == 1 ? sk_cnt(warps) : nullptr;
-        static const int max_blocks = env_int("SOLO_MV_BLOCKS", 224);
+        static const int max_blocks = env_int("NEO_MV_BLOCKS", 224);
         // short rows: every row group its own warp (a persistent loop never fills its pipeline on 1-2 super-blocks)
         const long cap = W.K <= 512 ? (1L << 30) : max_blocks;
         dim3 grid((unsigned)std::min<long>((nunits + SWPB - 1) / SWPB, cap));
-        static const int xs_on = env_int("SOLO_MV_XSM", 0);
+        static const int xs_on = env_int("NEO_MV_XSM", 0);
         const size_t xbytes = (size_t)nc * W.K * 4;
         const int xsm = xs_on && !ids && xbytes <= 20480 ? 1 : 0;
-        static const int h2_on = env_int("SOLO_HALF2", 1), h2_minc = env_int("SOLO_HALF2_MINC", 2);
+        static const int h2_on = env_int("NEO_HALF2", 1), h2_minc = env_int("NEO_HALF2_MINC", 2);
         if constexpr (h2_type<T>()) {
             if (h2_on && nc >= h2_minc && !ids && nc <= H2_MAXC && W.K <= H2_MAXK && S.mv_xh) {
                 k_x_to_h<<<dim3((unsigned)nsb, (unsigned)nc), 32, 0, st>>>(x, (int)W.K, nc, S.mv_xh, S.mv_xaux);
@@ -1031,7 +1037,7 @@ void launch_mv(const DW& W, int64_t r0, int64_t nr, const float* x, float* y, in
 
 }  // namespace
 
-#define SOLO_TYPE_SWITCH(t, F, ...)                                                              \
+#define NEO_TYPE_SWITCH(t, F, ...)                                                              \
     switch (t) {                                                                                 \
         case T_F32: F<T_F32>(__VA_ARGS__); break;                                                \
         case T_F16: F<T_F16>(__VA_ARGS__); break;                                                \
@@ -1058,7 +1064,7 @@ void launch_mv(const DW& W, int64_t r0, int64_t nr, const float* x, float* y, in
 void matvec_rows(const DW& W, int64_t r0, int64_t nr, const float* x, float* y, int ncols, int ldy, int mode,
                  cudaStream_t st) {
     if (W.K % 256) throw std::runtime_error("matvec: K must be a multiple of 256");
-    SOLO_TYPE_SWITCH(W.type, launch_mv, W, r0, nr, x, y, ncols, ldy, mode, nullptr, 1, 1, st);
+    NEO_TYPE_SWITCH(W.type, launch_mv, W, r0, nr, x, y, ncols, ldy, mode, nullptr, 1, 1, st);
     CK(cudaGetLastError());
 }
 
@@ -1077,7 +1083,7 @@ void launch_dq(const DW& W, int64_t r0, int64_t nr, float* out, cudaStream_t st)
 
 void dequant_rows(const DW& W, int64_t r0, int64_t nr, float* out, cudaStream_t st) {
     if (W.K % 256) throw std::runtime_error("dequant: K must be a multiple of 256");
-    SOLO_TYPE_SWITCH(W.type, launch_dq, W, r0, nr, out, st);
+    NEO_TYPE_SWITCH(W.type, launch_dq, W, r0, nr, out, st);
     CK(cudaGetLastError());
 }
 
@@ -1089,7 +1095,7 @@ namespace solo {
 void matvec_experts(const DW& W, const int* ids, int nslots, const float* x, int xdiv, float* y, cudaStream_t st) {
     if (W.K % 256) throw std::runtime_error("matvec: K must be a multiple of 256");
     const int64_t nr = (int64_t)nslots * W.M;
-    SOLO_TYPE_SWITCH(W.type, launch_mv, W, 0, nr, x, y, 1, (int)nr, 0, ids, (int)W.M, xdiv, st);
+    NEO_TYPE_SWITCH(W.type, launch_mv, W, 0, nr, x, y, 1, (int)nr, 0, ids, (int)W.M, xdiv, st);
     CK(cudaGetLastError());
 }
 
@@ -1125,7 +1131,7 @@ namespace solo {
 int matvec_partials(const DW& W, const float* x, int ncols, const float** part, cudaStream_t st) {
     if (W.K % 256) throw std::runtime_error("matvec: K must be a multiple of 256");
     int P = 1;
-    SOLO_TYPE_SWITCH(W.type, launch_mv, W, 0, W.M, x, nullptr, ncols, (int)W.M, 0, nullptr, 1, 1, st, &P);
+    NEO_TYPE_SWITCH(W.type, launch_mv, W, 0, W.M, x, nullptr, ncols, (int)W.M, 0, nullptr, 1, 1, st, &P);
     CK(cudaGetLastError());
     *part = scratch().part;
     return P;

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """snap_exact.py URL TEXT HISTORY [TURNS]: answers must not depend on what the server still holds. A chat whose client drops the reasoning (every turn
 continues from a state snapshot), then each of its requests again after an unrelated request, read from scratch; the last request
-twice in a row (regenerate), with its last message edited right after and from scratch. Greedy with drafts, SOLO_CALIBRATE=0: the token
+twice in a row (regenerate), with its last message edited right after and from scratch. Greedy with drafts, NEO_CALIBRATE=0: the token
 ids of both ways must be equal."""
 import json, sys, urllib.request
 url, path, hist = sys.argv[1], sys.argv[2], int(sys.argv[3])

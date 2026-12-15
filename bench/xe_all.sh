@@ -5,5 +5,5 @@
 neo_need "$NEO_MODEL"
 export CUDA_VISIBLE_DEVICES=$2
 for l in $3; do for t in $4; do
-  "$1/engine/build/bench_xe" "$NEO_MODEL" "$l" "$t" 0 2>&1 | grep -E "^layer|ref|D2L|max|rror" | grep -v "^solo"
+  "$1/engine/build/bench_xe" "$NEO_MODEL" "$l" "$t" 0 2>&1 | grep -E "^layer|ref|D2L|max|rror" | grep -v "^neo"
 done; done

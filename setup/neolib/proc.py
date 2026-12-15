@@ -15,7 +15,8 @@ import zlib
 from . import conf, engine, models, system as S, ui
 from .ui import Stop
 
-SCRIPT = "solo_server.py"
+SCRIPT = "neo_server.py"
+OLD_SCRIPT = "solo_server.py"  # its name before 0.8.0 (a server of an earlier version may still run)
 MULTI_SCRIPT = "multi_gpu_server.py"
 UNIT = "project-neo.service"
 
@@ -50,7 +51,7 @@ def by_hand():
     for d in glob.glob("/proc/[0-9]*/cmdline"):
         pid = int(d.split("/")[2])
         a = S.read(d).split("\0")
-        s = next((x for x in a[1:5] if os.path.basename(x) in (SCRIPT, MULTI_SCRIPT)), None)
+        s = next((x for x in a[1:5] if os.path.basename(x) in (SCRIPT, OLD_SCRIPT, MULTI_SCRIPT)), None)
         if s and pid not in mine:
             s = os.path.realpath(os.path.join(os.path.realpath(f"/proc/{pid}/cwd"), s))
             if s.startswith(os.path.realpath(conf.HOME) + "/"):
@@ -139,7 +140,7 @@ def card(c):
     return out
 
 
-TABLE_ENV = {"ram": {"SOLO_NGRAM": "ram", "SOLO_NGRAM_WARM": "1"}, "drive": {"SOLO_NGRAM": "ssd", "SOLO_NGRAM_WARM": "0"}}
+TABLE_ENV = {"ram": {"NEO_NGRAM": "ram", "NEO_NGRAM_WARM": "1"}, "drive": {"NEO_NGRAM": "ssd", "NEO_NGRAM_WARM": "0"}}
 
 
 def command(c, e):
@@ -163,21 +164,26 @@ def command(c, e):
     # the engine picks each card itself (solo_open_dev) by the number nvidia-smi shows, so every card stays visible: a
     # card added later must be one the process can see, and a list such as 1,2 must not be renumbered to 0,1
     env.pop("CUDA_VISIBLE_DEVICES", None)
+    # an old SOLO_X of the user's (their names before 0.8.0, honoured in 0.8 and 0.9) counts as NEO_X, so the defaults below
+    # do not override it; the server notes it in its log
+    for k, v in list(env.items()):
+        if k.startswith("SOLO_"):
+            env.setdefault("NEO_" + k[5:], v)
     env.update(CUDA_DEVICE_ORDER="PCI_BUS_ID", PYTHONUNBUFFERED="1", PYTHONUTF8="1", NEO_GPUS=",".join(str(g) for g in cards))
-    env.setdefault("SOLO_DRAFT_SET", os.path.join(conf.ROOT, "engine/data", models.variant_of(c).draft_set))
-    env.setdefault("SOLO_DRAFT_VOCAB", "65536")
+    env.setdefault("NEO_DRAFT_SET", os.path.join(conf.ROOT, "engine/data", models.variant_of(c).draft_set))
+    env.setdefault("NEO_DRAFT_VOCAB", "65536")
     env.update(TABLE_ENV[models.table_place(c)[0]])
-    env.setdefault("SOLO_KV_STREAM", "1")  # one memory layout for every context size; conversations can be set aside
-    env["SOLO_NGRAM_WARM"] = "1" if c["ngram_warm"] == "on" else "0"
-    env["SOLO_VISION_MAX_TOKENS"] = c["image_max_tokens"]
+    env.setdefault("NEO_KV_STREAM", "1")  # one memory layout for every context size; conversations can be set aside
+    env["NEO_NGRAM_WARM"] = "1" if c["ngram_warm"] == "on" else "0"
+    env["NEO_VISION_MAX_TOKENS"] = c["image_max_tokens"]
     if c["image_threads"] != "auto":
-        env["SOLO_VIS_THREADS"] = c["image_threads"]
+        env["NEO_VIS_THREADS"] = c["image_threads"]
     if c["conversations_ram"] != "auto":
-        env["SOLO_PARK_GB"] = c["conversations_ram"]
+        env["NEO_PARK_GB"] = c["conversations_ram"]
     if float(c["conversations_disk"]) > 0:
         d = os.path.expanduser(c["conversations_folder"]) or os.path.join(conf.STATE, "conversations")
         os.makedirs(d, mode=0o700, exist_ok=True)
-        env.update(SOLO_PARK_DIR=d, SOLO_PARK_DISK_GB=c["conversations_disk"])
+        env.update(NEO_PARK_DIR=d, NEO_PARK_DISK_GB=c["conversations_disk"])
     env.pop("NEO_API_KEY", None)
     if c["api_key"]:
         env["NEO_API_KEY"] = c["api_key"]  # not on the command line, where every user could read it

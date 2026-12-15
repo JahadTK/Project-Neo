@@ -48,12 +48,12 @@ int main(int argc, char** argv) {
     printf("loaded in %.1f s\n", load_s);
 
     VisionResult r;
-    const char* solid = getenv("SOLO_VIS_SOLID");  // "r,g,b" and SOLO_VIS_SIZE: a uniform image, as the reference tool takes
+    const char* solid = getenv("NEO_VIS_SOLID");  // "r,g,b" and NEO_VIS_SIZE: a uniform image, as the reference tool takes
     for (int i = 0; i < repeat; ++i) {
         if (solid) {
             int cr = 128, cg = 128, cb = 128;
             sscanf(solid, "%d,%d,%d", &cr, &cg, &cb);
-            const int sz = getenv("SOLO_VIS_SIZE") ? atoi(getenv("SOLO_VIS_SIZE")) : 384;
+            const int sz = getenv("NEO_VIS_SIZE") ? atoi(getenv("NEO_VIS_SIZE")) : 384;
             r = enc.encode_solid(sz, sz, cr, cg, cb);
         } else if (rgb_w > 0) {
             r = enc.encode_rgb(raw);

@@ -42,7 +42,7 @@ int main(int argc, char** argv) {
         l.type = ls_repack(t->type, d1, o.K, o.M, 0);
         const int M = (int)o.M;
         printf("%s %s K=%lld M=%d\n", n, qinfo(t->type).name, (long long)o.K, M);
-        const int h2 = env_int("SOLO_HALF2", 1);  // launchers read it once: run the test with SOLO_HALF2=0 and =1
+        const int h2 = env_int("NEO_HALF2", 1);  // launchers read it once: run the test with NEO_HALF2=0 and =1
         {
             for (int nc = 1; nc <= 8; ++nc) {
                 matvec(o, x, y0, nc, M, 0, 0);

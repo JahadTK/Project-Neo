@@ -96,7 +96,7 @@ def setup(a):
     if a.context is not None:
         c["context"] = arg("context", a.context)
     else:
-        c["context"] = ui.ask("Context, the longest conversation it can hold: 64K, 128K, 256K, 512K or 768K (a full 768K takes 10 GB of memory)",
+        c["context"] = ui.ask("Context, the longest conversation it can hold: 64K, 128K, 256K, 512K, 768K or 1M (a full 768K takes 10 GB of memory, a full 1M 16 GB)",
                               f"{int(c['context']) // 1024}K", lambda v: conf.check("context", v))
     running = proc.workers()
 
@@ -433,7 +433,7 @@ def main():
     s.add_argument("--find", action="store_true", help="search all mounted drives for the model files first (can take minutes)")
     s.add_argument("--gpu", metavar="N", help="which card (nvidia-smi's number)")
     s.add_argument("--multi-gpu", metavar="N,N", help="several cards on one port, as many as the computer has, for example 0,1,2")
-    s.add_argument("--context", metavar="64K..768K")
+    s.add_argument("--context", metavar="64K..1M")
     s.add_argument("--port", metavar="PORT")
     g = s.add_mutually_exclusive_group()
     g.add_argument("--local", action="store_true", help="only this computer can use the server")

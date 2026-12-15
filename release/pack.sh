@@ -9,13 +9,14 @@ mkdir -p "$1"; OUT=$(cd "$1" && pwd); T=${2:-$ROOT/.neo/toolchain}
 V=$(cat "$ROOT/VERSION")
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 bash "$ROOT/engine/build_release.sh" "$T" "$W" "${JOBS:-4}" > "$OUT/build.log" 2>&1 || { tail -20 "$OUT/build.log"; exit 1; }
-L=$W/libsolo_api.so
+L=$W/libneo.so
 if strings -a "$L" | grep -E "/home/|/root/|/run/media|/mnt/|$USER@" | head -3 | grep .; then echo "the library holds paths of this computer" >&2; exit 1; fi
 echo "highest glibc symbol: $(objdump -T "$L" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1); libstdc++ symbols needed: $(objdump -T "$L" | grep -cE 'UND.*(GLIBCXX|CXXABI)' || true)"
 D=neo-engine-$V-linux-x86_64
 mkdir "$W/$D"; cp "$L" "$ROOT/release/NOTICE.txt" "$ROOT/LICENSE" "$W/$D/"
+ln -s libneo.so "$W/$D/libsolo_api.so"  # its name before 0.8.0, for 0.8 and 0.9
 tar -C "$W" --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 -cf - "$D" | gzip -9n > "$OUT/$D.tar.gz"
-cp "$W/solo_cli" "$OUT/"
+cp "$W/neo_cli" "$OUT/"
 python3 -I - "$ROOT" "$OUT/$D.tar.gz" "$V" <<'P'
 import hashlib, json, os, sys
 root, f, v = sys.argv[1:]

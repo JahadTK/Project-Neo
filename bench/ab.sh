@@ -9,7 +9,7 @@ TESTS=${TESTS:-fresh}
 OUT=$NEO_OUT/ab; mkdir -p "$OUT"
 run() {
   local tag=$1 tree=$2 n=$3
-  neo_start "$tree" "$GPU" "$PORT" SOLO_LOOP_GUARD=off || exit 1
+  neo_start "$tree" "$GPU" "$PORT" NEO_LOOP_GUARD=off || exit 1
   neo_bench "$PORT" "$TESTS" "$OUT/$tag-run$n-bench.json"
   if [ -z "${NOCTX:-}" ]; then
     "$PYTHON" "$tree/bench/ctx_speed.py" "http://localhost:$PORT" "$OUT/$tag-run$n-ctx.json" 2048 8192 \

@@ -29,7 +29,7 @@
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
 
 // REF_DUMP=DIR: each layer's FFN output (ffn_out-N, n_embd per token) of the image's ubatch, to compare with the engine's
-// SOLO_DUMP_RES
+// NEO_DUMP_RES
 static int g_dump_n = -1;
 static bool dump_cb(ggml_tensor* t, bool ask, void*) {
     const bool want = !strncmp(t->name, "ffn_out-", 8) && g_dump_n > 0 && t->ne[1] == g_dump_n && t->type == GGML_TYPE_F32;

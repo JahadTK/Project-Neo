@@ -1,5 +1,5 @@
 // Project Neo: D2L, lane-sliced re-arrangements of the IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS expert matrices, made at load
-// (same bytes, same values; SOLO_D2L). Included by dequant.cuh after i3l.cuh.
+// (same bytes, same values; NEO_D2L). Included by dequant.cuh after i3l.cuh.
 //
 // A row is cut into slices of 64 values, 8 slices form a chunk (two super-blocks), and word j of slice l sits at
 // chunk + (8 j + l) 4, so 8 lanes read whole 32-byte sectors and every field a lane needs is in its own aligned words:

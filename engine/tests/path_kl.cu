@@ -7,7 +7,7 @@
 // drafting runs a window whose drafts were all accepted). Positions [chunk/2, chunk - 1) of each chunk are scored on
 // the next token: perplexity over all chunks. --ref-write stores the scored rows' logits (fp32); --ref reads them and
 // compares this path's rows with them: KL(ref || this), |delta logprob| of the next token, top-1 agreement.
-// Run one process per setting (the SOLO_* switches are read once).
+// Run one process per setting (the NEO_* switches are read once).
 #include "../src/model.h"
 #include "../src/util.h"
 

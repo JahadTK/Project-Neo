@@ -2,7 +2,7 @@
 #
 # One process holds one model per card (engine/src/scratch.h), all sharing one conversation store, so a conversation parked
 # on one card can be resumed on another. This module decides which card serves a request and moves a conversation when the
-# card that holds it is busy. It knows nothing about HTTP or tokens: solo_server.py hands it a Worker per request and the
+# card that holds it is busy. It knows nothing about HTTP or tokens: neo_server.py hands it a Worker per request and the
 # pool hands back the worker to run on.
 #
 # Routing, in order:
@@ -29,7 +29,7 @@ class Worker:
     def __init__(self, index, gpu, engine):
         self.index = index      # position in the pool
         self.gpu = gpu          # the card, as nvidia-smi numbers it
-        self.engine = engine    # solo_server.Engine
+        self.engine = engine    # neo_server.Engine
         self.queue = serving.Queue()
         self.key = None         # the conversation it is serving, or None
         self.busy = 0

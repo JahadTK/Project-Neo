@@ -2,13 +2,32 @@
 import contextlib
 import hmac
 import json
+import os
 import select
 import socket
+import sys
 import threading
 import time
 from collections import deque
 
 PING = 10.0  # seconds of silence after which a stream sends a comment, so that clients and proxies do not time out
+
+
+def env_compat(environ=None, log=None):
+    """The settings were called SOLO_* before 0.8.0. Each SOLO_X becomes NEO_X (unless NEO_X is set: the new name wins) and
+    is then removed, with one line in the log per name, so the engine sees only the new names and the note comes once.
+    The old names work in 0.8 and 0.9; 0.10.0 drops them. Returns the old names found."""
+    environ = os.environ if environ is None else environ
+    log = log or (lambda m: print(m, file=sys.stderr, flush=True))
+    found = []
+    for k in sorted(x for x in environ if x.startswith("SOLO_") and len(x) > 5):
+        v, n = environ.pop(k), "NEO_" + k[5:]
+        differs = n in environ and environ[n] != v
+        environ.setdefault(n, v)
+        log(f"neo: {k} is now called {n}; the old name works until 0.10.0"
+            + (" (both are set, to different values: the new name's is used)" if differs else ""))
+        found.append(k)
+    return found
 
 
 class Gone(Exception):

@@ -1,10 +1,11 @@
 """Project Neo's web page: the figures it shows, its settings and its restart (the page itself is in server/web).
 
-solo_server calls in here; nothing in here touches a request's answer.
+neo_server calls in here; nothing in here touches a request's answer.
 
 - Req: one request's life, as the page draws it: queued, image encoding, prompt reading, writing.
 - Monitor: the last 100 requests, an hour of timeline, one reading a second of the machine (telemetry.py) and of each card.
-- The HTTP side (handle_get / handle_post): /neo/stats, /neo/settings, /neo/restart, /neo/hardware, and the static page.
+- The HTTP side (handle_get / handle_post): /neo/stats, /neo/settings, /neo/restart, /neo/hardware, /neo/update-check
+  (updates.py: asks GitHub only when the page's button is clicked), and the static page.
 
 The page and its files are public (they hold no data); everything under /neo/ needs the API key when one is set.
 """
@@ -21,6 +22,7 @@ import time
 import urllib.request
 
 import telemetry
+import updates
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -76,7 +78,7 @@ class Req:
         self.finish = self.error = None
         self.phase = "queued"
 
-    # called by solo_server.generate
+    # called by neo_server.generate
     def reading(self, worker):
         if worker is not None:
             self.card, self.gpu = worker.index, phys(worker.gpu)
@@ -120,7 +122,7 @@ class Req:
 
 class Monitor:
     def __init__(self, server):
-        """server: the solo_server module (POOL, ARGS, VISION and friends are read from it as they change)."""
+        """server: the neo_server module (POOL, ARGS, VISION and friends are read from it as they change)."""
         self.s = server
         self.t0 = time.time()
         self.lock = threading.Lock()
@@ -435,7 +437,7 @@ class Monitor:
         except Exception:  # noqa
             pass
         live = sorted(LIVE | ({"gpus"} if hasattr(self.s, "add_card") else set()))
-        return {"values": vals, "help": {k: conf.KEYS[k][1] for k in OFFERED}, "live": live,
+        return {"values": vals, "help": {k: conf.KEYS[k][1] for k in OFFERED}, "live": live, "version": conf.version(),
                 "managed": self.managed(), "cards": cards, "hardware": self.hardware_ok()}
 
     def change(self, changes):
@@ -547,6 +549,10 @@ class Monitor:
         except Exception as e:  # noqa: EngineError and friends carry the reason
             return 409, {"error": str(e)}
         return 200, {"ok": True}
+
+    def update_check(self):
+        """The Advanced tab's "Check for updates": GitHub's latest release, asked now (never by itself)."""
+        return updates.check(conf.version() if conf else "?")
 
     # ---- the hardware helper -------------------------------------------------------------------------
     def hardware_ok(self):

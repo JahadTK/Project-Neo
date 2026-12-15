@@ -1,5 +1,12 @@
 cmake_minimum_required(VERSION 3.24)
-project(solo_p100 LANGUAGES C CXX CUDA)
+# NEO_CPU_ONLY: no CUDA at all, for machines without a card or a toolkit (the GitHub tests): only the CPU-only libraries and
+# programs below. The engine itself needs CUDA; this does not build it.
+option(NEO_CPU_ONLY "only the parts that build without CUDA" OFF)
+if(NEO_CPU_ONLY)
+  project(solo_p100 LANGUAGES C CXX)
+else()
+  project(solo_p100 LANGUAGES C CXX CUDA)
+endif()
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CUDA_STANDARD 17)
@@ -22,12 +29,22 @@ endif()
 set(CMAKE_CXX_FLAGS_RELEASE "-O2")
 set(CMAKE_CUDA_FLAGS_RELEASE "-O3")
 
+if(NEO_CPU_ONLY)
+  # constrained output (constrain.cpp and its C API), the same code as in libneo.so: server/tests/test_constrain.py
+  # loads it as the engine library
+  add_library(neo_constrain SHARED src/constrain.cpp src/constrain_api.cpp)
+  target_include_directories(neo_constrain PRIVATE src)
+  add_executable(bench_constrain tests/bench_constrain.cpp src/constrain.cpp)
+  target_include_directories(bench_constrain PRIVATE src)
+  return()
+endif()
+
 find_package(CUDAToolkit REQUIRED)
 
 # llama.cpp tree, for the reference tests and tools only (the engine does not link it)
 set(LLAMA_DIR "" CACHE PATH "llama.cpp source+build tree (optional; built with -DBUILD_SHARED_LIBS=ON)")
 
-set(SOLO_SRC
+set(NEO_SRC
   src/gguf.cpp
   src/mem.cpp
   src/scratch.cpp
@@ -51,11 +68,11 @@ set(SOLO_SRC
   src/constrain.cpp
   src/model.cu
 )
-add_library(solo STATIC ${SOLO_SRC})
+add_library(solo STATIC ${NEO_SRC})
 # NEO_TIMING=ON: the engine's timing hooks for engine/tests/bench_steps (off by default: not in the server's library)
 option(NEO_TIMING "build the step-cost bench and its timing hooks" OFF)
 if(NEO_TIMING)
-  target_compile_definitions(solo PUBLIC SOLO_TIMING)
+  target_compile_definitions(solo PUBLIC NEO_TIMING)
 endif()
 # libwebp's decoder (third_party/libwebp, unchanged, decoder files only), for WebP images. Plain C at the baseline of the
 # target (SSE2 on x86-64): its SSE4.1 paths stay off, so the release library still runs on any 64-bit machine.
@@ -80,8 +97,11 @@ else()
 endif()
 set_target_properties(solo PROPERTIES POSITION_INDEPENDENT_CODE ON CUDA_SEPARABLE_COMPILATION OFF)
 
-add_executable(solo_cli tools/solo_cli.cpp)
-target_link_libraries(solo_cli PRIVATE solo)
+add_executable(neo_cli tools/neo_cli.cpp)
+target_link_libraries(neo_cli PRIVATE solo)
+# its name before 0.8.0, kept for 0.8 and 0.9 (a copy, so scripts that run it by that name keep working)
+add_custom_command(TARGET neo_cli POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:neo_cli>
+                   $<TARGET_FILE_DIR:neo_cli>/solo_cli VERBATIM)
 
 # reference tests against ggml
 if(LLAMA_DIR AND EXISTS "${LLAMA_DIR}/build/bin/libggml-base.so")
@@ -118,8 +138,12 @@ target_link_libraries(bench_xe PRIVATE solo)
 add_executable(bench_moe tests/bench_moe.cu)
 target_link_libraries(bench_moe PRIVATE solo)
 
-add_library(solo_api SHARED src/api.cpp)
+add_library(solo_api SHARED src/api.cpp src/constrain_api.cpp)
 target_link_libraries(solo_api PRIVATE solo)
+# libneo.so; libsolo_api.so (its name before 0.8.0) stays as a link to it for 0.8 and 0.9
+set_target_properties(solo_api PROPERTIES OUTPUT_NAME neo)
+add_custom_command(TARGET solo_api POST_BUILD COMMAND ${CMAKE_COMMAND} -E create_symlink $<TARGET_FILE_NAME:solo_api>
+                   $<TARGET_FILE_DIR:solo_api>/libsolo_api.so VERBATIM)
 # libwebp marks its API for export; it stays inside, so a program that loads its own libwebp next to this one is not confused
 target_link_options(solo_api PRIVATE "-Wl,--exclude-libs,libwebpdec.a")
 add_executable(bench_ls tests/bench_ls.cu)

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """cmp_logits.py REF_PREFIX OURS_PREFIX: compare prompt logits and greedy continuations of llama.cpp (ref_llama)
-and Project Neo (solo_cli). Reports per-position top-1 agreement, KL(ref||ours), max |logit diff|, and how many greedy
+and Project Neo (neo_cli). Reports per-position top-1 agreement, KL(ref||ours), max |logit diff|, and how many greedy
 tokens match before the first divergence."""
 import sys
 import numpy as np

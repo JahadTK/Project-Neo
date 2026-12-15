@@ -21,7 +21,7 @@ KEYS = {  # name: (default, what)
     "images": ("off", "Image input: on (PNG, JPEG and WebP in chat messages; the 0.9 GB image projector, about 2 GB of memory) or off. Text answers are the same either way."),
     "projector_file": ("", "The image projector's file, if it is not next to the model."),
     "gpus": ("0", "Which cards, by the numbers nvidia-smi shows: one (0) or as many as the computer has (0,1,2,...). They share one port and one model."),
-    "context": ("65536", "Context in tokens: 64K (65536), 128K, 256K, 512K or 768K (786432). What does not fit on the card stays in memory."),
+    "context": ("65536", "Context in tokens: 64K (65536), 128K, 256K, 512K, 768K or 1M (1048576). What does not fit on the card stays in memory."),
     "conversations_ram": ("auto", "Memory for conversations that are set aside, in GB: auto, 0 (off) or a number."),
     "conversations_disk": ("0", "Drive space for conversations that do not fit there, in GB. 0: off. The files hold their text."),
     "conversations_folder": ("", "Where those files go (default: .neo/conversations)."),
@@ -43,7 +43,7 @@ KEYS = {  # name: (default, what)
     "image_cache_mb": ("256", "Memory for recently read images, in MB, so a repeated image is not read again."),
     "image_max_tokens": ("480", "The most tokens one image becomes (64 to 768); larger images are scaled down. Fewer reads faster, more keeps detail."),
     "image_threads": ("auto", "Processor threads for reading images: auto (one per core) or a number."),
-    "extra_args": ("", "More options for server/solo_server.py (see its --help)."),
+    "extra_args": ("", "More options for server/neo_server.py (see its --help)."),
 }
 RENAMED = {"gpu": "gpus", "ctx": "context", "effort": "reasoning"}  # old name: new name
 REMOVED = {}  # name: why it is gone
@@ -99,8 +99,10 @@ def check(k, v):
     elif k == "context":
         if re.fullmatch(r"\d+[kK]", v):
             v = str(int(v[:-1]) * 1024)
-        if not v.isdigit() or not 1024 <= int(v) <= 786432:
-            raise ValueError("the context is 64K, 128K, 256K, 512K or 768K (or a number of tokens, at most 786432)")
+        elif re.fullmatch(r"1[mM]", v):
+            v = "1048576"
+        if not v.isdigit() or not 1024 <= int(v) <= 1048576:
+            raise ValueError("the context is 64K, 128K, 256K, 512K, 768K or 1M (or a number of tokens, at most 1048576)")
     elif k in ("conversations_ram", "conversations_disk"):
         v = {"off": "0"}.get(v.lower(), v.lower())
         if not (re.fullmatch(r"\d+(\.\d+)?", v) or (v == "auto" and k == "conversations_ram")):

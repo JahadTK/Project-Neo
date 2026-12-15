@@ -321,7 +321,7 @@ __global__ void k_coarse(const float* __restrict__ s, float* __restrict__ o, siz
     for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) o[i] = floorf(s[i] / step) * step;
 }
 
-// test (SOLO_SEL_CHECK): the one-block selection on the same scores must give the same lists; counts threshold ties
+// test (NEO_SEL_CHECK): the one-block selection on the same scores must give the same lists; counts threshold ties
 void idx_sel_check(const float* scores, int nv, const int* cl, const int* nc, const int* dpos, int T, int top, int lmax, int max_T, cudaStream_t st) {
     static int *d = nullptr, *dn = nullptr;
     static long calls = 0, rows = 0, ties = 0, tied_rows = 0;
@@ -374,8 +374,8 @@ void idx_select(float* q, const float* q_norm, const float* pk, size_t kst, floa
     const int nv = pos0 >= 0 ? std::min(nvmax, (pos0 + T) / 4 + 1) : nvmax;  // blocks in use: the score rows' length
     const int wb = 8;  // warps per block
     const int gx = std::min(std::max(1, (nv + wb - 1) / wb), 256);
-    static const int tiled = env_int("SOLO_IDX_T", 1);  // 0 = the one-warp-per-(token, block) kernel for prompts too
-    static const int two = env_int("SOLO_IDX_SEL2", 2 * TS);  // two-level selection for windows from this many blocks on (0 = off)
+    static const int tiled = env_int("NEO_IDX_T", 1);  // 0 = the one-warp-per-(token, block) kernel for prompts too
+    static const int two = env_int("NEO_IDX_SEL2", 2 * TS);  // two-level selection for windows from this many blocks on (0 = off)
     const size_t fit = score_cap / nv;
     const int n = fit >= (size_t)T ? T : (int)(fit / 32 * 32);
     if (n < 1) throw std::runtime_error("indexer: score scratch too small");
@@ -393,7 +393,7 @@ void idx_select(float* q, const float* q_norm, const float* pk, size_t kst, floa
             int2* cand = (int2*)(scores + so);
             k_idx_sel1<<<dim3(tiles, T), 1024, 0, st>>>(scores, cand, dpos, nv, top_blocks, max_T);
             k_idx_sel2<<<T, 1024, 0, st>>>(cand, tiles, cl, nc, dpos, top_blocks, lmax, max_T);
-            static const int chk = env_int("SOLO_SEL_CHECK", 0);  // test: both selections on the same scores
+            static const int chk = env_int("NEO_SEL_CHECK", 0);  // test: both selections on the same scores
             if (chk) {
                 idx_sel_check(scores, nv, cl, nc, dpos, T, top_blocks, lmax, max_T, st);
                 // the same on rounded copies of the scores (3 steps), which tie at the cut nearly always

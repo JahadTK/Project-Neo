@@ -1,4 +1,4 @@
-Project Neo, ready-made engine library (libsolo_api.so)
+Project Neo, ready-made engine library (libneo.so)
 https://github.com/JahadTK/Project-Neo
 
 The library is built from the engine/ folder of the Project Neo version named in setup/engine.json. To build the same

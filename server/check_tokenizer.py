@@ -4,7 +4,7 @@
 import sys
 
 sys.path.insert(0, __file__.rsplit("/", 1)[0])
-import solo_server as S  # noqa: E402
+import neo_server as S  # noqa: E402
 
 kv = S.read_gguf_kv(sys.argv[1])
 tok, _, _ = S.build_tokenizer(kv)
