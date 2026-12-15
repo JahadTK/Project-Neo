@@ -153,7 +153,8 @@ private:
     std::vector<Snap> snaps_;  // of the running sequence, by position
     int n_turn_ = 0;
     const float* embd_override_ = nullptr;  // image rows for the next prefill (see set_embed_override)
-    const int* pos_override_ = nullptr;     // its M-RoPE positions (see set_pos_override)
+    const int* pos_override_ = nullptr;     // its M-RoPE positions (see set_pos_override): pos_buf_, the engine's own copy
+    std::vector<int> pos_buf_;
     int pos_override_n_ = 0;
     int embd_override_n_ = 0;
     ImageSource img_src_;

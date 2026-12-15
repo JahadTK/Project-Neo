@@ -268,7 +268,7 @@ void solo_vram(void* h, long* s) {
 // is how prefix matching and parked conversations tell images apart); every other token takes its row from the table.
 // The n-gram table sees the image token there, as llama.cpp does. Used by the next prefill only.
 void solo_prefill_embd(void* h, const float* rows, int n) { ((SoloCtx*)h)->g->set_embed_override(rows, n); }
-// M-RoPE positions for the next solo_prefill: four blocks of n ints (t, h/y, w/x, and a fourth that is ignored: the engine
+// M-RoPE positions for the next solo_prefill (copied: the array need not outlive the call): four blocks of n ints (t, h/y, w/x, and a fourth that is ignored: the engine
 // keeps the cell index there), n = the whole prompt from index 0. An image's tokens take (t = pos_0, pos_0 + row,
 // pos_0 + column), and the text after it continues at pos_0 + max(nx, ny), as llama.cpp's mtmd does; the answer continues
 // from the last one. Without it (or for the next request) every position is the token's index, as text has always been.

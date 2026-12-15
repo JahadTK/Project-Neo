@@ -1,5 +1,15 @@
 # Changes
 
+## 0.6.2
+
+- **Fixed: image prompts could get wrong positions** through the server. The server handed the engine an image's M-RoPE
+  positions in a temporary array, and the engine kept only a pointer to it; by the time it read them, the memory had
+  been freed and reused, often by the prompt's own tokens. So the first tokens of an image prompt could get wrong
+  positions, depending on what had run before: answers about an image stayed sensible but could differ from the
+  correct ones, and from one run to the next. The engine now keeps its own copy. With the fix, every greedy image answer
+  over 13 test images (PNG, JPEG and WebP) matches the reference exactly, run after run. 0.6.0 described this as an MTP
+  drafting quirk; MTP had nothing to do with it. Text never passes positions and is byte-identical to 0.6.1.
+
 ## 0.6.1
 
 - **WebP images,** lossy and lossless, with or without transparency (ignored, as for PNG). The decoder is libwebp 1.6.0's,
@@ -56,7 +66,8 @@
 - Text answers are byte-identical to 0.5.1's (ISTA and Swift).
 - Known: with MTP drafting on, a repeated image prompt can keep the wording of an earlier drafted answer instead of the
   greedy one; the answers stay correct and only the wording differs (text is not affected). Found while testing, to be
-  fixed in a later version; `draft_mtp off` avoids it.
+  fixed in a later version; `draft_mtp off` avoids it. *(Fixed in 0.6.2, where the real cause is explained: image
+  positions read after they were freed, not MTP.)*
 
 ## 0.5.1
 

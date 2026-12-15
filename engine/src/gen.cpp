@@ -278,8 +278,13 @@ void Generator::set_embed_override(const float* rows, int n_rows) {
 }
 
 void Generator::set_pos_override(const int* pos4, int n) {
-    pos_override_ = pos4;
-    pos_override_n_ = pos4 ? n : 0;
+    // copied: the caller's array need not outlive this call. (The server passed a temporary, which was freed before the
+    // prefill read it: the image's positions then came from whatever reused that memory, the prompt's token ids among
+    // others, and an answer changed with what had run before it.)
+    if (pos4 && n > 0) pos_buf_.assign(pos4, pos4 + (size_t)4 * n);
+    else pos_buf_.clear();
+    pos_override_ = pos_buf_.empty() ? nullptr : pos_buf_.data();
+    pos_override_n_ = pos_override_ ? n : 0;
 }
 
 void Generator::reset() {

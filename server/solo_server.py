@@ -230,7 +230,8 @@ class Engine:
             if not self.can_images:
                 raise EngineError("the engine library has no image input (it belongs to an older version)")
             pos, feed = imgs
-            self.L.solo_prefill_pos(self.h, (ctypes.c_int * len(pos))(*pos), len(ids))
+            parr = (ctypes.c_int * len(pos))(*pos)  # kept alive until the prefill has run (the engine copies it too)
+            self.L.solo_prefill_pos(self.h, parr, len(ids))
             self.L.solo_prefill_images(self.h, feed.prep, feed.row, None)
         t = self.L.solo_prefill(self.h, arr, len(ids), temp, top_k, top_p, min_p, seed, ctypes.byref(comp))
         return t, comp.value
