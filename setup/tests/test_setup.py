@@ -553,6 +553,15 @@ class Settings(Base):
         self.assertIn("unknown setting 'something'", out)
         self.assertIn("line 4", out)
 
+    def test_contexts(self):
+        """The web page offers the sizes of conf.CONTEXTS, which the release's clean-image test starts one by one."""
+        with open(os.path.join(conf.ROOT, "server", "web", "settings.js"), encoding="utf-8") as f:
+            line = next(x for x in f.read().splitlines() if x.strip().startswith("context: ["))
+        page = {name: int(v) for v, name in json.loads(line.strip()[len("context: "):].rstrip(","))}
+        self.assertEqual(page, conf.CONTEXTS)
+        for name, v in conf.CONTEXTS.items():
+            self.assertEqual(conf.check("context", name), str(v))
+
     def test_values(self):
         for k, v, want in (("context", "96k", "98304"), ("context", "1M", "1048576"), ("context", "1048576", "1048576"), ("host", "network", "0.0.0.0"), ("gpus", "0, 1", "0,1")):
             self.assertEqual(conf.check(k, v), want)

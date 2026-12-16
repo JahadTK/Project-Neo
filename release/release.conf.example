@@ -32,6 +32,8 @@ wiki_branch = master
 # the public commit's author and committer (GitHub's noreply address keeps the e-mail private)
 author_name = JahadTK
 author_email = 57824675+JahadTK@users.noreply.github.com
+# the last line of the public commit's message, after an empty one (a Co-Authored-By, for example); empty: none
+trailer =
 # paths left out of the public tree (git pathspecs, one per line)
 exclude =
     docs/notes-*.md

@@ -623,12 +623,30 @@ __global__ void k_gh_check(const uint8_t* __restrict__ W, size_t rb, long nrows,
 int g_h2 = -1;
 int g_gn = env_int("NEO_GEMM_N", 1);  // k-paired half2 GEMM (gemmn.cuh); 0 = k_gemmH
 
+// k_gemmC's switches (gemm.h): bit of a type, and the bits that are on
+constexpr int gc_bit(int t) {
+    return t == T_Q4L || t == T_Q5L || t == T_Q6L || t == T_I4L ? 1 : t == T_Q8L ? 2
+         : t == T_I3L || t == T_I3L8 || t == T_2XXL || t == T_2XSL || t == T_2SL || t == T_3XXL || t == T_IQ1_M ? 4 : 0;
+}
+int g_gc = -1;
+int gc_mask() {
+    static const int env = !env_int("NEO_GN_L", 1) ? 0 : (env_int("NEO_GN_C", 1) ? 1 : 0) | (env_int("NEO_GN_CQ", 1) ? 2 : 0) | (env_int("NEO_GN_CE", 1) ? 4 : 0);
+    return g_gc < 0 ? env : g_gc;
+}
+bool ks_ok(const DW& W, int ks) { return W.K % 256 == 0 && W.K / 128 >= ks; }
+
 template <int T>
 void launchH(const DW& W, const int* xrow, float* Y, int ldy, const int* yrow, const GTile* tiles, const int* ntiles,
              int max_tiles, int mode, int bt, cudaStream_t st, int ks, float* part, size_t pstride) {
     Scratch& S = scratch();  // one thread-local lookup per call, not per use
     if constexpr (gh_type<T>()) {
         dim3 grid((unsigned)((W.M + 127) / 128), (unsigned)max_tiles, (unsigned)ks);
+        if (g_gn && ks_ok(W, ks) && bt == ((gc_bit(T) & 4) ? 64 : 128) && (gc_mask() & gc_bit(T))) {
+            if constexpr (gc_bit(T) != 0) {
+                launchC<T>(W, S.xh, S.xsinv, S.xs16, xrow, Y, ldy, yrow, tiles, ntiles, max_tiles, mode, st, ks, part, pstride);
+                return;
+            }
+        }
         if (g_gn) {
             launchN<T>(W, S.xh, S.xsinv, S.xs16, xrow, Y, ldy, yrow, tiles, ntiles, max_tiles, mode, bt, st, ks, part, pstride);
             return;
@@ -729,8 +747,9 @@ __global__ void __launch_bounds__(256) k_build_tiles(const int* __restrict__ ids
 // Same output as k_build_tiles (pairs grouped by expert, in pair order within an expert), 1024 threads: warp w counts
 // the experts of its pair range into its own row of a [32][256] table, the rows are turned into per-expert offsets,
 // and each warp places its pairs in order (rank among the earlier lanes of the same expert by shuffles).
-// mixA > 0 (split tile list): an expert's last tile goes to tiles [mixA, mixA + ntiles[1]) if it has at most cut tokens
-// (for k_gemmS); all others are in tiles [0, ntiles[0])
+// mixA > 0 (split tile list): an expert's last tokens, those past a multiple of 32 (of bt below that), go to tiles
+// [mixA, mixA + ntiles[1]) if they are at most cut (for k_gemmS); all others are in tiles [0, ntiles[0]). Tiles of 32 and
+// of 64 send the same tokens to k_gemmS.
 __global__ void __launch_bounds__(1024) k_build_tiles2(const int* __restrict__ ids, int npairs, int n_used, int n_expert,
                                                        int bt, int* __restrict__ pairs, int* __restrict__ toks,
                                                        GTile* __restrict__ tiles, int* __restrict__ ntiles, int mixA = 0, int cut = 0) {
@@ -742,7 +761,7 @@ __global__ void __launch_bounds__(1024) k_build_tiles2(const int* __restrict__ i
     const int S = (npairs + 31) / 32, p0 = w * S, p1 = min(npairs, p0 + S);
     for (int p = p0 + lane; p < p1; p += 32) atomicAdd(&cnt[w][ids[p]], 1);
     __syncthreads();
-    int c = 0, nt = 0, nb = 0;
+    int c = 0, nt = 0, nb = 0, m = 0;  // m: tokens in the main tiles
     if (tid < 256) {
         for (int v = 0; v < 32; ++v) {
             const int x = cnt[v][tid];
@@ -750,12 +769,13 @@ __global__ void __launch_bounds__(1024) k_build_tiles2(const int* __restrict__ i
             c += x;
         }
         if (tid >= n_expert) c = 0;
-        nt = (c + bt - 1) / bt;
+        m = c;
         if (mixA > 0) {
-            const int r = c % bt;
+            const int r = c % min(bt, 32);
             nb = r > 0 && r <= cut;
-            nt -= nb;
+            if (nb) m -= r;
         }
+        nt = (m + bt - 1) / bt;
         scan_c[tid] = c;
         scan_t[tid] = nt;
         scan_b[tid] = nb;
@@ -771,8 +791,8 @@ __global__ void __launch_bounds__(1024) k_build_tiles2(const int* __restrict__ i
     if (tid < 256) {
         const int off = scan_c[tid] - c, toff = scan_t[tid] - nt;
         for (int v = 0; v < 32; ++v) cnt[v][tid] += off;
-        for (int s = 0, k = 0; k < nt; s += bt, ++k) tiles[toff + k] = GTile{tid, off + s, min(bt, c - s)};
-        if (nb) tiles[mixA + scan_b[tid] - 1] = GTile{tid, off + nt * bt, c - nt * bt};
+        for (int s = 0, k = 0; k < nt; s += bt, ++k) tiles[toff + k] = GTile{tid, off + s, min(bt, m - s)};
+        if (nb) tiles[mixA + scan_b[tid] - 1] = GTile{tid, off + m, c - m};
         if (tid == 255) {
             ntiles[0] = scan_t[255];
             if (mixA > 0) ntiles[1] = scan_b[255];
@@ -874,6 +894,16 @@ __global__ void __launch_bounds__(256) k_moe_combine4(const float* __restrict__ 
         default: throw std::runtime_error(fmt("unsupported weight type %u", (unsigned)t));       \
     }
 
+bool gemm_h2_takes(const DW& W, int rows) {
+    Scratch& S = scratch();
+    if (g_h2 < 0) g_h2 = env_int("NEO_GEMM_H2", 1);
+    bool ok = false;
+    if (g_h2 && W.K % 256 == 0 && S.xh && (size_t)rows * W.K <= S.xh_cap) {
+        NEO_TYPE_SWITCH(W.type, gh_ok, ok);
+    }
+    return ok;
+}
+
 void gemm_tiles(const DW& W, const float* X, int ldx, const int* xrow, float* Y, int ldy, const int* yrow,
                 const GTile* tiles, const int* ntiles_dev, int max_tiles, int mode, cudaStream_t st, int bt, int ks,
                 float* part, size_t pstride, int xrows, bool prep) {
@@ -882,13 +912,15 @@ void gemm_tiles(const DW& W, const float* X, int ldx, const int* xrow, float* Y,
     if (max_tiles <= 0) return;
     static const int v = env_int("NEO_GEMM_V", 2);
     if (g_h2 < 0) g_h2 = env_int("NEO_GEMM_H2", 1);
-    bool hok = false;
-    if (g_h2 && v != 1 && xrows > 0 && W.K % 256 == 0 && S.xh && (size_t)xrows * W.K <= S.xh_cap) {
-        NEO_TYPE_SWITCH(W.type, gh_ok, hok);
-    }
+    const bool hok = v != 1 && xrows > 0 && gemm_h2_takes(W, xrows);
     if (hok) {
         const long warps = (long)xrows * (W.K / 256);
-        if (prep) k_xprep<<<(unsigned)((warps + 7) / 8), 256, 0, st>>>(X, ldx, xrows, (int)W.K, S.xh, S.xsinv, S.xs16);
+        static const bool reuse = env_int("NEO_XH_REUSE", 1) != 0;
+        const bool min = W.type == T_Q4_K || W.type == T_Q5_K || W.type == T_Q4L || W.type == T_Q5L;
+        if (prep || !reuse || S.xh_src != X || S.xh_K != W.K || S.xh_rows < xrows || (min && !S.xh_sums) || ldx != W.K) {
+            k_xprep<<<(unsigned)((warps + 7) / 8), 256, 0, st>>>(X, ldx, xrows, (int)W.K, S.xh, S.xsinv, S.xs16);
+            S.xh_src = X, S.xh_K = (int)W.K, S.xh_rows = xrows, S.xh_sums = true;
+        }
         if (bt == 8 && gemm_small_ok(W) && xrow && yrow && !mode && ks == 1) {
             gemm_small_launch(W, S.xh, S.xsinv, xrow, Y, ldy, yrow, tiles, ntiles_dev, max_tiles, st);
             CK(cudaGetLastError());
@@ -958,7 +990,7 @@ int gemm_row_cap(const DW& W) {
     return cap ? std::max<int>(64, (int)(cap / W.K) / 64 * 64) : 1 << 30;
 }
 
-void gemm(const DW& W, const float* X, float* Y, int T, int ldy, int mode, cudaStream_t st) {
+void gemm(const DW& W, const float* X, float* Y, int T, int ldy, int mode, cudaStream_t st, bool reuse) {
     Scratch& S = scratch();
     static const int row1 = env_int("NEO_ROW1", 1);  // 0: one-row F32 matrices through k_gemmP like the others
     if (row1 && W.type == T_F32 && W.M == 1 && !mode && W.K == 2048) {  // k_gemmP would split K in 2 (see below)
@@ -1005,7 +1037,7 @@ void gemm(const DW& W, const float* X, float* Y, int T, int ldy, int mode, cudaS
         scratch().dense_n = (int*)gpu_alloc(sizeof(int), "dense tiles");
     }
     k_dense_tiles<<<(n + 63) / 64, 64, 0, st>>>(scratch().dense_tiles, scratch().dense_n, T, bt);
-    gemm_tiles(W, X, (int)W.K, nullptr, Y, ldy, nullptr, scratch().dense_tiles, scratch().dense_n, n, mode, st, bt, ks, S.kpart, pstride, T);
+    gemm_tiles(W, X, (int)W.K, nullptr, Y, ldy, nullptr, scratch().dense_tiles, scratch().dense_n, n, mode, st, bt, ks, S.kpart, pstride, T, !reuse);
     if (ks > 1) k_ksum<<<dim3((unsigned)((W.M + 255) / 256), (unsigned)T), 256, 0, st>>>(S.kpart, pstride, ks, Y, ldy, (int)W.M, mode);
 }
 
@@ -1075,6 +1107,11 @@ void gemm_init(int max_T, void* kpart) {
 void gemm_set_h2(int on) { g_h2 = on; }
 void gemm_set_n(int on) { g_gn = on; }
 void gemm_set_dbg(int v) { gemmn_set_dbg(v); }
+void gemm_set_c(int mask) { g_gc = mask; }
+bool gemm_c_expert(const DW& W) {
+    if (g_h2 < 0) g_h2 = env_int("NEO_GEMM_H2", 1);
+    return g_gn && g_h2 && (gc_mask() & gc_bit((int)W.type) & 4) && (W.K == 2048 || W.K == 512);
+}
 
 // NEO_GEMM_H2 (default on): check the d q - m decomposition of every value of a matrix (load time)
 void gemm_h2_check(const DW& W, const char* name) {

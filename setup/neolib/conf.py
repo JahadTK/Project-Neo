@@ -89,6 +89,11 @@ def load(quiet=False):
     return c
 
 
+# the context sizes setup and the web page offer (web/settings.js has the same list; test_setup.py compares them). The
+# release's clean-image test starts the packed engine at every one of them
+CONTEXTS = {"64K": 65536, "128K": 131072, "256K": 262144, "512K": 524288, "768K": 786432, "1M": 1048576}
+
+
 def check(k, v):
     """The value as it is stored, or ValueError with the reason."""
     v = str(v).strip()

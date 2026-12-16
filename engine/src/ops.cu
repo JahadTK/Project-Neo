@@ -10,6 +10,8 @@
 #include "mrope.cuh"
 #include "q8l.cuh"
 #include "hctail.cuh"
+#include "gemmh.cuh"
+#include "attnc.h"
 
 #include <cfloat>
 #include <vector>
@@ -141,6 +143,57 @@ __global__ void __launch_bounds__(512) k_hc_post_norm(float* __restrict__ res, c
     }
 }
 
+// k_hc_post_norm and, in the same pass, what the prompt GEMM's k_xprep makes of its output (gemm.cu): per 256 values the fp16
+// activations times a power of two, and its inverse. The same values, without reading xn back. n_embd = 2048. No sums of 16
+// values (xs16): the mixer that reads them is Q8L.
+__global__ void __launch_bounds__(512) k_hc_post_norm_prep(float* __restrict__ res, const float* __restrict__ out,
+                                                           const float* __restrict__ inject, const float* __restrict__ w,
+                                                           float* __restrict__ xn, __half* __restrict__ xh,
+                                                           float* __restrict__ sinv, float eps) {
+    constexpr int E = 2048, PT = E / 512;
+    const int ts = blockIdx.x, t = ts / 4, s = ts % 4, tid = threadIdx.x;
+    float* x = res + (size_t)ts * E + tid;
+    const float* ot = out + (size_t)t * E + tid;
+    const float wi = sigm(inject[t * 4 + s]) * 2.0f;
+    float v[PT], oi[PT];
+    float ss = 0.f;
+#pragma unroll
+    for (int k = 0; k < PT; ++k) v[k] = x[512 * k], oi[k] = ot[512 * k];
+#pragma unroll
+    for (int k = 0; k < PT; ++k) {
+        v[k] = v[k] + oi[k] * wi;
+        x[512 * k] = v[k];
+        ss += v[k] * v[k];
+    }
+    ss = block_sum(ss);
+    const float scale = rsqrtf(ss / E + eps);
+    const float* ws = w + (size_t)s * E + tid;
+    float* o = xn + (size_t)ts * E + tid;
+    __shared__ float sm[PT][16];
+    const int lane = tid & 31, hw = tid >> 8;  // a 256-value block: one of PT, threads 0-255 or 256-511
+#pragma unroll
+    for (int k = 0; k < PT; ++k) {
+        v[k] = (v[k] * scale) * ws[512 * k];
+        o[512 * k] = v[k];
+        float mx = fmaxf(0.f, fabsf(v[k]));
+#pragma unroll
+        for (int q = 16; q; q >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, q));
+        if (lane == 0) sm[k][tid >> 5] = mx;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int k = 0; k < PT; ++k) {
+        float mx = sm[k][8 * hw + (lane & 7)];
+#pragma unroll
+        for (int q = 4; q; q >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, q));
+        int ex = 0;
+        if (mx > 0.f && mx <= 3.0e38f) frexpf(mx, &ex);
+        const int e = max(min(GH_XEXP - ex, 60), -60);
+        xh[(size_t)ts * E + 512 * k + tid] = __float2half_rn(v[k] * ldexpf(1.f, e));
+        if ((tid & 255) == 0) sinv[(size_t)ts * (E / 256) + 2 * k + hw] = ldexpf(1.f, -e);
+    }
+}
+
 // ---------------------------------------------------------------- gated delta net
 
 // causal depthwise conv over [state(3) | x(T)] per channel, then silu; the state keeps the last 3 inputs
@@ -166,6 +219,44 @@ __global__ void k_gdn_conv(const float* __restrict__ x, int ld, float* __restric
     st[c] = s0;
     st[C + c] = s1;
     st[2 * C + c] = s2;
+}
+
+// prompts: the same sums with 8 tokens' inputs asked for at once (the loop above waits for each token's load in turn)
+__global__ void __launch_bounds__(256) k_gdn_conv8(const float* __restrict__ x, int ld, float* __restrict__ st, const float* __restrict__ w,
+                                                   float* __restrict__ out, int T, int C, int commit) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    const float w0 = w[c * 4 + 0], w1 = w[c * 4 + 1], w2 = w[c * 4 + 2], w3 = w[c * 4 + 3];
+    float s[3 + 8] = {st[c], st[C + c], st[2 * C + c]};  // the 3 inputs before this group, then its 8
+    int t = 0;
+    for (; t + 8 <= T; t += 8) {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) s[3 + e] = __ldg(x + (size_t)(t + e) * ld + c);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            float a = 0.f;
+            a += s[e] * w0;
+            a += s[e + 1] * w1;
+            a += s[e + 2] * w2;
+            a += s[e + 3] * w3;
+            out[(size_t)(t + e) * C + c] = silu(a);
+        }
+        s[0] = s[8], s[1] = s[9], s[2] = s[10];
+    }
+    for (; t < T; ++t) {
+        const float xt = x[(size_t)t * ld + c];
+        float a = 0.f;
+        a += s[0] * w0;
+        a += s[1] * w1;
+        a += s[2] * w2;
+        a += xt * w3;
+        out[(size_t)t * C + c] = silu(a);
+        s[0] = s[1], s[1] = s[2], s[2] = xt;
+    }
+    if (!commit) return;
+    st[c] = s[0];
+    st[C + c] = s[1];
+    st[2 * C + c] = s[2];
 }
 
 __global__ void k_gdn_gates(const float* __restrict__ ba, const float* __restrict__ dt, const float* __restrict__ a,
@@ -294,6 +385,8 @@ __device__ __forceinline__ float gdn_red8(float (&v)[8], int lane) {
     s += __shfl_xor_sync(0xffffffffu, s, 1);
     return s;  // column 4 (lane>>4) + 2 ((lane>>3)&1) + ((lane>>2)&1)
 }
+// AHEAD: token t + 1's inputs are loaded while token t is worked on (NEO_GDN_AHEAD; the same arithmetic)
+template <bool AHEAD>
 __global__ void __launch_bounds__(32) k_gdn_delta2(const float* __restrict__ qkv, const float* __restrict__ kn,
                                                    const float* __restrict__ qn, float* __restrict__ state,
                                                    const float* __restrict__ beta, const float* __restrict__ g,
@@ -312,15 +405,26 @@ __global__ void __launch_bounds__(32) k_gdn_delta2(const float* __restrict__ qkv
         s[r][4] = b.x, s[r][5] = b.y, s[r][6] = b.z, s[r][7] = b.w;
     }
     const float scale = 1.0f / sqrtf((float)SD);
-    for (int t = 0; t < T; ++t) {
+    struct In {
+        float k[4], q[4], v, b, g;
+    } nx;
+    auto load = [&](int t) {
         const float* kp = kn + ((size_t)t * nkh + kh) * SD;
         const float* qp = qn + ((size_t)t * nkh + kh) * SD;
+#pragma unroll
+        for (int r = 0; r < 4; ++r) nx.k[r] = kp[lane + 32 * r], nx.q[r] = qp[lane + 32 * r];
+        nx.v = qkv[(size_t)t * C + 2 * nkh * SD + h * SD + j0 + mc];
+        nx.b = beta[t * nvh + h];
+        nx.g = g[t * nvh + h];
+    };
+    if (AHEAD) load(0);
+    for (int t = 0; t < T; ++t) {
+        if (!AHEAD) load(t);
         float k[4], q[4];
 #pragma unroll
-        for (int r = 0; r < 4; ++r) k[r] = kp[lane + 32 * r], q[r] = qp[lane + 32 * r];
-        const float vj = qkv[(size_t)t * C + 2 * nkh * SD + h * SD + j0 + mc];
-        const float b = beta[t * nvh + h];
-        const float eg = expf(g[t * nvh + h]);
+        for (int r = 0; r < 4; ++r) k[r] = nx.k[r], q[r] = nx.q[r];
+        const float vj = nx.v, b = nx.b, eg = expf(nx.g);
+        if (AHEAD) load(min(t + 1, T - 1));
         float p[8];
 #pragma unroll
         for (int c = 0; c < 8; ++c) {
@@ -2466,8 +2570,14 @@ void launch_down(const DW& d, const float* h, const int* ids, const float* w, fl
 void hc_init(const float* x0, float* res, int T, int n_embd, int hc, cudaStream_t st) {
     k_hc_init<<<dim3(8, T), 256, 0, st>>>(x0, res, n_embd, hc);
 }
+// xn is written anew: its fp16 form in the scratch, if there, is the old one's
+static void xn_changed(const float* xn) {
+    Scratch* s = current_scratch();
+    if (s && s->xh_src == xn) s->xh_src = nullptr;
+}
 void hc_norm(const float* res, const float* w, float* xn, int T, int n_embd, int hc, float eps, cudaStream_t st) {
     if (hc != 4) throw std::runtime_error("hc_norm: hc must be 4");
+    xn_changed(xn);
     k_hc_norm<<<T * hc, 512, 0, st>>>(res, w, xn, n_embd, eps);
 }
 void hc_lo(const float* li, int ld, int n_lo, int hc, bool has_inject, float* lo, float* inject, int T,
@@ -2478,8 +2588,16 @@ void hc_mix(const float* xn, const float* gate, float* mixed, int T, int n_embd,
     k_hc_mix<<<dim3((n_embd + 255) / 256, T), 256, 0, st>>>(xn, gate, mixed, n_embd, hc);
 }
 void hc_post_norm(float* res, const float* out, const float* inject, const float* w, float* xn, int T, int n_embd,
-                  int hc, float eps, cudaStream_t st) {
+                  int hc, float eps, cudaStream_t st, const DW* prep) {
     if (hc != 4 || n_embd > 4096) throw std::runtime_error("hc_post_norm: shape");
+    static const bool fuse = env_int("NEO_HC_NORM_PREP", 1) && env_int("NEO_XH_REUSE", 1);
+    if (fuse && prep && n_embd == 2048 && prep->K == 8192 && prep->type == T_Q8L && gemm_h2_takes(*prep, T)) {
+        Scratch& S = scratch();
+        k_hc_post_norm_prep<<<T * 4, 512, 0, st>>>(res, out, inject, w, xn, S.xh, S.xsinv, eps);
+        S.xh_src = xn, S.xh_K = 8192, S.xh_rows = T, S.xh_sums = false;
+        return;
+    }
+    xn_changed(xn);
     k_hc_post_norm<<<T * 4, 512, 0, st>>>(res, out, inject, w, xn, n_embd, eps);
 }
 void hc_post(float* res, const float* out, const float* inject, int T, int n_embd, int hc, cudaStream_t st) {
@@ -2488,7 +2606,9 @@ void hc_post(float* res, const float* out, const float* inject, int T, int n_emb
 
 void gdn_conv(const float* qkvz, int ld, float* conv_state, const float* w, float* out, int T, int channels, bool commit,
               cudaStream_t st) {
-    k_gdn_conv<<<(channels + 255) / 256, 256, 0, st>>>(qkvz, ld, conv_state, w, out, T, channels, commit);
+    static const int c8 = env_int("NEO_GDN_CONV8", 1);  // 0: one token at a time. Same results
+    if (c8 && T >= 17) k_gdn_conv8<<<(channels + 255) / 256, 256, 0, st>>>(qkvz, ld, conv_state, w, out, T, channels, commit);
+    else k_gdn_conv<<<(channels + 255) / 256, 256, 0, st>>>(qkvz, ld, conv_state, w, out, T, channels, commit);
 }
 void gdn_gates(const float* ba, const float* dt, const float* a, float* beta, float* g, int T, int nvh,
                cudaStream_t st) {
@@ -2513,7 +2633,9 @@ void gdn_delta(const float* qkv, float* state, const float* beta, const float* g
             k_gdn_delta<<<dim3(nvh, SD / 32), 32, 0, st>>>(qkv, state, beta, g, o2, T, nkh, nvh, eps, 0);
         }
         k_gdn_qk<<<dim3(T, nkh), 32, 0, st>>>(qkv, kq, kq + n, nkh, nvh, eps);
-        k_gdn_delta2<<<dim3(nvh, SD / 8), 32, 0, st>>>(qkv, kq, kq + n, state, beta, g, out, T, nkh, nvh, commit);
+        static const int ahead = env_int("NEO_GDN_AHEAD", 1);
+        if (ahead) k_gdn_delta2<true><<<dim3(nvh, SD / 8), 32, 0, st>>>(qkv, kq, kq + n, state, beta, g, out, T, nkh, nvh, commit);
+        else k_gdn_delta2<false><<<dim3(nvh, SD / 8), 32, 0, st>>>(qkv, kq, kq + n, state, beta, g, out, T, nkh, nvh, commit);
         if (chk) {
             std::vector<float> a(no), b(no);
             CK(cudaStreamSynchronize(st));
@@ -2543,6 +2665,9 @@ void qsa_prep(const float* qf, const float* kin, const float* vin, const float* 
     k_qsa_prep<<<dim3(T, n_head + 2 * n_kv), HD, 0, st>>>(qf, kin, vin, q_norm, k_norm, q_out, kv, dpos, n_head, n_kv,
                                                           eps, rope_base, n_rot, max_T, sect[0], sect[1], sect[2], sect[3]);
 }
+
+static int g_attn_c = -1;
+void qsa_set_c(int on) { g_attn_c = on; }
 
 // part must hold T*n_head*nch*(HD+2) floats (64 MB plus one token's 64 chunks). pos0 (host) only sizes the grid;
 // nch_force > 0 fixes the chunk count (CUDA graphs: the kernel derives the chunk length from the device position).
@@ -2579,7 +2704,9 @@ void qsa_attend(const float* q, KVView kv, float* out, float* part, int pos0, co
         // NEO_ATTN_PF: the next K/V tile requested before the current one is used (the same arithmetic: bit-identical)
         static const int pf = env_int("NEO_ATTN_PF", 1);
         const dim3 g(n_kv, nch, t2 - t1);
-        if (S && pf) k_qsa_attend_s<true, true><<<g, 256, 0, st>>>(q, kv, part, dpos, T, n_head, n_kv, scale, cells, ncell, lmax, t1);
+        static const int env_c = env_int("NEO_ATTN_C", 1);
+        if (n_kv == 2 && (g_attn_c < 0 ? env_c : g_attn_c)) qsa_attend_c(q, kv, part, dpos, T, n_head, n_kv, nch, scale, cells, ncell, lmax, t1, t2, st);
+        else if (S && pf) k_qsa_attend_s<true, true><<<g, 256, 0, st>>>(q, kv, part, dpos, T, n_head, n_kv, scale, cells, ncell, lmax, t1);
         else if (S) k_qsa_attend_s<true, false><<<g, 256, 0, st>>>(q, kv, part, dpos, T, n_head, n_kv, scale, cells, ncell, lmax, t1);
         else if (pf) k_qsa_attend_s<false, true><<<g, 256, 0, st>>>(q, kv, part, dpos, T, n_head, n_kv, scale, cells, ncell, lmax, t1);
         else k_qsa_attend_s<false, false><<<g, 256, 0, st>>>(q, kv, part, dpos, T, n_head, n_kv, scale, cells, ncell, lmax, t1);

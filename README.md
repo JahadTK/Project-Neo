@@ -28,8 +28,8 @@ The [wiki](https://github.com/JahadTK/Project-Neo/wiki) has the long-form docume
 ## What it can do
 
 **Several cards, one port.** Each card keeps a complete copy of the model, so a request runs at full single-card speed
-and the cards add up: three conversations at once decode at 108.1 tokens/s each on three cards, 323.6 tokens/s summed,
-against 108.5 on one (300-token answers, prompt reading left out of both). There is no limit in the server; use as many
+and the cards add up: three conversations at once decode at 108.6 tokens/s each on three cards, 325.0 tokens/s summed,
+against 108.4 on one (300-token answers, prompt reading left out of both). There is no limit in the server; use as many
 cards as the computer has. A conversation parked on a card that is busy is handed to a free card in milliseconds and
 continues there with the same answer and nothing read again. Cards can be added and taken off while the server runs.
 [Several cards](https://github.com/JahadTK/Project-Neo/wiki/Several-Cards)
@@ -52,7 +52,7 @@ requests and a timeline, and the settings; with a small helper you install, also
 [Web page](https://github.com/JahadTK/Project-Neo/wiki/Web-Page)
 
 **APIs.** OpenAI's chat completions and completions at `http://127.0.0.1:8094/v1`, and Anthropic's Messages API at the
-same address (`base_url` without `/v1`), streamed and not. New in 0.7.0:
+same address (`base_url` without `/v1`), streamed and not. Among them, since 0.7.0:
 
 - **constrained output:** `response_format` with `json_object`, `json_schema`, `regex` or `grammar`, and strict tools
   whose arguments follow their schema. For JSON the schema is also shown to the model in one line at the end of the
@@ -79,7 +79,7 @@ cd Project-Neo
 ```
 
 Setup asks a few questions (which cards, which model file, where the models are or should go, the context size, port,
-this computer only or the whole network, image input) and does the rest: it downloads the ready-made engine (26 MB), the
+this computer only or the whole network, image input) and does the rest: it downloads the ready-made engine (37.5 MB), the
 server's Python packages and the model (56.5 GB, or whatever part of it you do not have yet), checks everything, starts
 the server and tests it. No compiler and no CUDA toolkit are needed. It never uses `sudo` and installs nothing outside
 this folder, except the models if you choose another place for them. If it is interrupted, run it again and it continues.
@@ -148,6 +148,9 @@ it fails, the installed version stays and is started again. Models and settings 
 back to the version before. Project Neo never looks for updates by itself; "Check for updates" on the web page's Advanced tab
 asks GitHub when you click it, and shows the release notes and the command if there is a newer version.
 
+- **To 0.9.0:** nothing to do. Conversations stored on the drive by 0.8.0 are continued; 0.9.0 also fixes a fault that could
+  make a restored conversation go on slightly differently after a restart, and a 1M context starts again (0.8.0 stopped with
+  "not enough VRAM").
 - **To 0.8.0:** conversations stored on the drive by 0.7.0 are read again when they come back, not continued: 0.8.0's
   drafting windows of 9 to 16 tokens change their stored state. From 0.8.0 on the engine checks its own arithmetic at
   load, so this is decided by measurement, not by a number. Switches set by hand under their old `SOLO_*` names keep
@@ -163,32 +166,31 @@ asks GitHub when you click it, and shows the release notes and the command if th
 ## Results
 
 Tesla P100-PCIE-16GB cards at stock clocks (1328 MHz, 175 W limit), tokens per second, 64K context, from four runs each
-(one card, 0.7.0 and 0.8.0 alternating) or two (several cards).
+(one card, 0.8.0 and 0.9.0 alternating), two (several cards, writing) or three (several cards, reading).
 
-| test, one card | 0.7.0 | 0.8.0 | change |
+| test, one card | 0.8.0 | 0.9.0 | change |
 | --- | ---: | ---: | ---: |
-| a code edit at temperature 1.0 (long drafts) | 171.7 | 183.8 | +7.1% |
-| the same edit, greedy | 192.1 | 201.8 | +5.1% |
-| decode, fresh text (`bench.py`) | 108.6 | 109.5 | within noise |
-| decode after a 16.9K-token prompt | 109.4 | 110.4 | within noise |
-| drafting tasks, at the start of the context / at ~15K tokens | 119.2 / 104.9 | 120.3 / 104.3 | within noise |
-| prompt reading, 4K / 15K / 64K tokens | 888 / 891 / 891 | 896 / 893 / 893 | within noise |
+| prompt reading, 4K / 15K / 64K tokens | 897 / 896 / 894 | 1033 / 1046 / 1052 | +15 / +17 / +18% |
+| decode, fresh text (`bench.py`) | 109.2 | 109.2 | unchanged |
+| decode after a 16.9K-token prompt | 110.0 | 109.8 | within noise |
+| drafting tasks, at the start of the context / at ~15K tokens | 119.6 / 104.9 | 119.7 / 104.8 | within noise |
+| a code edit at temperature 1.0 (long drafts) / greedy | 182.6 / 200.9 | 182.9 / 201.1 | within noise |
 
-Several cards, one conversation per card at once, greedy (`bench/cards.py`), 0.8.0: the decode rate of each conversation /
-the sum of the decode rates, prompt reading left out of both.
+Several cards, one conversation or one prompt per card at once (`bench/cards.py`), 0.9.0: the rate of each / the sum of the
+rates. Writing and reading are measured apart: neither is in the other's figures.
 
-| answer | 1 card | 2 cards | 3 cards |
+| | 1 card | 2 cards | 3 cards |
 | --- | --- | --- | --- |
-| fresh text, 300 tokens | 108.5 / 108.4 | 108.9 / 217.4 | 108.1 / 323.6 (2.99x) |
-| a long answer, 2,048 tokens | 97.9 / 97.9 | 99.4 / 198.8 | 98.2 / 294.5 |
+| writing, fresh text, 300 tokens | 108.4 / 108.2 | 108.6 / 216.9 | 108.6 / 325.0 (3.00x) |
+| writing a long answer, 2,048 tokens | 99.0 / 99.0 | 98.6 / 197.2 | 99.0 / 297.0 |
+| reading a fresh 60K-token prompt | 1051 / 1051 | 1050 / 2099 | 1045 / 3135 (2.98x) |
 
-![Decode rate of each conversation and the sum of the decode rates as the cards are added (0.7.0's figures)](docs/images/neo-unity-scaling.png)
+![Writing and prompt reading on one, two and three cards: the rate of each conversation or prompt, and the sum](docs/images/neo-unity-scaling.png)
 
-0.8.0's gain is in drafting windows of 9 to 16 tokens, which code edits and other text that repeats what is already in the
-conversation draft often: their hc chain now runs in the persistent fp32 kernel that shorter windows use, and a window of
-9 takes its columns in one pass. Other text rarely drafts that far, so it writes at 0.7.0's speed. It is a numeric change
-for those windows only, taken after gates (perplexity within 0.004 of 0.7.0's on the full texts, needles 3/3; one token of
-the Vim text at a KL of 6.1 in windows of 12); `NEO_HC_TAIL_MAX=8 NEO_MVS_9=0` give 0.7.0's arithmetic bit for bit.
+0.9.0 reads prompts with new kernels that issue fewer instructions for the same arithmetic. They change no result by a
+single bit, so there was no quality to trade, and each has a switch back to 0.8.0's kernel. Writing uses none of them and is as
+fast as before. Prompts are read at about the same speed whatever their length up to 64K tokens; a 60K-token prompt takes
+about 57 seconds instead of 67.
 
 Drafted tokens are accepted only when they match the model's own choice, but draft windows add up their floating-point
 sums in a different order from single-token decoding, partly in half precision, so greedy text can occasionally differ

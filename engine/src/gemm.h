@@ -15,13 +15,16 @@ struct GTile {
 void gemm_tiles(const DW& W, const float* X, int ldx, const int* xrow, float* Y, int ldy, const int* yrow,
                 const GTile* tiles, const int* ntiles_dev, int max_tiles, int mode, cudaStream_t st, int bt = 64,
                 int ks = 1, float* part = nullptr, size_t pstride = 0, int xrows = 0, bool prep = true);
+// prep = false, reuse = true (gemm): X is unchanged since the last GEMM on it, or since hc_post_norm_prep wrote it; if its fp16
+// form is still there it is used as it is (NEO_XH_REUSE=0: always made again)
 
 // NEO_GEMM_H2 (default on): load-time check that every value of W decomposes exactly as d q - m (throws if not)
 void gemm_h2_check(const DW& W, const char* name);
 
 // dense: Y[T][ldy] (+)= W X for X [T][K]
 int gemm_row_cap(const DW& W);
-void gemm(const DW& W, const float* X, float* Y, int T, int ldy, int mode, cudaStream_t st);
+void gemm(const DW& W, const float* X, float* Y, int T, int ldy, int mode, cudaStream_t st, bool reuse = false);
+bool gemm_h2_takes(const DW& W, int rows);  // the half2 GEMM runs W on this many rows of X in one call
 
 // MoE routing tables for prompt reading: pairs (t*n_used+slot) grouped by expert in (t, slot) order, and the
 // 64-token tiles over them. pairs [T*n_used], tiles [T*n_used/64 + n_expert], ntiles [1].
@@ -41,6 +44,10 @@ size_t gemm_vram(int max_T);  // bytes gemm_init takes when kpart is given
 void gemm_set_h2(int on);
 void gemm_set_n(int on);
 void gemm_set_dbg(int v);
+// k_gemmC (gemmc.cuh) for: 1 the dense lane-sliced types (NEO_GN_C), 2 Q8L (NEO_GN_CQ), 4 the experts (NEO_GN_CE); -1: the
+// environment's. Same results, bit for bit, with any of them.
+void gemm_set_c(int mask);
+bool gemm_c_expert(const DW& W);  // expert tiles of 64 tokens of W run in k_gemmC
 
 // moe[t] = sum_slot w[t][slot] * yp[t*n_used + slot]
 void moe_combine(const float* yp, const float* w, float* moe, int T, int n_used, int n_embd, cudaStream_t st);

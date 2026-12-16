@@ -1,5 +1,53 @@
 # Changes
 
+## 0.9.0 (2026-12-16)
+
+- **Prompts are read faster, with the same results bit for bit.** On one card, prompts of 4K / 15K / 64K tokens are
+  read at 1033 / 1046 / 1052 tokens/s instead of 897 / 896 / 894 (+15.1 / +16.7 / +17.6%) (four runs each,
+  alternating). What is new, each behind a switch whose `0` runs 0.8.0's kernel:
+  - the prompt GEMMs run in a new kernel, `k_gemmC` (`NEO_GN_C` for the lane-sliced dense matrices, `NEO_GN_CQ` for the
+    Q8_0 ones, `NEO_GN_CE` for the experts, whose tiles are now 64 tokens wide). The earlier kernel was held up by the
+    number of instructions it issued, not by waiting, so the new one decodes weights with fewer of them and loads them
+    where the compiler does not stall on them. Most matrices take 8 to 17% less time;
+  - the fp16 form of the activations is made once when two matrices read the same ones (`NEO_XH_REUSE`), and for the hc
+    mixers in the norm before them (`NEO_HC_NORM_PREP`);
+  - sparse prompt attention runs in `k_qsa_attend_c` (`NEO_ATTN_C`), in about 40% less time;
+  - the GDN's convolution and delta rule ask for their inputs ahead of use (`NEO_GDN_CONV8`, `NEO_GDN_AHEAD`).
+- **The same bits, checked:** the kernels' outputs on the model's real weights (2.5 billion values over 16 chunk
+  lengths), the prompt logits and greedy text of 0.8.0 and 0.9.0 at eight chunk sizes from 100 to 4,096 tokens with K/V
+  streaming on and off, the 28 golden answers, answers about images, and the arithmetic probe, which is unchanged, so
+  **conversations stored by 0.8.0 are continued by 0.9.0.**
+- **Fixed: a conversation restored from the drive could go on slightly differently** from one that never left memory.
+  When it had ended inside a block of 4 tokens (three lengths in four), the engine gave that one block's index key the
+  position 0 instead of its own, because its table of positions held only the cells it had read itself since it
+  started. The K/V rows and the recurrent state were right, and the effect was small (a few words of a long answer, if
+  any), but it was not what the documentation promises. In every version since 0.6.0. The same could happen when a
+  conversation moved to another card. A wrong key that an earlier version stored stays until that conversation is read
+  again. `engine/tests/test_restore.cu` now compares rows, keys, state and logits byte for byte between a process that
+  read the conversation and one that did not.
+- **Fixed: a 1M context starts again.** 0.8.0 as released could not start with `context = 1M`: its last kernels took
+  the megabyte that size had left, and the server stopped with "not enough VRAM for a context of 1048576 tokens"
+  (checked with the published engine file on three cards; 768K starts there). 0.9.0 keeps 120 MiB of VRAM in reserve
+  instead of 150 when a context does not fit otherwise, and leaves every other size as it was. Tested on three cards
+  with images on: a prompt of 992,966 tokens read in 31 to 34 minutes with all four codes hidden in it found, code
+  edits, log-probabilities, constrained output, and that conversation set aside, taken up again, and restored from the
+  drive after a restart. Never less than 92 MiB of VRAM stayed free. The release's clean-image test now starts the
+  packed engine at every context size setup offers. On 0.8.0, `./neo config context 1047552` starts.
+- **Speed, the rest** (four runs each, 0.8.0 and 0.9.0 alternating, a fresh server per run, clocks logged): unchanged
+  within noise. Decode of fresh text (`bench.py`) 109.2 and 109.2 tokens/s, after a 16.9K-token prompt 110.0 and 109.8,
+  after a 60K-token prompt 134.4 and 134.3 (ten runs each), drafting tasks 119.6 and 119.7 at the start of the context
+  and 104.9 and 104.8 at ~15K tokens, a code edit 182.6 and 182.9 at temperature 1.0 and 200.9 and 201.1 greedy.
+  Several cards (`bench/cards.py`, two runs each, alternating): three conversations on three cards decode at 108.6
+  tokens/s each and 325.0 summed on 300-token answers (0.8.0: 108.1 and 323.7), 99.0 and 297.0 on 2,048-token answers
+  (0.8.0: 97.9 and 293.7). Three cards reading a fresh 60K-token prompt each at once read 1045 tokens/s each and 3135
+  together (0.8.0: 889 and 2668).
+- **Prompts read in smaller chunks gain too:** a 15K-token prompt reads at 761 tokens/s in chunks of 512 tokens and 986
+  in chunks of 1,024 (the `batch` setting; 0.8.0: 693 and 858; two runs each, the card at 80 °C).
+- The GitHub tests use the current versions of `actions/checkout` (v7), `actions/setup-python` (v7) and `actions/cache`
+  (v6), which run on Node 24.
+- New benches: `engine/tests/bench_gc.cu` and `bench_attn.cu` compare the new kernels with the ones they replace,
+  output by output, and time both. `bench/charts/v090_charts.py` draws the README's images.
+
 ## 0.8.0 (2026-12-15)
 
 - **The names: `SOLO_*` switches are `NEO_*`,** and the files with them: `libsolo_api.so` is `libneo.so`, `solo_cli` is

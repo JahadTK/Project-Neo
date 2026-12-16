@@ -820,7 +820,7 @@ void Model::reserve(size_t weights, int n_attn, int n_recr) {
     gpu_mem_info(&fr, &tot);
     // left to the driver: kernel stacks, pooling of small allocations (measured: 2-6 MiB)
     const size_t margin = (size_t)env_int("NEO_VRAM_MARGIN", 24) << 20;
-    const size_t smargin = std::max(margin, (size_t)env_int("NEO_KV_MARGIN", 150) << 20);  // streaming takes all but this
+    size_t smargin = std::max(margin, (size_t)env_int("NEO_KV_MARGIN", 150) << 20);  // streaming takes all but this
     const double MB = 1048576.0;
     auto kvb = [&](int rows) { return (size_t)2 * n_attn * rows * hp.n_kv * im->kv_row_bytes; };
     im->kv_row_bytes = opt.kv_int8 ? (size_t)(hp.head_dim / 32) * 34 : (size_t)hp.head_dim * 2;
@@ -860,12 +860,20 @@ void Model::reserve(size_t weights, int n_attn, int n_recr) {
             }
             if (mode < 0 && b <= 1024 && autob) break;  // smaller batches: streaming at a larger one is faster
         }
-    if (!pick && mode != 0)
+    auto stream = [&] {
         for (int b : cand)
-            if ((pool = pool_for(opt.max_ctx, b)) > 0) {
-                pick = b;
-                break;
-            }
+            if ((pool = pool_for(opt.max_ctx, b)) > 0) return b;
+        return 0;
+    };
+    if (!pick && mode != 0) pick = stream();
+    if (!pick && mode != 0 && !getenv("NEO_KV_MARGIN")) {
+        // the largest context is within a few MiB of what a card has (a 1M context missed by less than 1 MiB when the kernels
+        // grew): rather a little less in reserve than no start. 150 leaves about 125 MiB free once everything runs
+        const size_t full = smargin;
+        smargin = std::max(margin, (size_t)120 << 20);
+        pick = stream();
+        if (!pick) smargin = full;
+    }
     if (!pick) {
         const int b = cand.back();
         std::string m = fmt("not enough VRAM for a context of %d tokens at batch %d: %.0f MiB needed%s, %.0f MiB free of %.0f MiB",
@@ -923,6 +931,10 @@ void Model::reserve(size_t weights, int n_attn, int n_recr) {
     im->h_logits = (float*)hp_alloc((size_t)Impl::LOGIT_T * hp.n_vocab * 4);
     im->h_pos = (int*)hp_alloc(4 * (size_t)pick * sizeof(int));
     im->h_pos_all = (int*)hp_alloc(4 * (size_t)opt.max_ctx * sizeof(int));
+    // every cell its index from the start, as set_positions assumes: a conversation taken up from storage or from another card
+    // closes its open block with the position of a cell this model never read (tests/test_restore.cu)
+    for (int k = 0; k < 4; ++k)
+        for (int p = 0; p < opt.max_ctx; ++p) im->h_pos_all[(size_t)k * opt.max_ctx + p] = p;
     im->h_tok = (int*)hp_alloc(Impl::LOGIT_T * sizeof(int));
     im->h_p = (float*)hp_alloc(Impl::LOGIT_T * sizeof(float));
     if (im->ks.on) {
@@ -1184,12 +1196,13 @@ bool g_moe_grouped = env_int("NEO_MOE_GROUPED", 0) != 0;  // windows: experts gr
 bool g_fused_shared = env_int("NEO_FUSED_SHARED", 1) != 0;  // decode: shared expert in two launches
 bool g_fused_hc = env_int("NEO_FUSED_HC", 1) != 0;  // decode: hc mixer tail in one launch
 bool g_fused_gdn = env_int("NEO_FUSED_GDN", 1) != 0;  // decode: GDN gates, delta and norm in one launch
-void mm(const DW& w, const float* x, float* y, int T, int ldy, cudaStream_t st, int mode = 0) {
+// reuse: x as in the last mm (gemm.h)
+void mm(const DW& w, const float* x, float* y, int T, int ldy, cudaStream_t st, int mode = 0, bool reuse = false) {
     if (T >= g_gemm_min) {
         // the half2 GEMM's activation scratch holds max_batch x 8192 values: more rows (MTP eh_proj: 4 per token) in parts
         static const bool split = env_int("NEO_MM_SPLIT", 1) != 0;
         const int cap = split ? gemm_row_cap(w) : T;
-        for (int c = 0; c < T; c += cap) gemm(w, x + (size_t)c * w.K, y + (size_t)c * ldy, std::min(cap, T - c), ldy, mode, st);
+        for (int c = 0; c < T; c += cap) gemm(w, x + (size_t)c * w.K, y + (size_t)c * ldy, std::min(cap, T - c), ldy, mode, st, reuse);
         return;
     }
     static const int cap = matvec_max_cols();
@@ -1389,6 +1402,8 @@ void Model::body(int T, int pos0, bool sparse, bool all_logits, bool graph, bool
     // NEO_HC_TAIL_MAX: windows up to this many tokens take the persistent kernel (16: 9-16 too, fp32 like 1-8; 8: as 0.7.0)
     static const int tail_max = std::min(16, env_int("NEO_HC_TAIL_MAX", 16));
     const bool tail = tail_on && post_norm && T <= tail_max && g_fused_hc;
+    // the mixer whose fp16 activations hc_post_norm makes along the way: only prompts read them (smaller windows use matvec)
+    auto prep = [&](const DW& di) { return T >= g_gemm_min ? &di : nullptr; };
     const float* pend = nullptr;  // block output whose hc_post is still to be applied by the next hc_pre
     auto hc_pre = [&](const float* nw, const DW& di, const DW& upw) {
         if (tail && hc_tail(di, upw, I.res, pend, I.inject, nw, I.xn, I.mixed, I.inject, pend ? 2 : (normed ? 0 : 1), T,
@@ -1398,14 +1413,14 @@ void Model::body(int T, int pos0, bool sparse, bool all_logits, bool graph, bool
             return;
         }
         if (pend) {
-            hc_post_norm(I.res, pend, I.inject, nw, I.xn, T, E, hp.hc, hp.eps, st);
+            hc_post_norm(I.res, pend, I.inject, nw, I.xn, T, E, hp.hc, hp.eps, st, prep(di));
             pend = nullptr;
             normed = true;
         }
         if (!normed) hc_norm(I.res, nw, I.xn, T, E, hp.hc, hp.eps, st);
         normed = false;
         MARKF("f_hc_norm");
-        if (!(T <= 8 && g_fused_hc)) mm(di, I.xn, I.li, T, (int)di.M, st);
+        if (!(T <= 8 && g_fused_hc)) mm(di, I.xn, I.li, T, (int)di.M, st, 0, true);  // hc_post_norm may have made xn's fp16 form
         MARKF("f_hc_di");
         if (T <= 8 && g_fused_hc) {
             const float* part;
@@ -1480,7 +1495,7 @@ void Model::body(int T, int pos0, bool sparse, bool all_logits, bool graph, bool
         if (tail)
             pend = I.blk_out;
         else if (post_norm) {
-            hc_post_norm(I.res, I.blk_out, I.inject, L.hc_ffn_norm, I.xn, T, E, hp.hc, hp.eps, st);
+            hc_post_norm(I.res, I.blk_out, I.inject, L.hc_ffn_norm, I.xn, T, E, hp.hc, hp.eps, st, prep(L.hc_ffn_di));
             normed = true;
         } else
             hc_post(I.res, I.blk_out, I.inject, T, E, hp.hc, st);
@@ -1501,7 +1516,8 @@ void Model::body(int T, int pos0, bool sparse, bool all_logits, bool graph, bool
         if (tail && il + 1 < hp.n_layer && !layers[il + 1].ple)
             pend = I.moe;
         else if (post_norm && il + 1 < hp.n_layer && !layers[il + 1].ple) {
-            hc_post_norm(I.res, I.moe, I.inject, layers[il + 1].hc_attn_norm, I.xn, T, E, hp.hc, hp.eps, st);
+            hc_post_norm(I.res, I.moe, I.inject, layers[il + 1].hc_attn_norm, I.xn, T, E, hp.hc, hp.eps, st,
+                         prep(layers[il + 1].hc_attn_di));
             normed = true;
         } else
             hc_post(I.res, I.moe, I.inject, T, E, hp.hc, st);
@@ -1846,37 +1862,40 @@ void Model::ffn_layer(const Layer& L, int T) {
         // NEO_ETINY=n (<= 8): an expert's last tile of at most n tokens goes to k_gemmS (gemms.cuh), the rest to k_gemmN
         static const int etiny = std::min(env_int("NEO_ETINY", 8), 8);
         static const int ebt = env_int("NEO_EBT", 0);  // test: expert tile width from 768 tokens on (0: 32)
-        const int NU = hp.n_used, MBT = T >= 768 ? (ebt ? ebt : 32) : 16, mt = moe_max_tiles(T, NU, hp.n_expert, MBT);
+        // k_gemmC (NEO_GN_CE) takes tiles of 64 and computes only the token columns a tile fills
+        const bool ec = gemm_c_expert(L.gate_e) && gemm_c_expert(L.up_e) && gemm_c_expert(L.down_e);
+        const int NU = hp.n_used, MBT = T >= 768 ? (ebt ? ebt : ec ? 64 : 32) : 16, mt = moe_max_tiles(T, NU, hp.n_expert, MBT);
         if (etiny > 0 && T * NU <= 32 * 1024 && gemm_small_ok(L.gate_e) && gemm_small_ok(L.up_e) && gemm_small_ok(L.down_e)) {
             const int moff = moe_mix_off(T, NU, hp.n_expert, MBT);
             moe_build_tiles_mixed(I.eid, T, NU, hp.n_expert, MBT, etiny, I.pairs, I.xrow_tok, I.tiles, I.ntiles, st);
             MARKF("f_e_tiles");
             static const int sfirst = env_int("NEO_SMALL_FIRST", 0);  // test: the tiny tiles before the others
-            auto gt = [&](const DW& w, const float* x, int ldx, const int* xr, float* y, int ldy, int xn) {
+            auto gt = [&](const DW& w, const float* x, int ldx, const int* xr, float* y, int ldy, int xn, bool prep) {
                 if (sfirst) {
                     gemm_tiles(w, x, ldx, xr, y, ldy, I.pairs, I.tiles + moff, I.ntiles + 1, hp.n_expert, 0, st, 8, 1,
-                               nullptr, 0, xn, true);
+                               nullptr, 0, xn, prep);
                     MARKF("f_e_small");
                     gemm_tiles(w, x, ldx, xr, y, ldy, I.pairs, I.tiles, I.ntiles, moff, 0, st, MBT, 1, nullptr, 0, xn, false);
                     return;
                 }
-                gemm_tiles(w, x, ldx, xr, y, ldy, I.pairs, I.tiles, I.ntiles, moff, 0, st, MBT, 1, nullptr, 0, xn);
+                gemm_tiles(w, x, ldx, xr, y, ldy, I.pairs, I.tiles, I.ntiles, moff, 0, st, MBT, 1, nullptr, 0, xn, prep);
                 MARKF("f_e_main");
                 gemm_tiles(w, x, ldx, xr, y, ldy, I.pairs, I.tiles + moff, I.ntiles + 1, hp.n_expert, 0, st, 8, 1,
                            nullptr, 0, xn, false);
             };
-            gt(L.gate_e, I.mixed, E, I.xrow_tok, I.eg, hp.n_ff, T);
+            gt(L.gate_e, I.mixed, E, I.xrow_tok, I.eg, hp.n_ff, T, true);
             MARKF("f_e_gate");
-            gt(L.up_e, I.mixed, E, I.xrow_tok, I.eu, hp.n_ff, T);
+            gt(L.up_e, I.mixed, E, I.xrow_tok, I.eu, hp.n_ff, T, false);  // the gate's activations
             MARKF("f_e_up");
             silu_mul(I.eg, I.eu, I.eh, T * NU * hp.n_ff, st);
             MARKF("f_e_silu");
-            gt(L.down_e, I.eh, hp.n_ff, I.pairs, I.yp, E, T * NU);
+            gt(L.down_e, I.eh, hp.n_ff, I.pairs, I.yp, E, T * NU, true);
             MARKF("f_e_down");
         } else {
             moe_build_tiles(I.eid, T, NU, hp.n_expert, MBT, I.pairs, I.xrow_tok, I.tiles, I.ntiles, st);
             gemm_tiles(L.gate_e, I.mixed, E, I.xrow_tok, I.eg, hp.n_ff, I.pairs, I.tiles, I.ntiles, mt, 0, st, MBT, 1, nullptr, 0, T);
-            gemm_tiles(L.up_e, I.mixed, E, I.xrow_tok, I.eu, hp.n_ff, I.pairs, I.tiles, I.ntiles, mt, 0, st, MBT, 1, nullptr, 0, T);
+            gemm_tiles(L.up_e, I.mixed, E, I.xrow_tok, I.eu, hp.n_ff, I.pairs, I.tiles, I.ntiles, mt, 0, st, MBT, 1, nullptr, 0, T,
+                       false);
             silu_mul(I.eg, I.eu, I.eh, T * NU * hp.n_ff, st);
             gemm_tiles(L.down_e, I.eh, hp.n_ff, I.pairs, I.yp, E, I.pairs, I.tiles, I.ntiles, mt, 0, st, MBT, 1, nullptr, 0, T * NU);
         }
@@ -1907,7 +1926,7 @@ void Model::ffn_layer(const Layer& L, int T) {
     }
     mm(L.gate_sh, I.mixed, I.sh_g, T, hp.n_ff_sh, st);
     MARKF("f_sh_gate");
-    mm(L.up_sh, I.mixed, I.sh_u, T, hp.n_ff_sh, st);
+    mm(L.up_sh, I.mixed, I.sh_u, T, hp.n_ff_sh, st, 0, true);
     MARKF("f_sh_up");
     silu_mul(I.sh_g, I.sh_u, I.sh_h, T * hp.n_ff_sh, st);
     mm(L.down_sh, I.sh_h, I.sh_o, T, E, st);

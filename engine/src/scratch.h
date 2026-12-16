@@ -26,6 +26,11 @@ struct Scratch {
     float* xsinv = nullptr;
     float* xs16 = nullptr;
     size_t xh_cap = 0;  // values
+    // whose activations xh / xsinv / xs16 hold now (gemm_tiles' reuse): rows 0 .. xh_rows - 1 of xh_src, K values each;
+    // xh_sums: xs16 too
+    const float* xh_src = nullptr;
+    int xh_K = 0, xh_rows = 0;
+    bool xh_sums = false;
     GTile* dense_tiles = nullptr;
     int* dense_n = nullptr;
     int dense_cap = 0;

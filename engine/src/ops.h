@@ -18,12 +18,10 @@ void shared_gu_router(const DW& g, const DW& u, const float* wsg, const DW& rout
                       float* rlog, int T, cudaStream_t st);
 void shared_down_q8l(const DW& d, const float* h, const float* sg, float* moe, int T, cudaStream_t st);
 void hc_post(float* res, const float* out, const float* inject, int T, int n_embd, int hc, cudaStream_t st);
-// hc_post, then hc_norm of the updated residual into xn (one launch, same values)
+// hc_post, then hc_norm of the updated residual into xn (one launch, same values). prep: the mixer that reads xn next;
+// if the half2 prompt GEMM runs it, xn's fp16 form is made in the same launch (NEO_HC_NORM_PREP)
 void hc_post_norm(float* res, const float* out, const float* inject, const float* w, float* xn, int T, int n_embd,
-                  int hc, float eps, cudaStream_t st);
-// hc_post, then hc_norm of the updated residual into xn (one launch, same values)
-void hc_post_norm(float* res, const float* out, const float* inject, const float* w, float* xn, int T, int n_embd,
-                  int hc, float eps, cudaStream_t st);
+                  int hc, float eps, cudaStream_t st, const DW* prep = nullptr);
 
 // gated delta net
 void gdn_conv(const float* qkvz, int ld, float* conv_state, const float* w, float* out, int T, int channels, bool commit,
@@ -47,6 +45,7 @@ void qsa_attend(const float* q, KVView kv, float* out, float* part, int pos0, co
                 int n_kv, float scale, cudaStream_t st, const int* cells = nullptr, const int* ncell = nullptr,
                 int lmax = 0, int nch_force = 0, int t1 = 0, int t2 = 0);
 // t1, t2 (t2 > 0; cells lists, T > 16): only the tokens [t1, t2) of the chunk
+void qsa_set_c(int on);  // prompt attention in k_qsa_attend_c (attnc.cu): 1, 0 k_qsa_attend_s, -1 NEO_ATTN_C (default 1). Same results
 
 // QSA indexer (llama.cpp build_qsa_sel): blocks of kpool=4 cells, each scored by one pooled key = rope(rms(mean of
 // the members' raw keys)) at the block's first position; a token at p sees floor((p+1)/4) blocks plus its

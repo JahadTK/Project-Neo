@@ -58,6 +58,10 @@ set(NEO_SRC
   src/gemmn_b.cu
   src/gemmn_c.cu
   src/gemmn_d.cu
+  src/attnc.cu
+  src/gemmc_a.cu
+  src/gemmc_b.cu
+  src/gemmc_c.cu
   src/gemms.cu
   src/idx.cu
   src/kvs.cu
@@ -161,6 +165,12 @@ add_executable(test_logprobs tests/test_logprobs.cu)
 target_link_libraries(test_logprobs PRIVATE solo)
 add_executable(bench_gh tests/bench_gh.cu)
 target_link_libraries(bench_gh PRIVATE solo)
+add_executable(bench_attn tests/bench_attn.cu)
+target_link_libraries(bench_attn PRIVATE solo)
+add_executable(bench_gc tests/bench_gc.cu)
+target_link_libraries(bench_gc PRIVATE solo)
+add_executable(test_restore tests/test_restore.cu)
+target_link_libraries(test_restore PRIVATE solo)
 add_executable(bench_tail tests/bench_tail.cu)
 target_link_libraries(bench_tail PRIVATE solo)
 

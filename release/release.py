@@ -90,6 +90,7 @@ class Config:
         self.exclude = lines(p.get("public", "exclude", fallback=""))
         self.name = p.get("public", "author_name", fallback="")
         self.email = p.get("public", "author_email", fallback="")
+        self.trailer = p.get("public", "trailer", fallback="").strip()
         self.patterns = [re.compile(x, re.I) for x in lines(p.get("scan", "patterns", fallback=""))]
         self.allow = [re.compile(x, re.I) for x in lines(p.get("scan", "allow", fallback=""))]
         self.skip = lines(p.get("scan", "skip", fallback="release/release.conf.example"))
@@ -263,13 +264,15 @@ class Release:
         if not self.a.title and not self.a.dry_run:
             raise Fail("--title is needed for the public commit's message (Project Neo VERSION: what is new)")
         msg = title if title.startswith("Project Neo") else f"Project Neo {self.v}: {title}"
+        if self.c.trailer:
+            msg += "\n\n" + self.c.trailer
         env = {}
         if self.c.name:
             env.update(GIT_AUTHOR_NAME=self.c.name, GIT_COMMITTER_NAME=self.c.name)
         if self.c.email:
             env.update(GIT_AUTHOR_EMAIL=self.c.email, GIT_COMMITTER_EMAIL=self.c.email)
         old = self.st.get("pub")
-        if old and git("rev-parse", old + "^{tree}") == tree and git("rev-parse", old + "^") == parent:
+        if old and git("rev-parse", old + "^{tree}") == tree and git("rev-parse", old + "^") == parent and git("log", "-1", "--format=%B", old).strip() == msg:
             pub = old
             say(f"  unchanged since the last run: {pub[:10]}")
         else:
@@ -364,7 +367,7 @@ class Release:
         with open(os.path.join(self.here, ("real" if real else "gate") + ".log"), "w", encoding="utf-8") as f:
             f.write(log)
         checks = re.findall(r"^CHECK (\S+) (PASS|FAIL) ?(.*)$", log, re.M)
-        want = len(self.c.images) * 2 * len(GATE_CHECKS) + len(self.c.images) * 2  # + one clean-clone or update line each
+        want = len(self.c.images) * 2 * len(GATE_CHECKS) + len(self.c.images) * 3  # + a clean-clone or update line each, and the context sizes
         for name, verdict, detail in checks:
             if verdict == "FAIL" or self.a.verbose:
                 say(f"  {verdict} {name} {detail}")
@@ -520,7 +523,20 @@ except Exception as e:
     print("CHECK", tag + "-stats", "FAIL", e)
 PY
 ./neo status | head -9
-./neo stop | tail -1'
+./neo stop | tail -1
+# the packed engine starts and answers at every context size that is offered: the largest one leaves no room for an engine
+# that has grown by a megabyte or two
+if [ $case = fresh ]; then
+  bad=""; seen=""
+  for c in $(python3 -B -c "import sys; sys.path.insert(0, \"setup\"); from neolib import conf; print(*conf.CONTEXTS)"); do
+    ./neo config context $c > ~/c.txt 2>&1 && ./neo start >> ~/c.txt 2>&1 && ./neo test >> ~/c.txt 2>&1; r=$?
+    f=$(./neo logs 2>/dev/null | grep -oE "ready: all VRAM reserved, [0-9]+ MiB" | tail -1 | grep -oE "[0-9]+")
+    if [ $r = 0 ] && grep -q "All good." ~/c.txt; then seen="$seen $c (${{f:-?}} MiB left)"; else bad="$bad $c"; tail -5 ~/c.txt; fi
+    ./neo stop > /dev/null 2>&1
+  done
+  ./neo config context 64K > /dev/null 2>&1
+  chk contexts $([ -z "$bad" ] && [ -n "$seen" ] && echo 1) "started:$seen${{bad:+; NOT:$bad}}"
+fi'
  done
 done
 [ -z "$REAL" ] && systemctl --user stop {unit} 2>/dev/null

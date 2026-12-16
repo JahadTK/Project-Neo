@@ -1,0 +1,36 @@
+// Project Neo: k_gemmC instantiations, dense lane-sliced types (gemmc.cuh)
+#include "gemmn.h"
+#include "dequant.cuh"
+#include "dot.cuh"
+#include "util.h"
+#include "gemmh.cuh"
+#include "gemmn.cuh"
+#include "gemml.cuh"
+#include "gemmc.cuh"
+
+namespace solo {
+template <int T>
+void launchC(const DW& W, const __half* xh, const float* xsinv, const float* xs16, const int* xrow, float* Y, int ldy,
+             const int* yrow, const GTile* tiles, const int* ntiles, int max_tiles, int mode, cudaStream_t st, int ks,
+             float* part, size_t pstride) {
+    const int sw = xrow == nullptr && yrow == nullptr;  // dense: the token tiles of a row tile run together
+    constexpr int BM = gc_dense<T>() ? 128 : 256;
+    const unsigned rt = (unsigned)((W.M + BM - 1) / BM);
+    const dim3 grid(sw ? (unsigned)max_tiles : rt, sw ? rt : (unsigned)max_tiles, (unsigned)ks);
+#define GC_ARGS W.d, W.row_bytes, W.expert_bytes(), (int)W.K, (int)W.M, xh, xsinv, xs16, xrow, Y, ldy, yrow, tiles, ntiles, \
+                mode, part, pstride, sw
+    if constexpr (T == T_I3L8 || T == T_3XXL || T == T_2SL)
+        if (W.K >= 2048 && ks == 1 && W.M % BM == 0) {  // ge_load reads groups of 4 rows: only whole row tiles
+            k_gemmC<T, 4><<<grid, 256, 0, st>>>(GC_ARGS);
+            return;
+        }
+    k_gemmC<T, 0><<<grid, 256, 0, st>>>(GC_ARGS);
+}
+#define GC_INST(T)                                                                                                       \
+    template void launchC<T>(const DW&, const __half*, const float*, const float*, const int*, float*, int, const int*,  \
+                             const GTile*, const int*, int, int, cudaStream_t, int, float*, size_t)
+GC_INST(T_Q4L);
+GC_INST(T_Q5L);
+GC_INST(T_Q6L);
+GC_INST(T_I4L);
+}  // namespace solo
