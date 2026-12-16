@@ -4,15 +4,17 @@
 // model itself, draft quality only changes the speed). The recurrent state then commits the accepted prefix, and
 // the MTP block catches up on it.
 #include "gen.h"
+#include "gate.h"
 #include "constrain.h"
 #include "util.h"
 
 #include <algorithm>
 #include <iterator>
+#include <set>
 #include <cmath>
 #include <cstring>
 
-namespace solo {
+namespace neo {
 
 namespace {
 inline uint64_t h3(int a, int b, int c) {
@@ -23,12 +25,19 @@ inline uint64_t h3(int a, int b, int c) {
 }
 }  // namespace
 
-Generator::Generator(Model& m, const GenOptions& o, int snapshots) : m_(m), opt_(o), n_turn_(std::max(0, snapshots)) {}
+Generator::Generator(Model& m, const GenOptions& o, int snapshots, Generator* same_card)
+    : opt_(o), n_turn_(std::max(0, snapshots)), lot_(same_card ? same_card->lot_ : std::make_shared<Lot>()), parked_(lot_->list),
+      parked_mu_(lot_->mu), m_(m) {
+    lot_->slots.push_back(this);
+}
 
 Generator::~Generator() {
+    leave_card();
     disk.reset();  // finishes writing; stored conversations stay for the next start
-    for (Conv& c : parked_) free_conv(c);
-    parked_.clear();
+    if (lot_.use_count() == 1) {  // the last conversation slot of the card
+        for (Conv& c : parked_) free_conv(c);
+        parked_.clear();
+    }
     drop_snaps(snaps_, -1);
 }
 
@@ -70,6 +79,7 @@ Generator::Conv Generator::export_conv(const std::vector<int>& prompt) {
     size_t bl = 0;
     for (auto it = parked_.begin(); it != parked_.end(); ++it) {
         const size_t l = common(it->seq);
+        if (!next_of(*it, (int)l)) continue;  // only starts alike (the same system prompt and tools): another card's conversation, left there
         if (best == parked_.end() || l > bl) best = it, bl = l;
     }
     if (best == parked_.end() || bl <= 64) return {};
@@ -78,8 +88,105 @@ Generator::Conv Generator::export_conv(const std::vector<int>& prompt) {
     return c;
 }
 
+// the last tokens of a prompt ask for the reply (<|im_start|>assistant ...): the next request may have them otherwise
+static constexpr int REPLY = 16;
+static int shared(const std::vector<int>& q, const int* prompt, int n) {
+    int k = 0;
+    const int m = std::min((int)q.size(), n);
+    while (k < m && q[k] == prompt[k]) ++k;
+    return k;
+}
+
+int Generator::continues(const int* prompt, int n) const {
+    const int k = shared(seq_, prompt, n);
+    return k > 0 && gen0_ > 0 && k + REPLY >= std::min(gen0_, (int)seq_.size()) ? k : 0;
+}
+
+void Generator::begin() {
+    std::lock_guard<std::mutex> l(idle_mu_);
+    serving_ = true;
+}
+void Generator::end() {
+    std::lock_guard<std::mutex> l(idle_mu_);
+    serving_ = false;
+}
+bool Generator::idle_continues(const int* prompt, int n) const {
+    std::lock_guard<std::mutex> l(idle_mu_);
+    return !serving_ && continues(prompt, n) > 0;
+}
+bool Generator::park_idle() {
+    std::lock_guard<std::mutex> l(idle_mu_);
+    return !serving_ && park();
+}
+
+bool Generator::next_of(const Conv& c, int k) {
+    int p = 0;
+    for (const Snap& s : c.snaps)
+        if (s.turn && s.pos < (int)c.seq.size()) p = std::max(p, s.pos);
+    return k > 64 && k + REPLY >= p;
+}
+
+int Generator::holds(const int* prompt, int n, bool running, bool* here) const {
+    int best = 0;
+    if (running) {
+        std::lock_guard<std::mutex> l(idle_mu_);
+        if (!serving_) best = continues(prompt, n);
+    }
+    if (here) *here = best > 0;
+    std::lock_guard<std::mutex> l(parked_mu_);
+    for (const Conv& c : parked_) {
+        const int k = shared(c.seq, prompt, n);
+        if (k > best && next_of(c, k)) {
+            best = k;
+            if (here) *here = false;
+        }
+    }
+    return best;
+}
+
+// what this slot has in place of a conversation: while a prompt is read, that prompt (its first read_pos tokens)
+const std::vector<int>& Generator::held() const { return reading_ ? *reading_.load() : seq_; }
+
+// the first pos tokens of another slot's conversation (pos: one of its snapshots), as a parked one; the card is this thread's
+Generator::Conv Generator::share_from(Generator& g, int pos) {
+    Conv c;
+    m_.use_seq(g.slot);
+    c.pages = m_.share_pages(pos);
+    m_.use_seq(slot);
+    const std::vector<int>& q = g.held();
+    c.seq.assign(q.begin(), q.begin() + pos);
+    c.last = (size_t)pos < q.size() ? q[pos] : g.last_;
+    for (const Snap& s : g.snaps_)
+        if (s.pos <= pos) {
+            m_.store->ref(s.slab);
+            c.snaps.push_back(s);
+        }
+    c.used = now_s();
+    return c;
+}
+
+// a copy for another card: what the conversations in this card's slots (being served, or about to make room) share with prompt
+Generator::Conv Generator::share_best(const std::vector<int>& prompt) {
+    Generator* from = nullptr;
+    int pos = 64;
+    for (Generator* g : lot_->slots) {
+        int k = shared(g->held(), prompt.data(), (int)prompt.size());
+        if (g->reading_) k = std::min(k, (int)g->read_pos.load());
+        for (const Snap& s : g->snaps_)
+            if (s.pos <= k && s.pos < (int)prompt.size() && s.pos > pos) pos = s.pos, from = g;
+    }
+    return from ? share_from(*from, pos) : Conv{};
+}
+
+bool Generator::park_if(const std::vector<int>& prompt) {
+    std::lock_guard<std::mutex> l(idle_mu_);
+    return !serving_ && continues(prompt.data(), (int)prompt.size()) > 64 && park();
+}
+
+void Generator::leave_card() { lot_->slots.erase(std::remove(lot_->slots.begin(), lot_->slots.end(), this), lot_->slots.end()); }
+
 Generator::Conv Generator::export_next() {
-    park();  // the running one joins the list (when it is long enough to be worth keeping)
+    park_idle();  // the running one joins the list (when it is long enough to be worth keeping)
     std::lock_guard<std::mutex> l(parked_mu_);
     if (parked_.empty()) return {};
     Conv c = std::move(parked_.front());
@@ -138,7 +245,7 @@ void Generator::evict(Conv& c, const char* why) {
 
 void Generator::store_all() {
     if (!disk) return;
-    park();
+    park_idle();
     {
         std::lock_guard<std::mutex> l(parked_mu_);
         for (Conv& c : parked_) evict(c, "the stop");
@@ -264,7 +371,7 @@ bool Generator::park() {
     // its state now, so that it can go on exactly where it is
     const int id = slab_for(SlabStore::SNAP, false);
     if (id >= 0) {
-        m_.save_state(m_.store->ptr(id));
+        m_.save_state(m_.store->ptr(id), n);
         Snap s;
         s.pos = n;
         s.slab = id;
@@ -328,6 +435,7 @@ void Generator::reset() {
     file_.reset();
     file_pages_ = 0;
     seq_.clear();
+    gen0_ = 0;
     last_ = -1;
     idx3_.clear();
     indexed_ = 0;
@@ -520,10 +628,12 @@ int Generator::prefill(const std::vector<int>& prompt, const SampleParams& sp, u
             while (n < q.size() && n < prompt.size() && q[n] == prompt[n]) ++n;
             return n;
         };
-        auto best_of = [](const std::vector<Snap>& v, size_t lcp) {
+        // a snapshot at the prompt's very end must hold the logits that choose the next token (Model::save_state)
+        auto usable = [&](const Snap& s) { return (size_t)s.pos < prompt.size() || m_.state_has_logits(m_.store->ptr(s.slab)); };
+        auto best_of = [&](const std::vector<Snap>& v, size_t lcp) {
             int p = 0;
             for (const Snap& s : v)
-                if ((size_t)s.pos <= lcp) p = std::max(p, s.pos);
+                if ((size_t)s.pos <= lcp && s.pos > p && usable(s)) p = s.pos;
             return p;
         };
         lcp = common(seq_);
@@ -554,9 +664,63 @@ int Generator::prefill(const std::vector<int>& prompt, const SampleParams& sp, u
             have_from = true;
         };
         pick();
+        // several slots: the conversation another slot holds, or the prompt it is reading, may share more (the same request sent twice,
+        // the same system prompt, a branch). Its pages up to one of its snapshots are shared, as a parked conversation's are; it goes on
+        // undisturbed
+        Generator* sib = nullptr;
+        size_t sl = 0;
+        auto with = [&](const Generator* g) {  // the tokens prompt shares with what g's slot has in place
+            const size_t l = common(g->held());
+            return g->reading_ ? std::min(l, (size_t)g->read_pos.load()) : l;
+        };
+        if (gate && parking_) {
+            // a part that another slot is reading right now is not read twice: wait for it, if that saves more than a chunk
+            Generator* ahead = nullptr;
+            long to = pos + m_.opt.max_batch;
+            for (Generator* g : lot_->slots) {
+                if (g == this || !g->reading_) continue;
+                const size_t l = common(*g->reading_.load());
+                long p = 0;  // the last snapshot it will make in the shared part
+                if (l == g->reading_.load()->size()) p = (long)l;
+                else if (g->sys_end >= 2048 && (size_t)g->sys_end <= l) p = g->sys_end;
+                if (p > to && g->read_pos < p) ahead = g, to = p;
+            }
+            if (ahead) gate->wait(slot, [&] { return cancel || !ahead->reading_ || ahead->read_pos >= to; });
+        }
+        for (Generator* g : lot_->slots) {
+            if (g == this || !parking_) continue;
+            const size_t l = with(g);
+            const int p = best_of(g->snaps_, l);
+            if (p > pos + 64) pos = p, sib = g, sl = l;
+        }
+        if (sib) {
+            Conv c = share_from(*sib, pos);
+            if (have_from) {
+                std::lock_guard<std::mutex> l(parked_mu_);
+                put_parked(std::move(from_conv));
+            }
+            from_conv = std::move(c);
+            have_from = true;
+            from_lcp = sl;
+        }
+        // the drive's part needs no card: other conversations go on meanwhile
+        auto off_card = [&](auto&& f) {
+            if (!gate) return f();
+            gate->release(slot);
+            try {
+                f();
+            } catch (...) {
+                gate->acquire(slot);
+                throw;
+            }
+            gate->acquire(slot);
+        };
         // stored conversations: reading one back takes ~0.5 to 3 s, so it must save more than that
+        // their copy at the prompt's end cannot choose the next token. Nor can one where the stored conversation itself ends: versions
+        // before 0.10.0 stored the wrong logits there, without a mark; the last turn is read again instead
+        std::set<const DiskConv*> no_logits;
         for (int tries = 0; disk && tries < 4; ++tries) {  // again only after a damaged copy
-            if (disk->pending_match(prompt) > (size_t)pos + 2048) disk->drain();
+            if (disk->pending_match(prompt) > (size_t)pos + 2048) off_card([&] { disk->drain(); });
             std::shared_ptr<DiskConv> dc;
             int ds = -1, dp = 0;
             size_t dl = 0;
@@ -565,7 +729,7 @@ int Generator::prefill(const std::vector<int>& prompt, const SampleParams& sp, u
                 for (auto& x : disk->list) {
                     const size_t lc = common(x->seq);
                     for (size_t i = 0; i < x->snaps.size(); ++i)
-                        if ((size_t)x->snaps[i].pos <= lc && x->snaps[i].pos > std::max(dp, pos + 2048)) dc = x, ds = (int)i, dp = x->snaps[i].pos, dl = lc;
+                        if ((size_t)x->snaps[i].pos <= lc && !((size_t)x->snaps[i].pos == prompt.size() && (x->seq.size() == prompt.size() || no_logits.count(x.get()))) && x->snaps[i].pos > std::max(dp, pos + 2048)) dc = x, ds = (int)i, dp = x->snaps[i].pos, dl = lc;
                 }
             }
             if (!dc) break;
@@ -587,11 +751,14 @@ int Generator::prefill(const std::vector<int>& prompt, const SampleParams& sp, u
                 }
                 if (ok) ok = (sn.slab = slab_for(SlabStore::SNAP, true)) >= 0;
                 if (ok) c.snaps.push_back(sn);
-                if (ok && !disk->load(*dc, which, c.pages, ds, sn.slab)) {
+                bool loaded = false;
+                if (ok) off_card([&] { loaded = disk->load(*dc, which, c.pages, ds, sn.slab); });
+                if (ok && !loaded) {
                     fprintf(stderr, "neo: the stored copy of a conversation of %zu tokens is damaged; it is dropped and read again%c", dc->seq.size(), 10);
                     disk->erase(dc);
                     ok = false;
                 }
+                if (ok && (size_t)dp == prompt.size() && !m_.state_has_logits(m_.store->ptr(sn.slab))) no_logits.insert(dc.get()), ok = false;
                 if (ok) {
                     fprintf(stderr, "neo: %d tokens of a conversation read back from storage (%.2f GB in %.2f s)%c", dp,
                             (np * (double)m_.store->slab_bytes(SlabStore::PAGE) + m_.store->slab_bytes(SlabStore::SNAP)) / 1e9, now_s() - t0, 10);
@@ -691,10 +858,17 @@ int Generator::prefill(const std::vector<int>& prompt, const SampleParams& sp, u
                 lcp, had, differ[0], differ[1], restored >= 0 ? "continuing from a snapshot, " : "", (int)keep, prompt.size(), 10);
     read_total = (long)prompt.size();
     read_pos = (long)keep;
+    struct Reading {  // for the other slots: what is being read (only while this runs)
+        std::atomic<const std::vector<int>*>& r;
+        ~Reading() { r = nullptr; }
+    } reading{reading_};
+    if (gate) reading_ = &prompt;
+    if (gate && keep < prompt.size()) gate->pass(slot, (long)(prompt.size() - keep), true);  // now it is known how much there is to read
     // What is read stays read, and the next prompt continues there, as after a cancel; -2 says why.
     auto stop_at = [&](size_t c) {
         seq_.assign(prompt.begin(), prompt.begin() + c);
         last_ = prompt[c];
+        gen0_ = (int)c;
         active_at_ = now_s();
         return -2;
     };
@@ -709,7 +883,10 @@ int Generator::prefill(const std::vector<int>& prompt, const SampleParams& sp, u
             fprintf(stderr, "neo: the prompt has image tokens but no image rows%c", 10);
             return stop_at(keep);
         }
-        if (!src.prepare((int)keep)) return stop_at(keep);
+        if (gate) gate->release(slot);  // encoding them takes seconds of processor time: the card serves others meanwhile
+        const bool got = src.prepare((int)keep);
+        if (gate) gate->acquire(slot);
+        if (!got) return stop_at(keep);
     }
     // chunk ends: every max_batch tokens from the last turn mark or the start of the read, and at the turn marks themselves
     const int nm = (int)turn_mark.size();
@@ -771,8 +948,10 @@ int Generator::prefill(const std::vector<int>& prompt, const SampleParams& sp, u
         if (cancel && c < prompt.size()) {
             seq_.assign(prompt.begin(), prompt.begin() + c);
             last_ = prompt[c];
+            gen0_ = (int)c;
             return -1;
         }
+        if (gate && c < prompt.size()) gate->pass(slot, (long)(prompt.size() - c));
     }
     seq_.assign(prompt.begin(), prompt.end());
     gen0_ = (int)prompt.size();
@@ -834,9 +1013,27 @@ void Generator::learn(bool lookup, int K, int i) {
     t = t * dec + i + (i < K ? 1 : 0);
 }
 
+static double g_tq;
+static void lap(int k) {
+    if (!g_prof) return;
+    cudaDeviceSynchronize();
+    const double t = now_s();
+    g_t[k] += t - g_tq;
+    g_tq = t;
+}
+
 int Generator::step(std::vector<int>& out) {
-    double tq = now_s();
-    auto lap = [&](int k) { if (g_prof) { cudaDeviceSynchronize(); double t = now_s(); g_t[k] += t - tq; tq = t; } };
+    if (gate) return gate->step(*this, out);
+    step_plan();
+    step_run();
+    return step_finish(out);
+}
+
+Seg Generator::step_seg() const { return {slot, plan_.in.data(), (int)plan_.in.size(), (int)seq_.size()}; }
+
+// the window of the next step: the last token and its drafts
+void Generator::step_plan() {
+    if (g_prof) g_tq = now_s();
     const int pos = (int)seq_.size();
     const int maxT = 16;
     std::vector<int> d;
@@ -879,35 +1076,46 @@ int Generator::step(std::vector<int>& out) {
     }
     lap(1);
     const int K = (int)d.size();
-    std::vector<int> in(1 + K);
+    std::vector<int>& in = plan_.in;
+    in.resize(1 + K);
     in[0] = last_;
     for (int k = 0; k < K; ++k) in[1 + k] = d[k];
-    int s[32];
+    plan_.from_lookup = from_lookup;
     // loop guard: the state after each row's input token, and that row's penalty (if any)
-    LoopState snap[17];
-    RowPen pen;
-    bool any_pen = false;
+    RowPen& pen = plan_.pen;
+    bool& any_pen = plan_.any_pen;
+    any_pen = false;
     if (loop_cfg.mode > 0) {
         const double tg = now_s();
         LoopState ls = loop_;
         for (int j = 0; j <= K; ++j) {
             loop_observe(ls, in.data(), pos + j);
-            snap[j] = ls;
+            plan_.snap[j] = ls;
             pen.tok[j] = -1;
             if (loop_pen(ls, in.data(), pos + j, &pen.tok[j], &pen.val[j])) any_pen = true;
         }
         loop_secs += now_s() - tg;
     }
-    const double tv0 = now_s();
+}
+
+void Generator::step_run() {
+    const int n = (int)plan_.in.size();
+    plan_.t0 = now_s();
+    m_.forward(plan_.in.data(), n, (int)seq_.size(), nullptr, n > 1, n > 1);
+}
+
+// the window's logits are there: sample, accept, commit
+int Generator::step_finish(std::vector<int>& out) {
+    const int pos = (int)seq_.size();
+    const std::vector<int>& in = plan_.in;
+    const int K = (int)in.size() - 1;
+    const int* d = in.data() + 1;
+    const bool from_lookup = plan_.from_lookup, any_pen = plan_.any_pen;
+    const RowPen& pen = plan_.pen;
+    int s[32];
     const uint64_t sd = seed_ ^ (++ncall_ * 0x2545F4914F6CDD1Dull);
-    if (K == 0) {
-        m_.forward(in.data(), 1, pos, nullptr, false);
-        m_.sample(1, sp_, sd, s, nullptr, any_pen ? &pen : nullptr);
-    } else {
-        m_.forward(in.data(), 1 + K, pos, nullptr, true, true);
-        m_.sample(1 + K, sp_, sd, s, nullptr, any_pen ? &pen : nullptr);
-    }
-    const double tv = (now_s() - tv0) * 1e3;
+    m_.sample(1 + K, sp_, sd, s, nullptr, any_pen ? &pen : nullptr);
+    const double tv = (now_s() - plan_.t0) * 1e3;
     if (constraint) {
         // row j decides the token after the drafts before it: each row's token in the state those drafts lead to, drawn again
         // if refused; a draft that the (new) token equals is accepted and the next row is checked, as below
@@ -927,7 +1135,7 @@ int Generator::step(std::vector<int>& out) {
     // stale for sizes that are no longer chosen and skew the choice later (bench.py edits after fresh: -18%); a
     // context-wide scaling of all sizes cancels in best_len, so the calibrated costs are used as they are
     static const bool online = getenv("NEO_COST_ONLINE") && atoi(getenv("NEO_COST_ONLINE"));
-    if (online) cost_[1 + K] = 0.9 * cost_[1 + K] + 0.1 * tv;
+    if (online && !gate) cost_[1 + K] = 0.9 * cost_[1 + K] + 0.1 * tv;
     lap(2);
     int i = 0;
     while (i < K && s[i] == d[i]) ++i;
@@ -944,7 +1152,7 @@ int Generator::step(std::vector<int>& out) {
     if (opt_.mtp && m_.opt.load_mtp) m_.mtp_catchup(in.data(), n, pos);
     lap(4);
     if (loop_cfg.mode > 0) {
-        loop_ = snap[i];
+        loop_ = plan_.snap[i];
         for (int k = 0; k <= i; ++k) loop_nudged += any_pen && pen.tok[k] >= 0;
     }
     for (int k = 0; k < n; ++k) seq_.push_back(in[k]);
@@ -975,9 +1183,9 @@ int Generator::step(std::vector<int>& out) {
     return n;
 }
 
-}  // namespace solo
+}  // namespace neo
 
-namespace solo {
+namespace neo {
 
 // time verify windows of 1..16 rows (deferred, never committed; the state is reset after) to seed the cost model
 void Generator::calibrate() {
@@ -1004,4 +1212,4 @@ void Generator::calibrate() {
     }
 }
 
-}  // namespace solo
+}  // namespace neo

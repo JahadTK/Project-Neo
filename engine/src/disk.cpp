@@ -11,7 +11,7 @@
 #include <sys/statvfs.h>
 #include <unistd.h>
 
-namespace solo {
+namespace neo {
 
 uint64_t checksum(const void* p, size_t n) {
     // eight multiply-xor lanes over 64-bit words: every bit of every word changes the result; ~10 GB/s, not meant against attackers
@@ -479,4 +479,4 @@ void DiskStore::clear() {
     st_.bytes = 0;
 }
 
-}  // namespace solo
+}  // namespace neo

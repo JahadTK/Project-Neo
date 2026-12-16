@@ -19,7 +19,7 @@
 #include <thread>
 #include <vector>
 
-namespace solo {
+namespace neo {
 
 struct DiskSnap {
     int pos = 0, slot = -1;
@@ -101,4 +101,4 @@ private:
 
 uint64_t checksum(const void* p, size_t n);
 
-}  // namespace solo
+}  // namespace neo

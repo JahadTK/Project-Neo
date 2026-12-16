@@ -31,7 +31,7 @@
 #include <random>
 #include <vector>
 
-using namespace solo;
+using namespace neo;
 
 __device__ __forceinline__ uint32_t ldcg(const uint32_t* p) {
     uint32_t v;

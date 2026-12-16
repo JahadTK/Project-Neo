@@ -355,6 +355,7 @@ class Reply:
         self.parser = Parser(tools) if tools else None
         self.emit = emit or (lambda *a: None)
         self.one = one  # stop after the first call
+        self.drop_cut = False  # leave out a call that max_tokens cut off, instead of giving its raw text as content
         self.reasoning, self.content = "", ""
         self.calls = []
 
@@ -386,6 +387,10 @@ class Reply:
 
     def finish(self, finish):
         """The finish reason to report."""
+        if self.drop_cut and finish == "length" and self.parser and self.parser.buf.startswith(OPEN):
+            if self.calls:
+                HISTORY.add(self)
+            return finish
         if self.parser and not (self.one and self.calls):
             self._events(self.parser.feed("", True))
         if self.calls:

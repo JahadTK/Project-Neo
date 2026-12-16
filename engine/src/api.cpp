@@ -1,5 +1,6 @@
-// Project Neo: C API for the server (one model, one sequence at a time).
+// Project Neo: C API for the server (one model per card; one conversation at a time, or several: neo_open_slots).
 #include "constrain.h"
+#include "gate.h"
 #include "gen.h"
 #include "kvs.h"
 #include "mem.h"
@@ -16,18 +17,34 @@
 
 #include <memory>
 
-using namespace solo;
+using namespace neo;
 
-struct SoloCtx {
-    std::unique_ptr<Model> m;
+struct NeoCtx {
+    std::shared_ptr<Model> m;         // shared by the card's slots, as the gate is
+    std::shared_ptr<CardGate> gate;   // null: one conversation at a time
     std::unique_ptr<Generator> g;
     std::vector<int> buf;
     std::string err;
-    int device = 0;  // the card this context runs on, for solo_set_device
+    int device = 0;  // the card this context runs on, for neo_set_device
     std::string path;   // the model file and the options, for the fingerprint of storage switched on later
     ModelOptions mo;
     SlabStore* shared = nullptr;  // the store several cards share (registered below), or null
     std::vector<int> last_prompt;  // the previous prompt, to estimate what the next one adds
+    // f with the card in hand and this conversation current. A long job waits its turn behind the prompts being read; a short
+    // one runs between two layers or steps
+    template <class F>
+    void with_card(F&& f, bool brief = false) {
+        if (!gate) return f();
+        if (brief) return gate->run(g->slot, f);
+        gate->acquire(g->slot);
+        try {
+            f();
+        } catch (...) {
+            gate->release(g->slot);
+            throw;
+        }
+        gate->release(g->slot);
+    }
 };
 
 // ---- several cards, one store: the oldest parked conversation of ALL cards goes first ---------------------------------------
@@ -38,13 +55,13 @@ struct SoloCtx {
 // oldest; (2) the store's reclaim hook takes the oldest across all cards. Nothing of it runs while the store is within its
 // budget, and with one card it does nothing.
 static std::mutex g_reg_mu;
-static std::vector<SoloCtx*> g_reg;  // contexts that share a store (any store; each knows its own)
+static std::vector<NeoCtx*> g_reg;  // contexts that share a store (any store; each knows its own)
 
 // the parked conversation used longest ago among the contexts on store st (other than skip): its context and age, or null
-static SoloCtx* oldest_parked(SlabStore* st, SoloCtx* skip, double* age) {
-    SoloCtx* best = nullptr;
-    for (SoloCtx* x : g_reg) {
-        if (x == skip || x->shared != st) continue;
+static NeoCtx* oldest_parked(SlabStore* st, NeoCtx* skip, double* age) {
+    NeoCtx* best = nullptr;
+    for (NeoCtx* x : g_reg) {
+        if ((skip && x->m == skip->m) || x->shared != st) continue;  // skip's card: one list for all its slots
         const auto v = x->g->parked_info();  // least recently used first
         if (!v.empty() && (!best || v[0].age_s > *age)) best = x, *age = v[0].age_s;
     }
@@ -52,13 +69,13 @@ static SoloCtx* oldest_parked(SlabStore* st, SoloCtx* skip, double* age) {
 }
 
 // the store's bytes in use, less what is being written to the drive (given back once written), as gen.cpp's slab_for counts
-static size_t used_now(SoloCtx* any, SlabStore* st) {
+static size_t used_now(NeoCtx* any, SlabStore* st) {
     const size_t u = st->used();
     const auto& d = any ? any->g->disk : nullptr;
     return d ? u - std::min(u, d->pending_bytes()) : u;
 }
 
-static void make_room_globally(SoloCtx* c, const int* toks, int n) {
+static void make_room_globally(NeoCtx* c, const int* toks, int n) {
     SlabStore* st = c->shared;
     if (!st) return;
     // what the prompt may add: the tokens after what it shares with the previous prompt, and room for what the switch itself
@@ -74,7 +91,7 @@ static void make_room_globally(SoloCtx* c, const int* toks, int n) {
     std::lock_guard<std::mutex> l(g_reg_mu);
     for (int guard = 0; guard < 1000 && used_now(c, st) + need > st->budget(); ++guard) {
         double age = 0, mine = -1;
-        SoloCtx* x = oldest_parked(st, c, &age);
+        NeoCtx* x = oldest_parked(st, c, &age);
         const auto own = c->g->parked_info();
         if (!own.empty()) mine = own[0].age_s;
         if (!x || age <= mine) break;  // this card's own is the oldest now: its own eviction order is right from here
@@ -87,10 +104,10 @@ static void make_room_globally(SoloCtx* c, const int* toks, int n) {
 }
 
 // for a card's park() over budget: another card's parked conversation, if it was used longer ago than this card's oldest
-static bool evict_older_elsewhere(SoloCtx* c, double age) {
+static bool evict_older_elsewhere(NeoCtx* c, double age) {
     std::lock_guard<std::mutex> l(g_reg_mu);
     double a = 0;
-    SoloCtx* x = oldest_parked(c->shared, c, &a);
+    NeoCtx* x = oldest_parked(c->shared, c, &a);
     if (!x || a <= age) return false;
     return x->g->evict_oldest("park on another card (over budget)");
 }
@@ -98,19 +115,19 @@ static bool evict_older_elsewhere(SoloCtx* c, double age) {
 // the store's reclaim hook: down to target bytes, the oldest parked conversation of any card first
 static bool reclaim_globally(SlabStore* st, size_t target) {
     std::lock_guard<std::mutex> l(g_reg_mu);
-    SoloCtx* any = nullptr;
-    for (SoloCtx* x : g_reg) if (x->shared == st) any = x;
+    NeoCtx* any = nullptr;
+    for (NeoCtx* x : g_reg) if (x->shared == st) any = x;
     for (int guard = 0; guard < 1000 && used_now(any, st) > target; ++guard) {
         double age = 0;
-        SoloCtx* x = oldest_parked(st, nullptr, &age);
+        NeoCtx* x = oldest_parked(st, nullptr, &age);
         if (!x) return false;
         x->g->evict_oldest("the reclaim hook");  // to storage if it is on, else it is dropped
     }
     return used_now(any, st) <= target;
 }
 
-namespace solo {
-extern std::string g_open_err;  // constrain_api.cpp, with solo_open_error
+namespace neo {
+extern std::string g_open_err;  // constrain_api.cpp, with neo_open_error
 }
 // Model construction is serialised: mem.cpp keeps the allocator's state (sealed, lent buffers) for the whole process, so two
 // cards must not load at the same time. Serving is not serialised.
@@ -139,12 +156,12 @@ static std::string fingerprint(const std::string& model, const ModelOptions& mo,
     // prefix of setup's and the server's own variables (the model's path, the API key, ...): those are not the engine's,
     // and the second list leaves them out (server/tests/test_env_names.py checks it holds every one the code uses), as it
     // does any name that looks like a secret, since the fingerprint is written in plain text next to stored conversations
-    static const char* harmless[] = {"NEO_PARK", "NEO_KV_", "NEO_SNAP", "NEO_LOG", "NEO_MEM_LOG", "NEO_NGRAM", "NEO_VRAM_MARGIN",
+    static const char* harmless[] = {"NEO_PARK", "NEO_KV_", "NEO_SLOT", "NEO_SNAP", "NEO_LOG", "NEO_MEM_LOG", "NEO_NGRAM", "NEO_VRAM_MARGIN",
                                      "NEO_CALIBRATE", "NEO_BATCH", "NEO_LOOP", "NEO_DRAFT", "NEO_MTP_MAX", "NEO_MTP_GATE", "NEO_PROF",
                                      "NEO_GEN", "NEO_DUMP", "NEO_WARMUP", "NEO_ACC", "NEO_COST", "NEO_STOP", "NEO_SEL_CHECK"};
-    static const char* not_engine[] = {"NEO_API_KEY", "NEO_CHART_OUT", "NEO_CTX", "NEO_DATA", "NEO_GPUS", "NEO_IMAGE_CACHE_MB",
+    static const char* not_engine[] = {"NEO_API_KEY", "NEO_BALANCE", "NEO_CHART_OUT", "NEO_CTX", "NEO_DATA", "NEO_GPUS", "NEO_IMAGE_CACHE_MB",
                                        "NEO_IMAGE_FETCH", "NEO_IMAGE_MAX_MB", "NEO_INSTALL", "NEO_JOBS", "NEO_LIB", "NEO_MMPROJ",
-                                       "NEO_MODEL", "NEO_OUT", "NEO_PID", "NEO_POOL_DEBUG", "NEO_PREVIEW", "NEO_PYTHON",
+                                       "NEO_MODEL", "NEO_OUT", "NEO_PID", "NEO_POOL_DEBUG", "NEO_PREVIEW", "NEO_PROMPT_ORDER", "NEO_PYTHON",
                                        "NEO_RELEASE_BASE", "NEO_RETRY_WAIT", "NEO_ROOT_OK", "NEO_SERVER_LOG", "NEO_UPDATE_API",
                                        "NEO_WAIT", "NEO_YES"};
     std::vector<std::string> v;
@@ -243,22 +260,22 @@ static std::string arith_probe(Model& m, const std::string& path) {
     return out;
 }
 
-// the old SOLO_* names (util.h): copied to NEO_* when the library is loaded, before any switch is read
-__attribute__((constructor)) static void neo_env_init() { env_compat(); }
-
 extern "C" {
 
 // batch: prompt tokens per forward call, 0 = the largest of 2048, 1024, 512 that fits
 // device: the card, as CUDA numbers them (CUDA_DEVICE_ORDER=PCI_BUS_ID makes that nvidia-smi's number)
 // store: several cards in one process pass one store (pages.h), so a parked conversation can move between them; null: this
 // model makes its own, which is what one card does
-void* solo_open_dev(const char* path, int ctx, int batch, int mtp, int lookup, int device, void* store) {
+// slots: conversations at once on this card, each with a context of ctx tokens; the context returned is the first one's, neo_slot
+// makes the others
+void* neo_open_slots(const char* path, int ctx, int batch, int mtp, int lookup, int device, void* store, int slots) {
     std::lock_guard<std::mutex> load(g_load_mu);
     try {
-        auto c = std::make_unique<SoloCtx>();
+        auto c = std::make_unique<NeoCtx>();
         c->device = device;
         ModelOptions mo;
         mo.max_ctx = ctx;
+        mo.slots = std::max(1, slots);
         mo.max_batch = batch;
         mo.load_mtp = mtp != 0;
         mo.device = device;
@@ -284,6 +301,12 @@ void* solo_open_dev(const char* path, int ctx, int batch, int mtp, int lookup, i
         }
         if (env_int("NEO_CALIBRATE", 1)) c->g->calibrate();  // =0: prior costs (repeatable drafting, for A/B of outputs)
         c->m->warm_up();  // no GPU allocation after this point
+        if (mo.slots > 1) {
+            c->gate = std::make_shared<CardGate>(*c->m, mo.slots);
+            c->g->gate = c->gate.get();
+            if (const char* v = getenv("NEO_SLOT_SHARE")) c->gate->set_share(atof(v));
+            c->gate->set_join(env_int("NEO_SLOT_JOIN", 1) != 0);
+        }
         // parked conversations: NEO_PARK_GB of system memory (0 = off); default: half of what is left next to the n-gram table, what
         // streaming can need itself, and 8 GB for everything else
         if (c->m->can_park()) {
@@ -315,7 +338,7 @@ void* solo_open_dev(const char* path, int ctx, int batch, int mtp, int lookup, i
             std::lock_guard<std::mutex> l(g_reg_mu);
             c->shared = (SlabStore*)store;
             bool first = true;
-            for (SoloCtx* x : g_reg) first &= x->shared != c->shared;
+            for (NeoCtx* x : g_reg) first &= x->shared != c->shared;
             if (first) c->shared->set_reclaim([st = c->shared](size_t target) { return reclaim_globally(st, target); });
             g_reg.push_back(c.get());
             c->g->evict_older_elsewhere = [x = c.get()](double age) { return evict_older_elsewhere(x, age); };
@@ -327,13 +350,71 @@ void* solo_open_dev(const char* path, int ctx, int batch, int mtp, int lookup, i
     }
 }
 
-int solo_n_vocab(void* h) { return ((SoloCtx*)h)->m->hp.n_vocab; }
+void* neo_open_dev(const char* path, int ctx, int batch, int mtp, int lookup, int device, void* store) {
+    return neo_open_slots(path, ctx, batch, mtp, lookup, device, store, 1);
+}
+// The context of another slot of first's card (i: 1 .. slots - 1): its own conversation, with the card's parked ones and storage.
+// Close every context; the card is freed with the last. Null on error (neo_open_error).
+void* neo_slot(void* first, int i) {
+    auto* a = (NeoCtx*)first;
+    try {
+        if (!a->gate || i < 1 || i >= a->mo.slots) throw std::runtime_error(fmt("there is no slot %d on this card", i));
+        auto c = std::make_unique<NeoCtx>();
+        c->m = a->m;
+        c->gate = a->gate;
+        c->device = a->device;
+        c->path = a->path;
+        c->mo = a->mo;
+        c->g.reset(new Generator(*c->m, a->g->opt_, env_int("NEO_SNAPSHOTS", 3), a->g.get()));
+        c->g->slot = i;
+        c->g->gate = c->gate.get();
+        c->g->costs_from(*a->g);
+        if (a->g->parking()) c->g->set_parking(1, false);  // the budget is the store's
+        c->g->disk = a->g->disk;
+        c->g->evict_older_elsewhere = a->g->evict_older_elsewhere;
+        c->shared = a->shared;
+        return c.release();
+    } catch (const std::exception& e) {
+        g_open_err = e.what();
+        return nullptr;
+    }
+}
+// a slot's context stores conversations where first's card does (after neo_storage_attach on first)
+void neo_slot_storage(void* first, void* h) { ((NeoCtx*)h)->g->set_storage(((NeoCtx*)first)->g->disk); }
+// whether the conversation prompt goes on with is here: the tokens it shares with it, or 0. idle: this context serves nothing now, so
+// its running conversation counts too; *here = 1 if it is that one, 0 if it is parked (the card's slots share the parked ones)
+int neo_holds(void* h, const int* prompt, int n, int idle, int* here) {
+    bool r = false;
+    const int k = ((NeoCtx*)h)->g->holds(prompt, n, idle != 0, &r);
+    if (here) *here = r;
+    return k;
+}
+int neo_slots(void* h) { return ((NeoCtx*)h)->mo.slots; }
+// ms of writing for each ms of prompt reading while both are wanted on this card (the balance setting); 0: prompts first
+void neo_slot_share(void* h, double share) {
+    if (auto& g = ((NeoCtx*)h)->gate) g->set_share(share);
+}
+// when several slots have a prompt to read, whose chunk is next: 0 one chunk each in turn, 1 the one with the least left, 2 the one
+// that came first, to its end. It changes nothing but the waiting
+void neo_slot_order(void* h, int order) {
+    if (auto& g = ((NeoCtx*)h)->gate) g->set_order(std::min(2, std::max(0, order)));
+}
+// steps run, steps of the model several conversations shared, conversations in those, steps run between two layers of a prompt
+void neo_slot_stats(void* h, long* s) {
+    std::fill(s, s + 4, 0L);
+    if (auto& g = ((NeoCtx*)h)->gate) {
+        const auto t = g->stats();
+        s[0] = t.steps, s[1] = t.joined, s[2] = t.shared, s[3] = t.between;
+    }
+}
+
+int neo_n_vocab(void* h) { return ((NeoCtx*)h)->m->hp.n_vocab; }
 // the one card of 0.4.0: card 0, its own store
-void* solo_open(const char* path, int ctx, int batch, int mtp, int lookup) {
-    return solo_open_dev(path, ctx, batch, mtp, lookup, 0, nullptr);
+void* neo_open(const char* path, int ctx, int batch, int mtp, int lookup) {
+    return neo_open_dev(path, ctx, batch, mtp, lookup, 0, nullptr);
 }
 // what the stored bits of a conversation depend on (disk.h): the pool computes it once and gives every card the same one
-const char* solo_fingerprint(const char* path, int batch, int mtp) {
+const char* neo_fingerprint(const char* path, int batch, int mtp) {
     ModelOptions mo;
     mo.max_batch = batch;
     mo.load_mtp = mtp != 0;
@@ -341,51 +422,53 @@ const char* solo_fingerprint(const char* path, int batch, int mtp) {
     s = fingerprint(path, mo, batch);
     return s.c_str();
 }
-int solo_n_ctx(void* h) { return ((SoloCtx*)h)->m->opt.max_ctx; }
-int solo_n_batch(void* h) { return ((SoloCtx*)h)->m->opt.max_batch; }
+int neo_n_ctx(void* h) { return ((NeoCtx*)h)->m->opt.max_ctx; }
+int neo_n_batch(void* h) { return ((NeoCtx*)h)->m->opt.max_batch; }
 // one card per context: make this one's card and scratch current for the calling thread. Called at the start of every
 // request, so that a worker thread never depends on what another thread left current (scratch.h).
-void solo_set_device(void* h) { ((SoloCtx*)h)->m->activate(); }
-// the store this context uses, for the next context of a shared one (solo_open_dev)
-void* solo_store(void* h) { return ((SoloCtx*)h)->m->store.get(); }
+void neo_set_device(void* h) { ((NeoCtx*)h)->m->activate(); }
+// the store this context uses, for the next context of a shared one (neo_open_dev)
+void* neo_store(void* h) { return ((NeoCtx*)h)->m->store.get(); }
 // several cards share one store: its budget is one number, set here instead of per context
-void solo_store_budget(void* store, long bytes) { ((SlabStore*)store)->set_budget((size_t)bytes); }
+void neo_store_budget(void* store, long bytes) { ((SlabStore*)store)->set_budget((size_t)bytes); }
 // bytes of the store with references, pinned, its budget (the pool reports them)
-void solo_store_stats(void* store, long* s) {
+void neo_store_stats(void* store, long* s) {
     auto* st = (SlabStore*)store;
     s[0] = (long)st->used();
     s[1] = (long)st->pinned();
     s[2] = (long)st->budget();
 }
-// 1: stop a running solo_prefill after its current chunk (from another thread); 0: before each request
-void solo_cancel(void* h, int on) { ((SoloCtx*)h)->g->cancel = on != 0; }
-// progress of solo_prefill, readable from another thread: prompt tokens read so far (reused ones included), the prompt's total
-void solo_progress(void* h, long* s) {
-    s[0] = ((SoloCtx*)h)->g->read_pos;
-    s[1] = ((SoloCtx*)h)->g->read_total;
+// 1: stop a running neo_prefill after its current chunk (from another thread); 0: before each request
+void neo_cancel(void* h, int on) { ((NeoCtx*)h)->g->cancel = on != 0; }
+// progress of neo_prefill, readable from another thread: prompt tokens read so far (reused ones included), the prompt's total
+void neo_progress(void* h, long* s) {
+    s[0] = ((NeoCtx*)h)->g->read_pos;
+    s[1] = ((NeoCtx*)h)->g->read_total;
 }
 // before a request: its stop tokens, how many tokens it may write (< 0: no limit) and the tokens that start a reply (see gen.h)
-void solo_request(void* h, const int* stop, int n_stop, int budget, const int* mark, int n_mark) {
-    auto* g = ((SoloCtx*)h)->g.get();
+void neo_request(void* h, const int* stop, int n_stop, int budget, const int* mark, int n_mark) {
+    auto* g = ((NeoCtx*)h)->g.get();
     static const int cut = env_int("NEO_STOP_CUT", 1);  // 0 = as before: a drafted step may commit tokens past the end of the answer
     g->stop_toks.assign(stop, stop + (cut ? n_stop : 0));
-    g->budget = budget < 0 || !cut ? -1 : std::max(0, budget - 1);  // the first token comes from solo_prefill
+    g->budget = budget < 0 || !cut ? -1 : std::max(0, budget - 1);  // the first token comes from neo_prefill
     g->turn_mark.assign(mark, mark + n_mark);
 }
 // drafting for the next requests (the output does not depend on it beyond fp32 rounding)
-void solo_draft(void* h, int on) { ((SoloCtx*)h)->g->draft = on != 0; }
+void neo_draft(void* h, int on) { ((NeoCtx*)h)->g->draft = on != 0; }
 // K/V streaming: window (tokens per layer in VRAM, 0 = off), newest tokens among them, pinned bytes; blocks since the last new
 // sequence: fetched by decode steps, read from system memory for lack of a slot, found in the cache, staged for prompts
-void solo_kv_stats(void* h, long* s) {
-    const auto k = ((SoloCtx*)h)->m->kv_stats();
+void neo_kv_stats(void* h, long* s) {
+    Model::KvStats k{};
+    neo_set_device(h);  // asked from the threads of /stats and the web page, which have no card yet: CUDA would take card 0
+    ((NeoCtx*)h)->with_card([&] { k = ((NeoCtx*)h)->m->kv_stats(); }, true);
     s[0] = k.window, s[1] = k.ring, s[2] = (long)k.host_bytes, s[3] = k.fetched, s[4] = k.unslotted, s[5] = k.hits, s[6] = k.staged;
 }
 // the next prompt's system prompt (with its tools) ends at this token; 0: none
-void solo_sys_end(void* h, int n) { ((SoloCtx*)h)->g->sys_end = n; }
+void neo_sys_end(void* h, int n) { ((NeoCtx*)h)->g->sys_end = n; }
 // parked conversations: how many, their tokens, bytes of the store in use, pinned, its budget; hits (all but the end was there), partial,
 // misses, parked, evicted; the last switch out and in, microseconds
-void solo_park_stats(void* h, long* s) {
-    auto* c = (SoloCtx*)h;
+void neo_park_stats(void* h, long* s) {
+    auto* c = (NeoCtx*)h;
     const auto v = c->g->parked_info();
     long tok = 0;
     for (auto& x : v) tok += x.tokens;
@@ -393,63 +476,70 @@ void solo_park_stats(void* h, long* s) {
     s[0] = (long)v.size(), s[1] = tok, s[2] = (long)c->m->store->used(), s[3] = (long)c->m->store->pinned(), s[4] = (long)c->m->store->budget();
     s[5] = p.hits, s[6] = p.partial, s[7] = p.misses, s[8] = p.parked, s[9] = p.evicted, s[10] = (long)(p.park_ms * 1e3), s[11] = (long)(p.resume_ms * 1e3);
 }
-void solo_drop_parked(void* h) { ((SoloCtx*)h)->g->drop_parked(); }
+void neo_drop_parked(void* h) { ((NeoCtx*)h)->g->drop_parked(); }
 
 // A parked conversation on its way to another card: its pages, snapshots, tokens and last token, with their references. Opaque:
-// only solo_conv_import, solo_conv_tokens and solo_conv_free touch it.
+// only neo_conv_import, neo_conv_tokens and neo_conv_free touch it.
 struct ConvHandle {
     Generator::Conv c;
 };
 
 // Detach the parked conversation that shares the longest start with `prompt` (the engine's own rule), or null if none is
 // parked. The source context keeps serving meanwhile: the conversation is out of its list while the handle holds it.
-void* solo_conv_export(void* h, const int* prompt, int n) {
-    auto* c = (SoloCtx*)h;
+void* neo_conv_export(void* h, const int* prompt, int n) {
+    auto* c = (NeoCtx*)h;
     try {
-        Generator::Conv conv = c->g->export_conv(std::vector<int>(prompt, prompt + n));
+        const std::vector<int> p(prompt, prompt + n);
+        // several slots: the conversation may still be the one its idle slot holds (one slot: never, the card is busy with another).
+        // While that slot serves a request it stays there (park_if looks again, with the card), and a copy is taken below
+        if (c->gate && c->g->idle_continues(p.data(), n)) c->with_card([&] { c->g->park_if(p); }, true);
+        Generator::Conv conv = c->g->export_conv(p);
+        // several slots: nothing parked, but a slot may be serving it, or be about to set it aside for another: a copy of its start
+        if (c->gate && conv.seq.empty() && conv.pages.empty()) c->with_card([&] { conv = c->g->share_best(p); }, true);
         if (conv.seq.empty() && conv.pages.empty()) return nullptr;  // nothing parked that matches: the caller re-reads
         return new ConvHandle{std::move(conv)};
     } catch (const std::exception& e) {
-        fprintf(stderr, "solo_conv_export: %s\n", e.what());
+        fprintf(stderr, "neo_conv_export: %s\n", e.what());
         return nullptr;
     }
 }
 // Attach it to this context's parked list. 0: ok; -1: this context cannot park (then free the handle).
-int solo_conv_import(void* h, void* handle) {
-    auto* c = (SoloCtx*)h;
+int neo_conv_import(void* h, void* handle) {
+    auto* c = (NeoCtx*)h;
     try {
         c->g->import_conv(((ConvHandle*)handle)->c);
         return 0;
     } catch (const std::exception& e) {
-        fprintf(stderr, "solo_conv_import: %s\n", e.what());
+        fprintf(stderr, "neo_conv_import: %s\n", e.what());
         return -1;
     }
 }
 // A card being taken out (several cards): its conversations one by one, the running one included, to be imported by another
-// card (solo_conv_import). Null when none is left. Call it when the card serves nothing.
-void* solo_conv_export_next(void* h) {
-    auto* c = (SoloCtx*)h;
+// card (neo_conv_import). Null when none is left. Call it when the card serves nothing.
+void* neo_conv_export_next(void* h) {
+    auto* c = (NeoCtx*)h;
     try {
-        solo_set_device(h);
-        Generator::Conv conv = c->g->export_next();
+        neo_set_device(h);
+        Generator::Conv conv;
+        c->with_card([&] { conv = c->g->export_next(); });
         if (conv.seq.empty() && conv.pages.empty()) return nullptr;
         return new ConvHandle{std::move(conv)};
     } catch (const std::exception& e) {
-        fprintf(stderr, "solo_conv_export_next: %s\n", e.what());
+        fprintf(stderr, "neo_conv_export_next: %s\n", e.what());
         return nullptr;
     }
 }
-int solo_conv_tokens(void* handle) { return (int)((ConvHandle*)handle)->c.seq.size(); }
+int neo_conv_tokens(void* handle) { return (int)((ConvHandle*)handle)->c.seq.size(); }
 // give the references back: after a failed import, or when the target already had a better copy
-void solo_conv_free(void* handle) { delete (ConvHandle*)handle; }
+void neo_conv_free(void* handle) { delete (ConvHandle*)handle; }
 // one store for the whole process, made by the pool before the first card loads (pages.h); sizes in bytes
-void* solo_store_new(long page_bytes, long snap_bytes) {
+void* neo_store_new(long page_bytes, long snap_bytes) {
     return make_local_store((size_t)page_bytes, (size_t)snap_bytes, (size_t)-1);
 }
-void solo_store_free(void* store) { delete (SlabStore*)store; }
+void neo_store_free(void* store) { delete (SlabStore*)store; }
 // the store's slab sizes a model file needs, without loading it: page, snapshot, attention layers. -1 on error (see
-// solo_open_error). The pool makes the one store from this before any card loads.
-int solo_store_sizes(const char* path, int mtp, long* out) {
+// neo_open_error). The pool makes the one store from this before any card loads.
+int neo_store_sizes(const char* path, int mtp, long* out) {
     try {
         const Model::StoreSizes s = Model::store_sizes(path, mtp != 0);
         out[0] = (long)s.page;
@@ -462,46 +552,47 @@ int solo_store_sizes(const char* path, int mtp, long* out) {
     }
 }
 // VRAM in bytes: free now, free when the engine became ready (equal unless something allocated since)
-void solo_vram(void* h, long* s) {
+void neo_vram(void* h, long* s) {
     size_t f, t;
+    neo_set_device(h);  // else the calling thread's card: card 0, where a new context may not even fit
     gpu_mem_info(&f, &t);
     s[0] = (long)f;
-    s[1] = (long)((SoloCtx*)h)->m->vram_free_ready;
+    s[1] = (long)((NeoCtx*)h)->m->vram_free_ready;
 }
 
-// Image rows for the next solo_prefill: fp32 [n][n_embd], host, one row per prompt token from index 0; n = 0 clears it.
+// Image rows for the next neo_prefill: fp32 [n][n_embd], host, one row per prompt token from index 0; n = 0 clears it.
 // Only the rows at image tokens are read (the image token id, or an id >= n_vocab carrying the image's content hash, which
 // is how prefix matching and parked conversations tell images apart); every other token takes its row from the table.
 // The n-gram table sees the image token there, as llama.cpp does. Used by the next prefill only.
-void solo_prefill_embd(void* h, const float* rows, int n) { ((SoloCtx*)h)->g->set_embed_override(rows, n); }
-// M-RoPE positions for the next solo_prefill (copied: the array need not outlive the call): four blocks of n ints (t, h/y, w/x, and a fourth that is ignored: the engine
+void neo_prefill_embd(void* h, const float* rows, int n) { ((NeoCtx*)h)->g->set_embed_override(rows, n); }
+// M-RoPE positions for the next neo_prefill (copied: the array need not outlive the call): four blocks of n ints (t, h/y, w/x, and a fourth that is ignored: the engine
 // keeps the cell index there), n = the whole prompt from index 0. An image's tokens take (t = pos_0, pos_0 + row,
 // pos_0 + column), and the text after it continues at pos_0 + max(nx, ny), as llama.cpp's mtmd does; the answer continues
 // from the last one. Without it (or for the next request) every position is the token's index, as text has always been.
-void solo_prefill_pos(void* h, const int* pos4, int n) { ((SoloCtx*)h)->g->set_pos_override(pos4, n); }
-// Image rows on demand for the next solo_prefill (the server's way). prepare(user, from): the prefill reuses the prompt up to
+void neo_prefill_pos(void* h, const int* pos4, int n) { ((NeoCtx*)h)->g->set_pos_override(pos4, n); }
+// Image rows on demand for the next neo_prefill (the server's way). prepare(user, from): the prefill reuses the prompt up to
 // `from` (the running sequence, or a parked or stored conversation) and an image token (an id >= n_vocab) lies at or after it;
 // get the images from there on ready, 0 on success. row(user, i, &run): image token i's row (n_embd floats), and how many
 // consecutive rows follow it in the same buffer. A nonzero prepare or a null row fails the prefill with -4. Images in the
 // reused part are never asked for, which is what keeps a resumed conversation from encoding its images again. Called on the
-// thread that called solo_prefill.
-typedef int (*solo_img_prepare_fn)(void* user, int from);
-typedef const float* (*solo_img_row_fn)(void* user, int i, int* run);
-void solo_prefill_images(void* h, solo_img_prepare_fn prepare, solo_img_row_fn row, void* user) {
+// thread that called neo_prefill.
+typedef int (*neo_img_prepare_fn)(void* user, int from);
+typedef const float* (*neo_img_row_fn)(void* user, int i, int* run);
+void neo_prefill_images(void* h, neo_img_prepare_fn prepare, neo_img_row_fn row, void* user) {
     Generator::ImageSource s;
     if (prepare && row) {
         s.prepare = [=](int from) { return prepare(user, from) == 0; };
         s.row = [=](int i, int* run) { return row(user, i, run); };
     }
-    ((SoloCtx*)h)->g->set_image_source(std::move(s));
+    ((NeoCtx*)h)->g->set_image_source(std::move(s));
 }
 
 // ---- the vision encoder (vision.h): one per process, on the CPU, shared by every card; encodes are serialised inside it.
-// Errors: solo_vis_error, per thread.
+// Errors: neo_vis_error, per thread.
 static thread_local std::string t_vis_err;
-const char* solo_vis_error() { return t_vis_err.c_str(); }
-// the projector file (mmproj-*.gguf); null on error (solo_vis_error)
-void* solo_vis_open(const char* mmproj) {
+const char* neo_vis_error() { return t_vis_err.c_str(); }
+// the projector file (mmproj-*.gguf); null on error (neo_vis_error)
+void* neo_vis_open(const char* mmproj) {
     try {
         return new VisionEncoder(mmproj);
     } catch (const std::exception& e) {
@@ -509,12 +600,12 @@ void* solo_vis_open(const char* mmproj) {
         return nullptr;
     }
 }
-void solo_vis_close(void* v) { delete (VisionEncoder*)v; }
+void neo_vis_close(void* v) { delete (VisionEncoder*)v; }
 // floats per image token (the text model's width), and the most tokens one image becomes
-int solo_vis_dim(void* v) { return ((VisionEncoder*)v)->params().proj_dim; }
-int solo_vis_max_tokens(void* v) { return ((VisionEncoder*)v)->params().max_tokens; }
-// From the header alone: info = width, height, resized width, height, tokens across, down. 0, or -1 (solo_vis_error).
-int solo_vis_probe(void* v, const unsigned char* data, long n, int* info) {
+int neo_vis_dim(void* v) { return ((VisionEncoder*)v)->params().proj_dim; }
+int neo_vis_max_tokens(void* v) { return ((VisionEncoder*)v)->params().max_tokens; }
+// From the header alone: info = width, height, resized width, height, tokens across, down. 0, or -1 (neo_vis_error).
+int neo_vis_probe(void* v, const unsigned char* data, long n, int* info) {
     try {
         const auto r = ((VisionEncoder*)v)->probe(data, (size_t)std::max(0L, n));
         info[0] = r.w, info[1] = r.h, info[2] = r.rw, info[3] = r.rh, info[4] = r.nx, info[5] = r.ny;
@@ -524,9 +615,9 @@ int solo_vis_probe(void* v, const unsigned char* data, long n, int* info) {
         return -1;
     }
 }
-// Encode: out gets nx*ny rows of solo_vis_dim floats (cap: floats it has room for), info as solo_vis_probe, ms = preprocess
-// and encode milliseconds. 0, or -1 (solo_vis_error).
-int solo_vis_encode(void* v, const unsigned char* data, long n, float* out, long cap, int* info, double* ms) {
+// Encode: out gets nx*ny rows of neo_vis_dim floats (cap: floats it has room for), info as neo_vis_probe, ms = preprocess
+// and encode milliseconds. 0, or -1 (neo_vis_error).
+int neo_vis_encode(void* v, const unsigned char* data, long n, float* out, long cap, int* info, double* ms) {
     try {
         const VisionResult r = ((VisionEncoder*)v)->encode_bytes(data, (size_t)std::max(0L, n));
         if ((long)r.embd.size() > cap) throw std::runtime_error("vision: the output buffer is too small");
@@ -541,14 +632,18 @@ int solo_vis_encode(void* v, const unsigned char* data, long n, float* out, long
 }
 
 // the text model's width, so the caller knows how many floats a row is
-int solo_n_embd(void* h) { return ((SoloCtx*)h)->m->hp.n_embd; }
-// returns the first sampled token, -1 on error, -3 when cancelled (solo_cancel), -4 when an image could not be had
-// (solo_prefill_images; what was read is kept, as with -3); *computed: prompt tokens actually run (prefix reuse)
-int solo_prefill(void* h, const int* toks, int n, float temp, int top_k, float top_p, float min_p,
+int neo_n_embd(void* h) { return ((NeoCtx*)h)->m->hp.n_embd; }
+// The request that the last neo_prefill began is over (answered, cancelled or failed): until then its conversation stays in this
+// context, whatever other cards or slots ask for (Generator::begin). Call it after every request, in every case.
+void neo_end(void* h) { ((NeoCtx*)h)->g->end(); }
+// returns the first sampled token, -1 on error, -3 when cancelled (neo_cancel), -4 when an image could not be had
+// (neo_prefill_images; what was read is kept, as with -3); *computed: prompt tokens actually run (prefix reuse)
+int neo_prefill(void* h, const int* toks, int n, float temp, int top_k, float top_p, float min_p,
                  unsigned long long seed, int* computed) {
-    auto* c = (SoloCtx*)h;
+    auto* c = (NeoCtx*)h;
     try {
-        solo_set_device(h);
+        c->g->begin();
+        neo_set_device(h);
         SampleParams sp;
         sp.temp = temp;
         sp.top_k = top_k;
@@ -557,23 +652,29 @@ int solo_prefill(void* h, const int* toks, int n, float temp, int top_k, float t
         make_room_globally(c, toks, n);
         std::vector<int> p(toks, toks + n);
         if (c->shared) c->last_prompt = p;
-        const int k = c->g->prefill(p, sp, seed);
+        int k = 0;
+        struct Prompt {  // its place among the prompts this card reads
+            NeoCtx* c;
+            Prompt(NeoCtx* x) : c(x) { if (c->gate) c->gate->begin_prompt(c->g->slot); }
+            ~Prompt() { if (c->gate) c->gate->end_prompt(c->g->slot); }
+        } place(c);
+        c->with_card([&] { k = c->g->prefill(p, sp, seed); });
         if (k == -2) return -4;
         if (k < 0) return -3;
         if (computed) *computed = k;
         return c->g->last();
     } catch (const std::exception& e) {
-        fprintf(stderr, "solo_prefill: %s\n", e.what());
-        c->g->reset();  // the recurrent state may be past the recorded sequence
+        fprintf(stderr, "neo_prefill: %s\n", e.what());
+        c->with_card([&] { c->g->reset(); });  // the recurrent state may be past the recorded sequence
         return -1;
     }
 }
 
 // one step; writes up to cap new tokens to out, returns their count; -1: the context is full, -2: error
-int solo_step(void* h, int* out, int cap) {
-    auto* c = (SoloCtx*)h;
+int neo_step(void* h, int* out, int cap) {
+    auto* c = (NeoCtx*)h;
     try {
-        solo_set_device(h);
+        neo_set_device(h);
         if (c->g->pos() + 17 >= c->m->opt.max_ctx) return -1;
         c->buf.clear();
         c->g->step(c->buf);
@@ -581,16 +682,16 @@ int solo_step(void* h, int* out, int cap) {
         for (int i = 0; i < n; ++i) out[i] = c->buf[i];
         return n;
     } catch (const std::exception& e) {
-        fprintf(stderr, "solo_step: %s\n", e.what());
-        c->g->reset();
+        fprintf(stderr, "neo_step: %s\n", e.what());
+        c->with_card([&] { c->g->reset(); });
         return -2;
     }
 }
 
 // loop guard for the next requests: mode 0 off (nothing runs), 1 detect, 2 detect + nudge (see gen.h)
-void solo_loop_config(void* h, int mode, int span, int min_rep, int window, float mult, float base, int allowed,
+void neo_loop_config(void* h, int mode, int span, int min_rep, int window, float mult, float base, int allowed,
                       int decay) {
-    LoopCfg& c = ((SoloCtx*)h)->g->loop_cfg;
+    LoopCfg& c = ((NeoCtx*)h)->g->loop_cfg;
     c.mode = mode;
     c.span = span;
     c.min_rep = min_rep;
@@ -603,8 +704,8 @@ void solo_loop_config(void* h, int mode, int span, int min_rep, int window, floa
 
 // active, period, first detection (offset from the request's first generated token, -1 none), first period,
 // detections, last periodic hit (offset), committed tokens sampled with a penalty, positions observed, guard ns
-void solo_loop_status(void* h, long* s) {
-    auto* g = ((SoloCtx*)h)->g.get();
+void neo_loop_status(void* h, long* s) {
+    auto* g = ((NeoCtx*)h)->g.get();
     const LoopState& l = g->loop_;
     s[0] = l.active;
     s[1] = l.period;
@@ -618,27 +719,27 @@ void solo_loop_status(void* h, long* s) {
 }
 
 // feeds the decided token and makes tok the next one (the server emits tok itself); 0 ok, -1 error
-int solo_force(void* h, int tok) {
-    auto* c = (SoloCtx*)h;
+int neo_force(void* h, int tok) {
+    auto* c = (NeoCtx*)h;
     try {
-        solo_set_device(h);
+        neo_set_device(h);
         if (c->g->pos() + 17 >= c->m->opt.max_ctx) return -1;
-        c->g->force(tok);
+        c->with_card([&] { c->g->force(tok); }, true);
         return 0;
     } catch (const std::exception& e) {
-        fprintf(stderr, "solo_force: %s\n", e.what());
+        fprintf(stderr, "neo_force: %s\n", e.what());
         return -1;
     }
 }
 
-// logprobs for the next requests: k < 0 off (nothing runs), else the top-k count (at most solo_logprobs_top())
-void solo_logprobs_config(void* h, int k) { ((SoloCtx*)h)->g->logprobs_k = k < 0 ? -1 : std::min(k, LP_TOP); }
-int solo_logprobs_top() { return LP_TOP; }
-int solo_logprobs_size() { return (int)sizeof(TokLogprob); }
-// the logprobs of the tokens the last solo_prefill, solo_step or solo_force decided, in order (TokLogprob, sample.h); returns
+// logprobs for the next requests: k < 0 off (nothing runs), else the top-k count (at most neo_logprobs_top())
+void neo_logprobs_config(void* h, int k) { ((NeoCtx*)h)->g->logprobs_k = k < 0 ? -1 : std::min(k, LP_TOP); }
+int neo_logprobs_top() { return LP_TOP; }
+int neo_logprobs_size() { return (int)sizeof(TokLogprob); }
+// the logprobs of the tokens the last neo_prefill, neo_step or neo_force decided, in order (TokLogprob, sample.h); returns
 // how many were written
-int solo_logprobs(void* h, void* out, int cap) {
-    const auto& v = ((SoloCtx*)h)->g->lp_out;
+int neo_logprobs(void* h, void* out, int cap) {
+    const auto& v = ((NeoCtx*)h)->g->lp_out;
     const int n = std::min<int>((int)v.size(), cap);
     if (n > 0) memcpy(out, v.data(), n * sizeof(TokLogprob));
     return n;
@@ -647,20 +748,20 @@ int solo_logprobs(void* h, void* out, int cap) {
 // ---- constrained output (constrain.h): the vocabulary, grammars and constraints are in constrain_api.cpp, which builds
 // without CUDA too (the CPU-only library of the tests); here only what needs a context
 // the constraint of the next requests on this context (null: none; nothing of it runs then)
-void solo_constrain(void* h, void* c) { ((SoloCtx*)h)->g->constraint = (Constraint*)c; }
+void neo_constrain(void* h, void* c) { ((NeoCtx*)h)->g->constraint = (Constraint*)c; }
 // the constraint's figures: checks, masks, masks from its cache, mask time (us), configurations; and the context's last
 // answer: rows drawn again, extra draws after a superset mask, drafts cut, host time (us)
-void solo_constraint_stats(void* h, void* c, long* s) {
+void neo_constraint_stats(void* h, void* c, long* s) {
     auto* k = (Constraint*)c;
     s[0] = k->counters.checks, s[1] = k->counters.masks, s[2] = k->counters.mask_hits, s[3] = (long)(k->counters.mask_ms * 1e3);
     s[4] = k->configs();
-    const auto& g = ((SoloCtx*)h)->g->cons_stats;
+    const auto& g = ((NeoCtx*)h)->g->cons_stats;
     s[5] = g.redrawn, s[6] = g.extra, s[7] = g.drafts_cut, s[8] = (long)(g.ms * 1e3);
 }
 
 // steps, drafted, accepted, emitted
-void solo_stats(void* h, long* s) {
-    auto* c = (SoloCtx*)h;
+void neo_stats(void* h, long* s) {
+    auto* c = (NeoCtx*)h;
     s[0] = c->g->stats.steps;
     s[1] = c->g->stats.drafted;
     s[2] = c->g->stats.accepted;
@@ -668,18 +769,22 @@ void solo_stats(void* h, long* s) {
 }
 
 // ends the engine; with storage, the conversations in RAM are stored first
-void solo_close(void* h) {
-    auto* c = (SoloCtx*)h;
+void neo_close(void* h) {
+    auto* c = (NeoCtx*)h;
     {
         std::lock_guard<std::mutex> l(g_reg_mu);  // no other card's eviction reaches into it from now on
         g_reg.erase(std::remove(g_reg.begin(), g_reg.end(), c), g_reg.end());
         c->g->evict_older_elsewhere = nullptr;  // storing its own conversations below must not push out other cards'
     }
     try {
-        solo_set_device(h);  // its card and scratch: a card taken out is closed from another thread than the one that served it
-        c->g->store_all();
+        neo_set_device(h);  // its card and scratch: a card taken out is closed from another thread than the one that served it
+        c->g->end();
+        c->with_card([&] {
+            c->g->store_all();
+            c->g->leave_card();
+        });
     } catch (const std::exception& e) {
-        fprintf(stderr, "solo_close: %s%c", e.what(), 10);
+        fprintf(stderr, "neo_close: %s%c", e.what(), 10);
     }
     std::lock_guard<std::mutex> load(g_load_mu);  // the allocator's bookkeeping is shared with a card that may be loading now
     delete c;
@@ -691,9 +796,9 @@ void solo_close(void* h) {
 
 // One card, while it serves (call it between requests): conversations that do not fit in RAM go to dir, up to gb GB; what is
 // stored there from an earlier run with the same model and settings is found again. 0; -1: this context does not park
-// conversations, or the folder cannot be used (solo_open_error).
-int solo_storage_attach(void* h, const char* dir, double gb) {
-    auto* c = (SoloCtx*)h;
+// conversations, or the folder cannot be used (neo_open_error).
+int neo_storage_attach(void* h, const char* dir, double gb) {
+    auto* c = (NeoCtx*)h;
     try {
         if (!c->g->parking() || gb <= 0 || !dir || !*dir) throw std::runtime_error("conversations are not parked here, so none can be stored");
         c->g->set_storage(dir, (size_t)(gb * 1e9), fingerprint(c->path, c->mo, c->m->opt.max_batch));
@@ -704,10 +809,10 @@ int solo_storage_attach(void* h, const char* dir, double gb) {
         return -1;
     }
 }
-// Several cards: one DiskStore over the shared store (solo_store_new), for every card (solo_disk_attach). fp: solo_fingerprint's,
-// the same for every card. Null on error (solo_open_error). The handle keeps it; solo_disk_free gives the handle's reference back
+// Several cards: one DiskStore over the shared store (neo_store_new), for every card (neo_disk_attach). fp: neo_fingerprint's,
+// the same for every card. Null on error (neo_open_error). The handle keeps it; neo_disk_free gives the handle's reference back
 // (the cards keep theirs until they close).
-void* solo_disk_new(void* store, const char* dir, double gb, const char* fp) {
+void* neo_disk_new(void* store, const char* dir, double gb, const char* fp) {
     try {
         auto* st = (SlabStore*)store;
         if (!st || gb <= 0 || !dir || !*dir) throw std::runtime_error("storage needs a store, a folder and a size");
@@ -720,27 +825,28 @@ void* solo_disk_new(void* store, const char* dir, double gb, const char* fp) {
     }
 }
 // give the shared DiskStore to a card (between requests); 0, or -1 if the card does not park conversations
-int solo_disk_attach(void* h, void* disk) {
-    auto* c = (SoloCtx*)h;
+int neo_disk_attach(void* h, void* disk) {
+    auto* c = (NeoCtx*)h;
     if (!c->g->parking() || !disk) return -1;
     c->g->set_storage(*(std::shared_ptr<DiskStore>*)disk);
     return 0;
 }
-void solo_disk_free(void* disk) { delete (std::shared_ptr<DiskStore>*)disk; }
+void neo_disk_free(void* disk) { delete (std::shared_ptr<DiskStore>*)disk; }
 // The running conversation and every parked one of this card to storage (those of 2,048 tokens or more), and wait until it is
-// written: what solo_close does first. Call it between requests; the card goes on serving afterwards.
-void solo_store_all(void* h) {
+// written: what neo_close does first. Call it between requests; the card goes on serving afterwards.
+void neo_store_all(void* h) {
     try {
-        ((SoloCtx*)h)->g->store_all();
+        neo_set_device(h);
+        ((NeoCtx*)h)->with_card([&] { ((NeoCtx*)h)->g->store_all(); });
     } catch (const std::exception& e) {
-        fprintf(stderr, "solo_store_all: %s%c", e.what(), 10);
+        fprintf(stderr, "neo_store_all: %s%c", e.what(), 10);
     }
 }
 
 // stored conversations: how many, bytes, limit, bytes written and read since the start, stored, loaded, evicted, refused, damaged; the last
 // write and read, milliseconds
-void solo_disk_stats(void* h, long* s) {
-    auto* g = ((SoloCtx*)h)->g.get();
+void neo_disk_stats(void* h, long* s) {
+    auto* g = ((NeoCtx*)h)->g.get();
     std::fill(s, s + 12, 0L);
     if (!g->disk) return;
     const auto d = g->disk->stats();

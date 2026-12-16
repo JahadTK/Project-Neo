@@ -212,7 +212,7 @@ def main():
     m = r["choices"][0]["message"]
     ok(bool(m.get("tool_calls")) or json.loads(m["content"]).get("answer") == 4, "response_format with strict tools", m.get("content"))
     # refused clearly
-    for sch, words in (({"type": "integer", "minimum": 1}, "minimum"), ({"type": "object", "properties": {"a": {"type": "chars"}}}, "chars"),
+    for sch, words in (({"type": "number", "minimum": 1}, "minimum"), ({"type": "object", "properties": {"a": {"type": "chars"}}}, "chars"),
                        ({"$ref": "#/nowhere"}, "nowhere")):
         s, r = chat(sch, prompt="x")
         ok(s == 400 and words in r["error"]["message"], f"refused: {words}", r.get("error", {}).get("message"))

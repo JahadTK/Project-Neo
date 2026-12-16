@@ -19,7 +19,7 @@
 #include <stdexcept>
 #include <unordered_set>
 
-namespace solo {
+namespace neo {
 
 // ---------------------------------------------------------------------------------------------------------------- Vocab
 
@@ -832,4 +832,4 @@ const uint32_t* Constraint::next_allowed() {
     return mask_.data();
 }
 
-}  // namespace solo
+}  // namespace neo

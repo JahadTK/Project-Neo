@@ -17,6 +17,6 @@ G=$T/bin/x86_64-conda-linux-gnu-
 cmake -G Ninja -S "$W" -B "$W/b" -DCMAKE_BUILD_TYPE=Release -DNEO_PORTABLE=ON -DLLAMA_DIR= -DCMAKE_SKIP_RPATH=ON \
   -DCMAKE_CUDA_COMPILER="$T/bin/nvcc" -DCMAKE_CUDA_HOST_COMPILER="${G}g++" -DCMAKE_CXX_COMPILER="${G}g++" -DCMAKE_C_COMPILER="${G}gcc" \
   -DCMAKE_CUDA_ARCHITECTURES=60 -DCUDAToolkit_ROOT="$T/targets/x86_64-linux"
-nice cmake --build "$W/b" -j "$J" --target solo_api neo_cli
+nice cmake --build "$W/b" -j "$J" --target neo_api neo_cli
 "${G}strip" --strip-unneeded -o "$OUT/libneo.so" "$W/b/libneo.so"
 "${G}strip" -o "$OUT/neo_cli" "$W/b/neo_cli"

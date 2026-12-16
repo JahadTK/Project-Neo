@@ -13,7 +13,7 @@
 #include <string>
 #include <vector>
 
-namespace solo {
+namespace neo {
 
 // A decoded image: 8-bit RGB, row-major. Public so the encoder can be driven without a file.
 struct Image {
@@ -85,4 +85,4 @@ private:
     std::unique_ptr<Impl> im;
 };
 
-}  // namespace solo
+}  // namespace neo

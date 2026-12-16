@@ -1,5 +1,4 @@
-// Project Neo command-line runner: prompt logits, greedy generation and timing (solo_cli before 0.8.0; the build makes a
-// solo_cli copy for 0.8 and 0.9).
+// Project Neo command-line runner: prompt logits, greedy generation and timing.
 //   neo_cli MODEL.gguf --tokens IDS.txt [--gen N] [--out PREFIX] [--ctx N] [--batch T] [--f16kv]
 //            [--no-prompt-logits] [--ppl CHUNK] [--windows]
 //            [--image-rows FILE --image-meta FILE [--force IDS.txt]] [--image IMG --mmproj MMPROJ.gguf]
@@ -20,16 +19,15 @@
 #include <fstream>
 #include <vector>
 
-namespace solo { void gen_prof_dump(); }
-using namespace solo;
+namespace neo { void gen_prof_dump(); }
+using namespace neo;
 
 int main(int argc, char** argv) {
-    env_compat();  // the old SOLO_* names (util.h)
     if (argc < 2) {
         fprintf(stderr, "usage: see source\n");
         return 2;
     }
-    std::string model = argv[1], tokens_path, out = "solo", img_rows, img_meta, force_path, image, mmproj;
+    std::string model = argv[1], tokens_path, out = "neo", img_rows, img_meta, force_path, image, mmproj;
     int gen = 0, ppl = 0, skip = 0;
     bool spec = false, windows = false;
     GenOptions go;

@@ -16,7 +16,7 @@
 #error "i3l.cuh kernels read grid values as denormals: do not build with --use_fast_math (-ftz=true)"
 #endif
 
-namespace solo {
+namespace neo {
 
 template <> struct QT<T_I3L> { static constexpr int BLK = 256, BYTES = 110; };
 template <> struct QT<T_I3L8> { static constexpr int BLK = 256, BYTES = 110; };
@@ -193,4 +193,4 @@ __device__ __forceinline__ float i3l_x64(const float* __restrict__ p, float* xs)
     return big ? 0x1p109f : 0x1p49f;
 }
 
-}  // namespace solo
+}  // namespace neo

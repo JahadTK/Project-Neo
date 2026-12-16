@@ -2,7 +2,7 @@
 #pragma once
 #include "matvec.h"
 
-namespace solo {
+namespace neo {
 
 // A tile of up to 64 tokens that share one expert: logical tokens [start, start+cnt) of a pair list.
 struct GTile {
@@ -52,4 +52,4 @@ bool gemm_c_expert(const DW& W);  // expert tiles of 64 tokens of W run in k_gem
 // moe[t] = sum_slot w[t][slot] * yp[t*n_used + slot]
 void moe_combine(const float* yp, const float* w, float* moe, int T, int n_used, int n_embd, cudaStream_t st);
 
-}  // namespace solo
+}  // namespace neo

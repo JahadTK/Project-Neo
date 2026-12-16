@@ -9,7 +9,7 @@
 #include <random>
 #include <vector>
 
-using namespace solo;
+using namespace neo;
 template <class T> static T* dev(const std::vector<T>& h) {
     T* p;
     CK(cudaMalloc(&p, h.size() * sizeof(T)));

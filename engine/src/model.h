@@ -8,11 +8,12 @@
 #include "scratch.h"
 
 #include <cuda_runtime.h>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
 
-namespace solo {
+namespace neo {
 
 struct HParams {
     int n_embd = 2048, hc = 4, hc_lr = 256, n_layer = 40, n_vocab = 248320;
@@ -55,8 +56,17 @@ struct Layer {
     const float *enorm = nullptr, *hnorm = nullptr, *mtp_head_norm = nullptr;
 };
 
+// One conversation's part of a step that several share (Model::forward_segs)
+struct Seg {
+    int seq;            // the slot
+    const int* tokens;  // its last token and its drafts
+    int T, pos0;
+    int c = 0;          // its first column (set by forward_segs)
+};
+
 struct ModelOptions {
     int max_ctx = 65536;
+    int slots = 1;            // conversations on the card at once, each with a context of max_ctx
     int max_batch = 512;      // tokens per forward call; 0: the largest of 2048, 1024, 512 that fits
     bool kv_int8 = true;      // q8_0 K/V with Hadamard rotation (as llama.cpp's q8_0 cache); else f16
     bool load_mtp = false;
@@ -93,6 +103,8 @@ public:
     void prefetch_rows(const int* seq, int pos, int T);
     void ngram_rows(const int* seq, int p, size_t* rows) const;  // the table rows of token p: hp.ple_heads of them
     void commit(int n);
+    void forward_segs(std::vector<Seg>& segs);
+    void read_logits(int rows, float* out);
     // trunk residual rows of the last forward call (T rows of hc*n_embd, device), the MTP input
     const float* h_rows_dev() const;
     // MTP block over T tokens (see model.cu); logits_host (n_vocab floats, last token) may be null
@@ -113,7 +125,10 @@ public:
     // input row, and the last logits. K/V rows and index keys below the position stay in place. save_state returns at once
     // (the copy is ordered before any later work); both need state_bytes() of pinned memory
     size_t state_bytes() const;
-    void save_state(uint8_t* host);
+    // pos: the position the state is at, when it is saved later than right after the prompt was read: the logits of that
+    // position if they are still there, else a mark that they are not (state_has_logits)
+    void save_state(uint8_t* host, int pos = -1);
+    bool state_has_logits(const uint8_t* host) const;
     void load_state(const uint8_t* host);
     void rollback(int pos);  // K/V streaming: the sequence goes on from token pos, earlier than its end
     // Conversations (K/V streaming only). The running sequence owns pages of the store (pages.h). park_seq writes out what is only in
@@ -122,6 +137,9 @@ public:
     // gives them up right after, so a partly filled page need not be copied for it
     bool can_park() const;
     std::vector<int> park_seq(int pos);
+    // the pages of the sequence's first pos tokens, complete and with a reference each, for another one to go on from there
+    // (resume_seq copies the last if it is partly filled); the sequence itself goes on as it was
+    std::vector<int> share_pages(int pos);
     void resume_seq(const std::vector<int>& pages, int pos, const int* tokens, bool taken);
     size_t kv_host_bytes() const;  // system memory the older K/V of a full context takes (0: no streaming)
     size_t page_count() const;  // pages the running sequence holds
@@ -145,6 +163,12 @@ public:
     // The GPU scratch of this model (gemm, matvec, hc). Several cards in one process each have their own; the calling
     // thread points at the one it serves (scratch.h). Made before the first allocation, freed with the model.
     Scratch scratch;
+    // Several conversations on the card (ModelOptions::slots): the one the next calls serve. Moves pointers only.
+    void use_seq(int i);
+    int seq() const;
+    // set with several slots: called between two layers of a prompt chunk (card idle), where other conversations may run steps of
+    // up to 16 tokens, from any thread that holds the card (gate.h)
+    std::function<void()> on_layer;
     // Make this model's scratch and card current for the calling thread. Every request does this first.
     void activate();
     // The sizes of the conversation store's slabs for a model file, without loading it (the pool makes one store for all
@@ -165,14 +189,15 @@ public:
     std::unique_ptr<Impl> im;
 
 private:
-    void fill_positions(int pos0, int T);
+    void fill_positions(int pos0, int T, int c = 0);
+    void between_layers();
     size_t alloc_buffers(int n_attn, int n_recr, int ctx, int batch, size_t pool, bool dry);
     KVView kv_base(int ai);
     void need_pages(int n);
     int own_page(int id);
     void write_out(int ai, int end);
     KVView kv_view(int ai, int T, int pos0);
-    void kv_attend(const KVView& kv, int ai, int T, int pos0, const int* dpos);
+    void kv_attend(const KVView& kv, int ai, int T, int pos0, const int* dpos, int c0 = 0);
     void reserve(size_t weights, int n_attn, int n_recr);
     void body(int T, int pos0, bool sparse, bool all_logits, bool graph, bool deferred);
     void mtp_body(int T, int pos0, bool sparse, bool logits, bool graph, bool kv_only = false);
@@ -181,4 +206,4 @@ private:
     void ffn_layer(const Layer& L, int T);
 };
 
-}  // namespace solo
+}  // namespace neo

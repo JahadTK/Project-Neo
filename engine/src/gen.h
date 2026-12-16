@@ -8,14 +8,16 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <iterator>
 #include <list>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
 
-namespace solo {
+namespace neo {
 
 struct TokenConstraint;  // constrain.h
+class CardGate;          // gate.h
 
 struct GenOptions {
     bool mtp = true;          // draft with the MTP block
@@ -54,10 +56,14 @@ struct GenStats {
 class Generator {
 public:
     // snapshots: how many state snapshots of the latest prompt ends to keep per conversation (67 MB each), 0 = none
-    Generator(Model& m, const GenOptions& o, int snapshots = 0);
+    // same_card: another conversation slot of the same card: they share the list of parked conversations
+    Generator(Model& m, const GenOptions& o, int snapshots = 0, Generator* same_card = nullptr);
+    // several conversations on one card: this one's slot, and who hands the card out (null: this one has it to itself)
+    CardGate* gate = nullptr;
+    int slot = 0;
     // Parked conversations: a prompt that does not continue the running sequence parks it, and goes on from the parked conversation that
     // shares the longest start with it, if any. Needs K/V streaming. 0 = off
-    // set_store_budget false: several cards share one store and the pool sets its one budget (solo_store_budget)
+    // set_store_budget false: several cards share one store and the pool sets its one budget (neo_store_budget)
     void set_parking(size_t budget_bytes, bool set_store_budget = true);
     bool parking() const { return parking_; }
     struct ParkStats { long hits = 0, partial = 0, misses = 0, parked = 0, evicted = 0; double park_ms = 0, resume_ms = 0; };
@@ -93,6 +99,23 @@ public:
     // with its references (the engine's own matching rule, the same one prefill uses). A default Conv when none is parked.
     Conv export_conv(const std::vector<int>& prompt);
     void import_conv(Conv& c);
+    // A request is being served here, from begin() to end(): the prompt is read, tokens are written, the next step may come any
+    // moment. Its conversation then belongs to the request's thread: nothing else may park, move or drop it, whoever asks; others
+    // take a copy of a part that no longer changes (share_best). Outside, the running conversation may be parked by any
+    // thread that has the card. begin() waits for such a one to finish.
+    void begin();
+    void end();
+    bool serving() const { return serving_; }
+    // parks the running conversation if prompt goes on with it and no request is served here (a handover may follow)
+    bool park_if(const std::vector<int>& prompt);
+    // the card's other slots forget this one (it is about to go); with the card in hand
+    void leave_card();
+    // where is the conversation prompt goes on with? The tokens prompt shares with the running conversation (only for a slot that
+    // serves nothing now: running) or with a parked one, if it has all of that one's last prompt (what follows may differ: clients
+    // drop the reasoning, or send the answer again in other tokens); else 0. here: it is the running one
+    Conv share_best(const std::vector<int>& prompt);
+    int holds(const int* prompt, int n, bool running, bool* here) const;
+    bool idle_continues(const int* prompt, int n) const;  // the same for the running one alone; false while a request is served
     // A card being taken out: the running conversation parked first, then the parked one used longest ago, out of the list
     // with its references (empty when none is left). For moving them all to another card.
     Conv export_next();  // takes it over; the caller must not use it afterwards
@@ -130,6 +153,12 @@ public:
     std::atomic<long> read_pos{0}, read_total{0};  // progress of prefill, for other threads: prompt tokens in place, all of them
     // One verify step: appends the newly decided tokens (1 or more) to out.
     int step(std::vector<int>& out);
+    // its parts, for the gate: the window (last token and drafts), the window's forward pass alone, and what follows it
+    void step_plan();
+    int step_columns() const { return (int)plan_.in.size(); }
+    Seg step_seg() const;
+    void step_run();
+    int step_finish(std::vector<int>& out);
     int last() const { return last_; }     // the most recent decided token (not yet fed to the model)
     // loop guard: feed the decided token and make tok the next decided token (end_reasoning action)
     void force(int tok);
@@ -179,21 +208,36 @@ private:
     int embd_override_n_ = 0;
     ImageSource img_src_;
     std::vector<float> img_chunk_;  // one chunk's image rows, gathered from img_src_
+    int continues(const int* prompt, int n) const;
+    mutable std::mutex idle_mu_;  // serving_, and the running conversation while nothing is served: looking at it, parking it
+    std::atomic<bool> serving_{false};
+    bool park_idle();  // park(), unless a request is served here
     bool parking_ = false;
     bool set_store_budget_ = true;  // false: the pool owns the one budget of a shared store
-    std::list<Conv> parked_;  // least recently used first (by Conv.used; put_parked keeps that order)
+    // the card's parked conversations: one list for all its slots
+    struct Lot {
+        std::list<Conv> list;
+        std::mutex mu;
+        std::vector<Generator*> slots;  // the card's conversations, read only by the thread that has the card
+    };
+    std::shared_ptr<Lot> lot_;
+    std::list<Conv>& parked_;  // least recently used first (by Conv.used; put_parked keeps that order)
+    std::atomic<const std::vector<int>*> reading_{nullptr};  // several slots: the prompt prefill is reading; read_pos tokens are in place
     void put_parked(Conv&& c);  // into parked_ by c.used (parked_mu_ held)
     double active_at_ = 0;  // when the running conversation last read a prompt or wrote a token (0: not yet)
     // Handover between cards reads and moves parked conversations from another thread while this one is mid-prefill on a
     // different conversation, and prefill mutates the list (park, resume, evict). Held only around list operations, never
     // around a request. Slabs are refcounted, so a Conv moved out under it stays valid.
-    mutable std::mutex parked_mu_;
+    std::mutex& parked_mu_;
     void snapshot(int pos, bool turn);
     void thin(std::vector<Snap>& v, int end);
     void drop_snaps(std::vector<Snap>& v, int above);  // those with pos > above
     int slab_for(SlabStore::Kind k, bool must);        // evicts parked conversations for it
     void free_conv(Conv& c);
     void evict(Conv& c, const char* why);  // out of RAM: to storage, or gone; why: the path that chose it (logged)
+    const std::vector<int>& held() const;
+    Conv share_from(Generator& g, int pos);
+    static bool next_of(const Conv& c, int k);  // a prompt that shares k tokens with c goes on with it: it has c's last prompt
     bool park();  // false: parking is off, or the sequence is too short to matter
     size_t conv_bytes(const Conv& c) const;
     Model& m_;
@@ -210,8 +254,16 @@ private:
     int indexed_ = 0;
     int lookup_draft(int ctx_last, int maxlen, std::vector<int>& d);
     int best_len(int avail, double a) const;
+    struct Plan {
+        std::vector<int> in;
+        bool from_lookup = false, any_pen = false;
+        LoopState snap[17];
+        RowPen pen;
+        double t0 = 0;
+    } plan_;
 public:
     void calibrate();
+    void costs_from(const Generator& g) { std::copy(std::begin(g.cost_), std::end(g.cost_), std::begin(cost_)); }
 private:
     void learn(bool lookup, int K, int i);
     int constrained_draw(int row, uint64_t seed);  // row drawn again among the allowed tokens
@@ -220,4 +272,4 @@ private:
     double acc_s_[2] = {6, 5}, acc_t_[2] = {10, 10};  // per-token acceptance counts: [mtp, lookup]
 };
 
-}  // namespace solo
+}  // namespace neo

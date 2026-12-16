@@ -571,12 +571,22 @@ class Settings(Base):
         # the engine options of 0.6.0 (the web page's "More engine options")
         for k, v, want in (("draft_mtp", "no", "off"), ("loop_guard", "end-reasoning", "end_reasoning"), ("batch", "1024", "1024"),
                            ("image_threads", "AUTO", "auto"), ("image_max_tokens", "768", "768"), ("stop_grace", "2.5", "2.5"),
-                           ("alias", "my-model:v1", "my-model:v1"), ("image_fetch", "1", "on")):
+                           ("alias", "my-model:v1", "my-model:v1"), ("image_fetch", "1", "on"), ("slots", "2", "2"), ("balance", "Writing", "writing"), ("prompt_order", "Shortest", "shortest"),
+                           ("responses_mb", "0", "0")):
             self.assertEqual(conf.check(k, v), want)
         for k, v in (("draft_lookup", "maybe"), ("loop_guard", "loud"), ("batch", "4096"), ("image_max_tokens", "2000"),
-                     ("image_max_tokens", "32"), ("image_max_mb", "500"), ("image_threads", "0"), ("alias", "a b"), ("stop_grace", "-1")):
+                     ("image_max_tokens", "32"), ("image_max_mb", "500"), ("image_threads", "0"), ("alias", "a b"), ("stop_grace", "-1"), ("slots", "5"), ("slots", "0"), ("balance", "fair"), ("prompt_order", "random"), ("responses_mb", "-5")):
             with self.assertRaises(ValueError):
                 conf.check(k, v)
+
+    def test_slots_and_context(self):
+        c = {k: v[0] for k, v in conf.KEYS.items()}
+        for slots, ctx, fits in (("1", "1048576", True), ("2", "393216", True), ("2", "524288", False), ("3", "262144", True), ("4", "262144", False), ("4", "131072", True)):
+            if fits:
+                conf.validate(dict(c, slots=slots, context=ctx))
+            else:
+                with self.assertRaises(Stop):
+                    conf.validate(dict(c, slots=slots, context=ctx))
 
     def test_table_place(self):
         c = {k: v[0] for k, v in conf.KEYS.items()}

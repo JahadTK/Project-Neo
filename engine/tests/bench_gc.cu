@@ -17,7 +17,7 @@
 #include <sstream>
 #include <vector>
 
-using namespace solo;
+using namespace neo;
 
 static bool ends(const std::string& a, const char* b) {
     const size_t n = strlen(b);

@@ -16,7 +16,7 @@
 #include <string>
 #include <vector>
 
-namespace solo {
+namespace neo {
 
 constexpr int PAGE_TOKENS = 4096, PAGE_BLOCKS = PAGE_TOKENS / 4;
 
@@ -49,4 +49,4 @@ SlabStore* make_local_store(size_t page_bytes, size_t snap_bytes, size_t budget)
 
 size_t mem_available();  // bytes of system memory that can still be used, page cache included
 
-}  // namespace solo
+}  // namespace neo

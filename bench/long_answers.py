@@ -17,7 +17,7 @@ prompts = [
 ]
 with open(out, "w") as f:
     for i, p in enumerate(prompts):
-        body = {"model": "solo", "messages": [{"role": "user", "content": p}], "max_tokens": 1800,
+        body = {"model": "neo", "messages": [{"role": "user", "content": p}], "max_tokens": 1800,
                 "temperature": 0, "reasoning_effort": "none"}
         req = urllib.request.Request(url + "/v1/chat/completions", json.dumps(body).encode(),
                                      {"Content-Type": "application/json"})

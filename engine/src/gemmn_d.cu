@@ -6,7 +6,7 @@
 #include "gemmh.cuh"
 #include "gemmn.cuh"
 
-namespace solo {
+namespace neo {
 template <int T>
 void launchN(const DW& W, const __half* xh, const float* xsinv, const float* xs16, const int* xrow, float* Y, int ldy,
              const int* yrow, const GTile* tiles, const int* ntiles, int max_tiles, int mode, int bt, cudaStream_t st,
@@ -21,4 +21,4 @@ template void launchN<T_2SL>(const DW&, const __half*, const float*, const float
                            const int*, const GTile*, const int*, int, int, int, cudaStream_t, int, float*, size_t);
 template void launchN<T_3XXL>(const DW&, const __half*, const float*, const float*, const int*, float*, int,
                            const int*, const GTile*, const int*, int, int, int, cudaStream_t, int, float*, size_t);
-}  // namespace solo
+}  // namespace neo

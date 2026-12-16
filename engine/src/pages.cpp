@@ -10,7 +10,7 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
-namespace solo {
+namespace neo {
 
 size_t mem_available() {
     std::ifstream f("/proc/meminfo");
@@ -136,4 +136,4 @@ public:
 
 SlabStore* make_local_store(size_t page_bytes, size_t snap_bytes, size_t budget) { return new LocalStore(page_bytes, snap_bytes, budget); }
 
-}  // namespace solo
+}  // namespace neo

@@ -31,20 +31,25 @@ const OPTS = {
   ngram: [["auto", "automatic"], ["ram", "in memory"], ["drive", "from the drive"]],
   reasoning: [["off", "off"], ["low", "low"], ["high", "high"], ["xhigh", "extra high"]],
   loop_guard: [["off", "off"], ["report", "report only"], ["nudge", "nudge"], ["end_reasoning", "end the reasoning"], ["stop", "stop the answer"]],
+  slots: [["1", "1: the others wait"], ["2", "2"], ["3", "3"], ["4", "4"]],
+  balance: [["writing", "writing first"], ["balanced", "balanced"], ["reading", "reading first"]],
+  prompt_order: [["shortest", "shortest first"], ["turns", "take turns"], ["order", "in order"]],
   batch: [["auto", "automatic"], ["2048", "2,048 tokens"], ["1024", "1,024 tokens"], ["512", "512 tokens"]],
 };
 const SWITCHES = new Set(["images", "service", "draft_mtp", "draft_lookup", "ngram_warm", "image_fetch"]);
-const NUMBERS = new Set(["port", "loop_escalate", "stop_grace", "image_max_mb", "image_cache_mb", "image_max_tokens"]);
+const NUMBERS = new Set(["port", "loop_escalate", "stop_grace", "image_max_mb", "image_cache_mb", "image_max_tokens", "responses_mb"]);
 const WIDE = new Set(["conversations_folder", "alias", "model", "ngram_file", "projector_file", "extra_args"]);
 const LABEL = {variant: "Model file", gpus: "Cards", context: "Context", ngram: "N-gram table", images: "Images", reasoning: "Default reasoning",
+               slots: "At once on each card", balance: "When one reads and others write", prompt_order: "When several prompts wait",
                conversations_ram: "Parked in memory", conversations_disk: "Parked on the drive", conversations_folder: "Folder on the drive",
+               responses_mb: "Kept for apps to continue",
                host: "Open to the network", port: "Port", api_key: "API key", service: "Start with the computer",
                draft_mtp: "MTP drafting", draft_lookup: "N-gram drafting", loop_guard: "Loop guard", loop_escalate: "End a loop after",
                batch: "Prompt tokens per step", alias: "Model name for apps", stop_grace: "Time to finish at a stop", ngram_warm: "Load the n-gram table at start",
                image_fetch: "Fetch images from addresses", image_max_mb: "Largest image file", image_cache_mb: "Memory for recent images",
                image_max_tokens: "Most tokens per image", image_threads: "Threads for images",
                model: "Where the model is", ngram_file: "Where the n-gram table is", projector_file: "Where the image projector is", extra_args: "Extra server options"};
-const UNIT = {loop_escalate: "tokens", stop_grace: "s", image_max_mb: "MB", image_cache_mb: "MB", image_max_tokens: "tokens"};
+const UNIT = {loop_escalate: "tokens", stop_grace: "s", image_max_mb: "MB", image_cache_mb: "MB", image_max_tokens: "tokens", responses_mb: "MB"};
 const TIP = {
   variant: "Which model file the engine runs: ISTA, the original, or Swift, UkisAI's fine-tune that reasons for fewer tokens. Swift is downloaded (15.5 GB) the first time.",
   gpus: "Which cards serve requests. Each card holds the whole model, so the cards add up. A card is added or taken off while the others keep serving.",
@@ -52,9 +57,13 @@ const TIP = {
   ngram: "Where the 41 GB n-gram table is read from. In memory is fastest; from the drive saves the memory. Answers are the same.",
   images: "Lets requests include PNG, JPEG and WebP pictures. The first time, the 0.9 GB image projector is downloaded.",
   reasoning: "How much the model reasons before answering, when a request doesn't say.",
+  slots: "How many conversations a card serves at the same time. With more than one nobody waits for a free card, but each conversation is slower while others run. Each has the whole context, so a long context may not fit several times.",
+  balance: "With several at once: how much of the card's time the writing conversations keep while another one's prompt is read.",
+  prompt_order: "With several at once. Take turns: a part of each in turn, so every prompt moves on and all finish late. Shortest first: the prompt with the least left goes next, so a short question waits a few seconds and a long one waits for it. In order: one after the other, so a later prompt waits for all the earlier ones. Answers being written go on in every case, and no answer changes.",
   conversations_ram: "Memory for conversations set aside between turns. Automatic uses half of what is free; 0 turns it off.",
   conversations_disk: "Drive space for conversations that no longer fit in memory. These also survive a restart. 0 is off.",
   conversations_folder: "Where conversations on the drive are kept. An SSD is best.",
+  responses_mb: "Apps that use OpenAI's Responses API can continue a conversation by naming the last response instead of sending everything again. Those responses are kept in this much memory, the oldest given up first, and never on the drive. 0 keeps none.",
   host: "Off: only this computer can use the server. On: every device on your network can, at this computer's address.",
   port: "The port the server and this page use.",
   service: "Starts the server whenever the computer starts.",
@@ -78,7 +87,7 @@ const TIP = {
   api_key: "A password that apps and this page must give. Changing it takes effect at once.",
 };
 const GROUPS = [["Model and engine", ["variant", "gpus", "context", "ngram", "images", "reasoning"]],
-                ["Conversations", ["conversations_ram", "conversations_disk", "conversations_folder"]],
+                ["Conversations", ["slots", "balance", "prompt_order", "conversations_ram", "conversations_disk", "conversations_folder", "responses_mb"]],
                 ["Access", ["host", "port", "api_key", "service"]]];
 const MORE = [["Drafting and loops", ["draft_mtp", "draft_lookup", "loop_guard", "loop_escalate"]],
               ["Prompts and the server", ["batch", "alias", "stop_grace", "ngram_warm"]],
@@ -109,6 +118,8 @@ async function loadAdvanced() {
       <pre class="log" id="log"></pre></div>
     <div class="applybar box" id="applybar" hidden><span id="apply-what"></span><span><button class="btn" id="discard">Discard</button> <button class="btn primary" id="apply">Apply</button></span></div>`;
   for (const k of Object.keys(LABEL)) if ($(`set-${k}`)) bind(k);
+  $("set-slots").addEventListener("change", slotRows);
+  slotRows();
   $("more").addEventListener("toggle", () => localStorage.setItem("neo.more", $("more").open ? "1" : "0"));
   $("discard").addEventListener("click", loadAdvanced);
   $("log-n").addEventListener("change", () => loadLog(true));
@@ -150,6 +161,16 @@ function row(k) {
   } else if (k === "api_key") ctl = `<span><span class="muted" id="key-state">${v ? "set" : "none"}</span> <button class="btn" id="set-api_key" type="button">${v ? "Change" : "Set"}</button></span>`;
   else ctl = `<span><input type="${NUMBERS.has(k) ? "number" : "text"}" id="set-${k}" value="${esc(v)}" ${k === "conversations_folder" ? 'placeholder=".neo/conversations"' : ""}${k === "extra_args" ? 'placeholder="none"' : ""} style="width:${WIDE.has(k) ? 220 : 110}px;min-width:0">${UNIT[k] ? ` <span class="muted small">${UNIT[k]}</span>` : ""}</span>`;
   return `<div class="setting" id="row-${k}"><span class="name">${esc(LABEL[k])} ${info(TIP[k])} <span class="tag${live ? " live" : ""}" hidden>${live ? "applies now" : "restart"}</span></span>${ctl}</div>`;
+}
+
+// balance and prompt order say who waits when a card serves several conversations: with one at a time they do nothing
+function slotRows() {
+  const one = value("slots") === "1";
+  for (const k of ["balance", "prompt_order"]) {
+    $(`row-${k}`).style.opacity = one ? 0.45 : "";
+    $(`set-${k}`).disabled = one;
+    $(`row-${k}`).title = one ? "Only with two or more at once on each card" : "";
+  }
 }
 
 function value(k) {

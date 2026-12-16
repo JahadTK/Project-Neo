@@ -3,6 +3,7 @@ import base64
 import glob
 import json
 import os
+import re
 import shlex
 import signal
 import struct
@@ -149,8 +150,11 @@ def command(c, e):
     script = MULTI_SCRIPT
     cmd = [engine.python(), "-B", os.path.join(conf.ROOT, "server", script), models.engine_path(c), "--host", c["host"], "--port", c["port"],
            "--ctx", c["context"], "--reasoning-effort", c["reasoning"], "--lib", e["path"], *shlex.split(c["extra_args"])]
-    cmd += ["--loop-guard", c["loop_guard"], "--loop-escalate", c["loop_escalate"], "--alias", c["alias"], "--stop-grace", c["stop_grace"]]
+    cmd += ["--loop-guard", c["loop_guard"], "--loop-escalate", c["loop_escalate"], "--alias", c["alias"], "--stop-grace", c["stop_grace"],
+            "--responses-mb", c["responses_mb"]]
     cmd += ["--no-mtp"] * (c["draft_mtp"] == "off") + ["--no-lookup"] * (c["draft_lookup"] == "off")
+    if c["slots"] != "1":
+        cmd += ["--slots", c["slots"], "--balance", c["balance"], "--prompt-order", c["prompt_order"]]
     if c["batch"] != "auto":
         cmd += ["--batch", c["batch"]]
     if conf.open_without_key(c):  # the user's choice; start and status say so
@@ -161,14 +165,9 @@ def command(c, e):
     env = dict(os.environ)
     env.pop("PYTHONPATH", None)
     env.pop("PYTHONHOME", None)
-    # the engine picks each card itself (solo_open_dev) by the number nvidia-smi shows, so every card stays visible: a
+    # the engine picks each card itself (neo_open_dev) by the number nvidia-smi shows, so every card stays visible: a
     # card added later must be one the process can see, and a list such as 1,2 must not be renumbered to 0,1
     env.pop("CUDA_VISIBLE_DEVICES", None)
-    # an old SOLO_X of the user's (their names before 0.8.0, honoured in 0.8 and 0.9) counts as NEO_X, so the defaults below
-    # do not override it; the server notes it in its log
-    for k, v in list(env.items()):
-        if k.startswith("SOLO_"):
-            env.setdefault("NEO_" + k[5:], v)
     env.update(CUDA_DEVICE_ORDER="PCI_BUS_ID", PYTHONUNBUFFERED="1", PYTHONUTF8="1", NEO_GPUS=",".join(str(g) for g in cards))
     env.setdefault("NEO_DRAFT_SET", os.path.join(conf.ROOT, "engine/data", models.variant_of(c).draft_set))
     env.setdefault("NEO_DRAFT_VOCAB", "65536")
@@ -333,6 +332,23 @@ def explain(log):
     return "The whole log: ./neo logs. If this looks like a bug, open a GitHub issue with it and the output of ./neo doctor."
 
 
+def stop_seconds():
+    """The longest a server may take to end: the answers' grace, cutting them off, and writing the conversations to the drive
+    (tens of GB of them in memory take minutes)."""
+    return int(float((conf.load(quiet=True) or {}).get("stop_grace") or 8)) + 20 + 240
+
+
+def service_patience():
+    """The service's unit, if there is one, gets the same time: those written before 0.10.0 had 20 seconds, after which systemd
+    killed the server in the middle of storing."""
+    path = os.path.expanduser(f"~/.config/systemd/user/{UNIT}")
+    old = S.read(path)
+    new = re.sub(r"(?m)^TimeoutStopSec=.*$", f"TimeoutStopSec={stop_seconds() + 10}", old)
+    if old and new != old:
+        conf.write_atomic(path, new, 0o644)
+        S.run(["systemctl", "--user", "daemon-reload"])
+
+
 def stop(quiet=False):
     say = (lambda s: None) if quiet else ui.say
     ws = workers()
@@ -345,12 +361,13 @@ def stop(quiet=False):
             say("The server is not running.")
         return False
     if service_active() and any(str(w["pid"]) == S.run(["systemctl", "--user", "show", "-p", "MainPID", "--value", UNIT])[1].strip() for w in ws):
+        service_patience()
         S.run(["systemctl", "--user", "stop", "--no-block", UNIT])
     else:
         for w in ws:
             os.kill(w["pid"], signal.SIGTERM)
     say("Stopping; an answer in progress gets a few seconds to finish.")
-    for sig, seconds in ((None, 90), (signal.SIGKILL, 10)):
+    for sig, seconds in ((None, stop_seconds()), (signal.SIGKILL, 10)):
         left = [w for w in ws if alive(w)]
         for w in left if sig else []:
             os.kill(w["pid"], sig)
@@ -475,7 +492,7 @@ Description=Project Neo
 ExecStart="{q}" start --foreground
 Restart=on-failure
 RestartSec=20
-TimeoutStopSec=20
+TimeoutStopSec={stop_seconds() + 10}
 
 [Install]
 WantedBy=default.target

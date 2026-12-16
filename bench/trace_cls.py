@@ -22,7 +22,7 @@ busy = sum(x[1] for x in rows)
 ag = collections.defaultdict(lambda: [0, 0.0])
 det = len(sys.argv) > 2
 for s, d, n, gx, gy, gz, bx in rows:
-    n = re.sub(r"\(.*", "", n).replace("void ", "").replace("solo::", "").replace("_GLOBAL__N__", "")
+    n = re.sub(r"\(.*", "", n).replace("void ", "").replace("neo::", "").replace("_GLOBAL__N__", "")
     n = re.sub(r"^.*::", "", n) if "<" not in n else n
     if n.startswith("[CUDA"): key = n
     else: key = f"{n} g{gx}x{gy if det else ''}x{gz} b{bx}"

@@ -18,9 +18,8 @@ Apache 2.0), a fine-tune of the same model trained to think for fewer tokens; it
 with the same n-gram table, so switching downloads only its 15.5 GB of weights
 ([how the two compare](https://github.com/JahadTK/Project-Neo/wiki/Performance#swift-against-ista)).
 
-Since 0.8.0 the environment switches are called `NEO_*`, the engine library `libneo.so` and the server
-`server/neo_server.py`. The earlier names (`SOLO_*`, `libsolo_api.so`, `solo_cli`, `solo_server.py`) still work in 0.8 and
-0.9, with a note in the log
+The names from before 0.8.0 (`SOLO_*`, `libsolo_api.so`, `solo_cli`, `solo_server.py`) are gone in 0.10.0; a `SOLO_*` switch
+that is still set is noted in the log and ignored
 ([the names](https://github.com/JahadTK/Project-Neo/wiki/Configuration#the-names-since-080)).
 
 The [wiki](https://github.com/JahadTK/Project-Neo/wiki) has the long-form documentation; this page is the short version.
@@ -31,8 +30,16 @@ The [wiki](https://github.com/JahadTK/Project-Neo/wiki) has the long-form docume
 and the cards add up: three conversations at once decode at 108.6 tokens/s each on three cards, 325.0 tokens/s summed,
 against 108.4 on one (300-token answers, prompt reading left out of both). There is no limit in the server; use as many
 cards as the computer has. A conversation parked on a card that is busy is handed to a free card in milliseconds and
-continues there with the same answer and nothing read again. Cards can be added and taken off while the server runs.
+continues there with the same answer and nothing read again. Agents that share a system prompt and tools no longer wait for each
+other while a card is free (0.10.0). Cards can be added and taken off while the server runs.
 [Several cards](https://github.com/JahadTK/Project-Neo/wiki/Several-Cards)
+
+**Several conversations at once on one card.** Off by default; `./neo config slots 2` (up to 4) lets a card serve several
+conversations side by side instead of one after the other. They share its speed, and a long prompt that comes in does not stop
+the answers being written: the card moves between the two many times a second, and a setting says who goes first. An answer is the
+same, to the last bit, whatever runs next to it. Of two that write together, one gets about 70% and the other about 50% of its
+speed alone; the card as a whole does about 20% more. It suits several people on one card; coding agents gain little.
+[Several conversations](https://github.com/JahadTK/Project-Neo/wiki/Several-Conversations)
 
 **Long conversations, and several of them.** The context can be 64K, 128K, 256K, 512K, 768K or 1M tokens (the model's own
 limit); older parts of the conversation stay in system memory. A conversation that is set aside for another one is continued later without reading
@@ -51,8 +58,9 @@ on the CPU, so every card keeps its VRAM for the text model, and an image is enc
 requests and a timeline, and the settings; with a small helper you install, also power limits, clocks and fan curves.
 [Web page](https://github.com/JahadTK/Project-Neo/wiki/Web-Page)
 
-**APIs.** OpenAI's chat completions and completions at `http://127.0.0.1:8094/v1`, and Anthropic's Messages API at the
-same address (`base_url` without `/v1`), streamed and not. Among them, since 0.7.0:
+**APIs.** OpenAI's chat completions, completions and Responses API (which Codex CLI uses) at `http://127.0.0.1:8094/v1`, and
+Anthropic's Messages API (which Claude Code uses) at the same address (`base_url` without `/v1`), streamed and not.
+[Setting up Claude Code, Codex CLI and the SDKs](https://github.com/JahadTK/Project-Neo/wiki/Setting-Up-Tools). Among them:
 
 - **constrained output:** `response_format` with `json_object`, `json_schema`, `regex` or `grammar`, and strict tools
   whose arguments follow their schema. For JSON the schema is also shown to the model in one line at the end of the
@@ -63,7 +71,8 @@ same address (`base_url` without `/v1`), streamed and not. Among them, since 0.7
 [API](https://github.com/JahadTK/Project-Neo/wiki/API)
 
 **Agents and tools.** Tool calls work as with OpenAI (`tools` in, `tool_calls` out, streamed or not, several in one answer)
-and as with Anthropic (`tool_use` and `tool_result`). Reasoning comes back as `reasoning_content` or a `thinking` block.
+and as with Anthropic (`tool_use` and `tool_result`). Reasoning comes back as `reasoning_content` or a `thinking` block;
+on the Messages API the model reasons only if the request has a `thinking` field.
 Control tokens inside a message, a file or a tool result are read as ordinary text, so they cannot end a message or pose
 as another one. While a long prompt is read, a stream sends a sign of life every 10 seconds so clients do not time out.
 [API](https://github.com/JahadTK/Project-Neo/wiki/API), [Loop guard](https://github.com/JahadTK/Project-Neo/wiki/Loop-Guard)
@@ -125,6 +134,7 @@ of downloading it. Every push runs the tests that need no card on GitHub (`.gith
 | `./neo test` | a quick test of the running server, with a tool call |
 | `./neo logs` | the server's log (`-f` follows it) |
 | `./neo config` | shows the settings; `./neo config context 768K` changes one; `./neo restart` applies it |
+| `./neo config slots 2` | up to that many conversations at once on each card (1 to 4; 1 is the default) |
 | `./neo config images on` | image input: finds or downloads the 0.9 GB image projector, after asking; `off` turns it off again |
 | `./neo config variant swift` | the other model file (`ista` or `swift`): found if it is already here, otherwise only its 15.5 GB are downloaded, after asking; the n-gram table stays |
 | `./neo setup` | asks the questions again, for example to change the card or the models folder |
@@ -148,13 +158,15 @@ it fails, the installed version stays and is started again. Models and settings 
 back to the version before. Project Neo never looks for updates by itself; "Check for updates" on the web page's Advanced tab
 asks GitHub when you click it, and shows the release notes and the command if there is a newer version.
 
+- **To 0.10.0:** conversations stored by 0.9.0 are continued. Rename any switch you set by hand under an old `SOLO_*` name to
+  `NEO_*`; the old names are no longer read. A program that uses the Messages API and wants the model to reason must now ask for
+  it (`"thinking": {"type": "adaptive"}`).
 - **To 0.9.0:** nothing to do. Conversations stored on the drive by 0.8.0 are continued; 0.9.0 also fixes a fault that could
   make a restored conversation go on slightly differently after a restart, and a 1M context starts again (0.8.0 stopped with
   "not enough VRAM").
 - **To 0.8.0:** conversations stored on the drive by 0.7.0 are read again when they come back, not continued: 0.8.0's
   drafting windows of 9 to 16 tokens change their stored state. From 0.8.0 on the engine checks its own arithmetic at
-  load, so this is decided by measurement, not by a number. Switches set by hand under their old `SOLO_*` names keep
-  working until 0.10.0.
+  load, so this is decided by measurement, not by a number.
 - **To 0.7.0:** conversations stored on the drive by 0.6.2 are not continued, because 0.7.0's arithmetic changes their
   stored state; when one comes back it is read again. The old files are ignored and are the first to go when space is
   needed.
@@ -186,6 +198,13 @@ rates. Writing and reading are measured apart: neither is in the other's figures
 | reading a fresh 60K-token prompt | 1051 / 1051 | 1050 / 2099 | 1045 / 3135 (2.98x) |
 
 ![Writing and prompt reading on one, two and three cards: the rate of each conversation or prompt, and the sum](docs/images/neo-unity-scaling.png)
+
+Several conversations on one card (`slots`, 0.10.0; development builds), all together, 64K context, short prompts / at 14K to 18K tokens
+of context. 0.10.0 changes nothing for one conversation at a time, so the tables above were not taken again.
+
+| conversations writing at once | 1 | 2 | 3 | 4 |
+| --- | ---: | ---: | ---: | ---: |
+| tokens per second, summed | 129 / 108 | 140 / 120 | 148 / 130 | 148 / 131 |
 
 0.9.0 reads prompts with new kernels that issue fewer instructions for the same arithmetic. They change no result by a
 single bit, so there was no quality to trade, and each has a switch back to 0.8.0's kernel. Writing uses none of them and is as

@@ -47,7 +47,7 @@ with open(out, "a") as f:
         text = open(path, errors="replace").read()[:7000]
         rel = os.path.relpath(path, src)
         prompt = f"{task}\n\nFile `{rel}`:\n\n```\n{text}\n```"
-        body = {"model": "solo", "messages": [{"role": "user", "content": prompt}], "max_tokens": 3000,
+        body = {"model": "neo", "messages": [{"role": "user", "content": prompt}], "max_tokens": 3000,
                 "return_token_ids": True}
         req = urllib.request.Request(url + "/v1/chat/completions", json.dumps(body).encode(),
                                      {"Content-Type": "application/json"})

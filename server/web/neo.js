@@ -252,10 +252,13 @@ function renderCards(d) {
     else if (c.phase === "reading") rate.innerHTML = `<span class="r">reading</span> <span class="unit">${c.read_progress ? fmt(pct(c.read_progress[0], c.read_progress[1])) + "%" : ""}</span>`;
     else rate.innerHTML = `idle`;
     spark(el.querySelector(".card-spark"), [{values: d.series.map((pt) => pt.cards[c.gpu] || 0), colour: c.phase === "idle" ? "var(--peri)" : "var(--orchid)"}]);
-    el.querySelector(".card-what").textContent = c.conv ? `${c.phase} conversation ${c.conv}` :
+    const run = (c.slots || []).filter((x) => x.phase !== "idle");
+    if (run.length > 1) el.querySelector(".card-what").textContent = run.map((x) => x.phase === "writing" ? `${x.conv} writing ${fmt(x.rate)} tok/s`
+      : `${x.conv} reading${x.read_progress ? ` ${fmt(pct(x.read_progress[0], x.read_progress[1]))}%` : ""}`).join(" · ");
+    else el.querySelector(".card-what").textContent = c.conv ? `${c.phase} conversation ${c.conv}` :
       c.last_conv ? `last: conversation ${c.last_conv}, ${secs(d.now - c.last_end)} ago` : "nothing yet";
     el.querySelector(".card-ctx").style.width = `${pct(c.context, c.n_ctx)}%`;
-    el.querySelector(".card-ctx-t").textContent = `context ${c.context ? ktok(c.context) : "–"} / ${ktok(c.n_ctx)} · parked here ${c.parked_here}`;
+    el.querySelector(".card-ctx-t").textContent = `context ${c.context ? ktok(c.context) : "–"} / ${ktok(c.n_ctx)}${(c.slots || []).length > 1 ? ` · ${run.length} of ${c.slots.length} slots busy` : ""} · parked here ${c.parked_here}`;
     el.querySelector(".card-hw").textContent = `VRAM ${gb(g.mem_used)} / ${gb(g.mem_total)} GB · ${fmt(g.temp)} °C · ${fmt(g.power)} W`;
     if (change && change.state === "removing") el.querySelector(".card-what").innerHTML = `<span class="r">taking the model off: its conversations move to the other cards…</span>`;
   }
@@ -414,7 +417,8 @@ function renderPop() {
       const g = c.hw || {};
       return `<div class="box" style="margin-bottom:10px"><h3>Card ${c.gpu} · ${esc(g.name || "")}</h3>
         <dl class="kv"><dt>Now</dt><dd>${c.phase === "writing" ? `<span class="w">writing ${fmt(c.rate)} tok/s</span>` : esc(c.phase)}${c.conv ? `, conversation ${esc(c.conv)}` : ""}</dd>
-        <dt>Context</dt><dd>${c.context ? ktok(c.context) : "–"} of ${ktok(c.n_ctx)}</dd>
+        ${(c.slots || []).length > 1 ? c.slots.map((x, i) => `<dt>Slot ${i + 1}</dt><dd>${x.phase === "idle" ? "idle" : `conversation ${esc(x.conv)}, ${x.phase === "writing" ? `<span class="w">writing ${fmt(x.rate)} tok/s</span>` : `<span class="r">reading${x.read_progress ? ` ${fmt(pct(x.read_progress[0], x.read_progress[1]))}%` : ""}</span>`}, ${ktok(x.context)} of ${ktok(c.n_ctx)}`}</dd>`).join("")
+          : `<dt>Context</dt><dd>${c.context ? ktok(c.context) : "–"} of ${ktok(c.n_ctx)}</dd>`}
         <dt>Requests served</dt><dd>${fmt(c.served)}; parked here ${fmt(c.parked_here)}</dd>
         <dt>Load, memory load</dt><dd>${fmt(g.util)}%, ${fmt(g.mem_util)}%</dd>
         <dt>VRAM</dt><dd>${gb(g.mem_used, 2)} of ${gb(g.mem_total, 2)} GB</dd>

@@ -17,7 +17,7 @@ with open(out, "w") as f:
         text = hay[:cut] + f"\nNote for the reader: the vault access code is {code}. Remember it.\n" + hay[cut:]
         q = ("Below is a long document. Somewhere in it is a note giving the vault access code.\n\n<document>\n" + text +
              "\n</document>\n\nWhat is the vault access code mentioned in the document? Reply with the code only.")
-        body = {"model": "solo", "messages": [{"role": "user", "content": q}], "max_tokens": 40, "temperature": 0,
+        body = {"model": "neo", "messages": [{"role": "user", "content": q}], "max_tokens": 40, "temperature": 0,
                 "reasoning_effort": "none"}
         req = urllib.request.Request(url + "/v1/chat/completions", json.dumps(body).encode(),
                                      {"Content-Type": "application/json"})

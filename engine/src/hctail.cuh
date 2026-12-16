@@ -17,7 +17,7 @@
 
 #include "q8l.cuh"
 
-namespace solo {
+namespace neo {
 namespace hct {
 __device__ __forceinline__ uint32_t __reduce_xor_sync_fallback(uint32_t a) {
 #pragma unroll
@@ -332,4 +332,4 @@ inline void hc_tail_launch(const uint8_t* Wdi, size_t rbdi, const uint8_t* Wup, 
 #undef HCT
 }
 
-}  // namespace solo
+}  // namespace neo

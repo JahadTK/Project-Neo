@@ -7,7 +7,7 @@
 #include "gemmn.cuh"
 #include "gemms.cuh"
 
-namespace solo {
+namespace neo {
 bool gemm_small_ok(const DW& W) {
     const int t = W.type;
     return (W.K == 2048 || W.K == 512) && W.M % 256 == 0 &&
@@ -32,4 +32,4 @@ void gemm_small_launch(const DW& W, const __half* xh, const float* xsinv, const 
     }
 #undef GS_CASE
 }
-}  // namespace solo
+}  // namespace neo

@@ -2,7 +2,7 @@
 #pragma once
 #include <cuda_runtime.h>
 
-namespace solo {
+namespace neo {
 namespace {
 // exclusive scan of one int per thread over the block (1024 threads); returns the total in *tot
 __device__ int bscan(int v, int* tot) {
@@ -34,4 +34,4 @@ __device__ int bscan(int v, int* tot) {
 }
 
 }  // namespace
-}  // namespace solo
+}  // namespace neo

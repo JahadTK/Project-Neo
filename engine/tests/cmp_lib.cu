@@ -11,6 +11,12 @@
 #include <string>
 #include <vector>
 
+// a function of the library: neo_NAME, or solo_NAME in libraries before 0.10.0
+static void* sym(void* L, const char* name) {
+    void* f = dlsym(L, (std::string("neo_") + name).c_str());
+    return f ? f : dlsym(L, (std::string("solo_") + name).c_str());
+}
+
 int main(int argc, char** argv) {
     if (argc < 3) { fprintf(stderr, "usage: cmp_lib MODEL LIB [--tokens N] [--gen N] [--card N]\n"); return 2; }
     const char* model = argv[1];
@@ -27,13 +33,13 @@ int main(int argc, char** argv) {
     setenv("NEO_KV_STREAM", "1", 0);
     void* L = dlopen(lib, RTLD_NOW);
     if (!L) { fprintf(stderr, "cannot load %s: %s\n", lib, dlerror()); return 2; }
-    auto open_ = (void*(*)(const char*, int, int, int, int))dlsym(L, "solo_open");
-    auto set_dev = (void(*)(void*))dlsym(L, "solo_set_device");
-    auto request = (void(*)(void*, const int*, int, int, const int*, int))dlsym(L, "solo_request");
-    auto prefill = (int(*)(void*, const int*, int, float, int, float, float, unsigned long long, int*))dlsym(L, "solo_prefill");
-    auto step = (int(*)(void*, int*, int))dlsym(L, "solo_step");
-    auto close_ = (void(*)(void*))dlsym(L, "solo_close");
-    auto err = (const char*(*)())dlsym(L, "solo_open_error");
+    auto open_ = (void*(*)(const char*, int, int, int, int))sym(L, "open");
+    auto set_dev = (void(*)(void*))sym(L, "set_device");
+    auto request = (void(*)(void*, const int*, int, int, const int*, int))sym(L, "request");
+    auto prefill = (int(*)(void*, const int*, int, float, int, float, float, unsigned long long, int*))sym(L, "prefill");
+    auto step = (int(*)(void*, int*, int))sym(L, "step");
+    auto close_ = (void(*)(void*))sym(L, "close");
+    auto err = (const char*(*)())sym(L, "open_error");
     void* h = open_(model, 65536, 0, 1, 1);
     if (!h) { fprintf(stderr, "open failed: %s\n", err()); return 1; }
     if (set_dev) set_dev(h);

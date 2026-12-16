@@ -2,7 +2,8 @@
 # .github/ci/run.sh STEP: the tests that need no card, as GitHub runs them (.github/workflows/tests.yml); also by hand, from
 # the top of a clone:
 #   python     the server's packages as ./neo setup installs them (pinned pip, hashed requirements), then the tests of
-#              setup, the pool, tool calls, images (offline), the Anthropic API, the update check and the NEO_* names
+#              setup, the pool, tool calls, images (offline), the Anthropic and Responses APIs, the update check, how the server
+#              ends and the NEO_* names
 #   pin        setup/engine.json belongs to this source (the release file was made from this very code)
 #   constrain  the CPU-only constraint library (engine, NEO_CPU_ONLY) and test_constrain.py on the real tokenizer
 #   engine     the toolchain of setup/toolchain-linux-64.lock and the release engine built with it (no card needed)
@@ -46,7 +47,10 @@ python)
   run tool_calls "$VPY" -B server/tests/test_tool_calls.py
   run images "$VPY" -B server/tests/test_images.py
   run anthropic "$VPY" -B server/tests/test_anthropic.py
+  run responses "$VPY" -B server/tests/test_responses.py
   run updates "$VPY" -B server/tests/test_updates.py
+  run stop "$VPY" -B server/tests/test_stop.py
+  run http "$VPY" -B server/tests/test_http.py
   run env_names "$VPY" -B server/tests/test_env_names.py
   ;;
 pin)
@@ -86,7 +90,7 @@ P
   run "no local paths" bash -c "! strings -a '$L' | grep -E '/home/|/root/|/run/media|/mnt/|/github/|/runner/' | head -3 | grep ."
   run "loads, with the server's functions" "$PY" -I -B - "$L" <<'P'
 import ctypes, os, re, sys
-calls = sorted(set(re.findall(r"\bL\.(solo_\w+)\.argtypes", open("server/neo_server.py").read())))
+calls = sorted(set(re.findall(r"\bL\.(neo_\w+)\.argtypes", open("server/neo_server.py").read())))
 try:
     L = ctypes.CDLL(sys.argv[1])  # no card is needed to load it; libcuda is opened only when a model is
 except OSError as e:
@@ -102,7 +106,7 @@ P
   run "runs on glibc 2.17 and newer" test "$(printf '%s\nGLIBC_2.17\n' "$G" | sort -V | tail -1)" = GLIBC_2.17
   ;;
 *)
-  sed -n '2,12p' "$0"; exit 2 ;;
+  sed -n '2,10p' "$0"; exit 2 ;;
 esac
 if [ ${#FAILED[@]} -gt 0 ]; then echo "failed: ${FAILED[*]}"; exit 1; fi
 echo "all passed"

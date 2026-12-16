@@ -19,7 +19,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace solo {
+namespace neo {
 
 // What the generator sees of a constraint.
 struct TokenConstraint {
@@ -144,4 +144,4 @@ private:
     void fill(int c, uint32_t* bits);
 };
 
-}  // namespace solo
+}  // namespace neo

@@ -17,7 +17,7 @@
 
 #include <cuda_fp16.h>
 
-namespace solo {
+namespace neo {
 namespace {
 
 constexpr int HD = 256, SC = 256, RB = HD / 32 * 34;  // bytes of a cache row: 8 blocks of an fp16 scale and 32 int8
@@ -255,4 +255,4 @@ void qsa_attend_c(const float* q, const KVView& kv, float* part, const int* dpos
     CK(cudaGetLastError());
 }
 
-}  // namespace solo
+}  // namespace neo

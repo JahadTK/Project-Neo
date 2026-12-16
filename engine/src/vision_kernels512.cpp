@@ -9,7 +9,7 @@
 #include <vector>
 #include <cstddef>
 
-namespace solo {
+namespace neo {
 namespace vision {
 
 namespace tiled512 {
@@ -36,4 +36,4 @@ void gemm_avx512(const float* W, const float* X, float* Y, int M, int K, int T, 
 void attention_avx512(const float* q, const float* k, const float* v, float* out, int N, int HD, int nq) { tiled512::attention(q, k, v, out, N, HD, nq); }
 
 }  // namespace vision
-}  // namespace solo
+}  // namespace neo

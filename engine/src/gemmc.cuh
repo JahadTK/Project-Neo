@@ -15,7 +15,7 @@
 // order as k_gemmL (bit-identical outputs).
 #pragma once
 
-namespace solo {
+namespace neo {
 
 template <int T> __host__ __device__ constexpr bool gc_dense() { return ls_type<T>() || T == T_Q8L; }
 
@@ -578,4 +578,4 @@ __global__ void __launch_bounds__(256, 1) k_gemmC(const uint8_t* __restrict__ W,
     }
 }
 
-}  // namespace solo
+}  // namespace neo

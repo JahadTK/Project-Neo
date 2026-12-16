@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-namespace solo {
+namespace neo {
 
 struct GGUFValue {
     uint32_t type = 0;              // gguf value type
@@ -60,4 +60,4 @@ private:
     void open_one(const std::string& path, int idx);
 };
 
-}  // namespace solo
+}  // namespace neo

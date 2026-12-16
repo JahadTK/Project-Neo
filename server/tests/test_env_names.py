@@ -3,8 +3,8 @@
 1. The engine's fingerprint (engine/src/api.cpp) lists every NEO_* setting of the engine, but none of setup's or the
    server's own (the model's path, the API key, ...): its not_engine list must hold every NEO_* name the code outside the
    engine uses, and no name the engine reads.
-2. serving.env_compat: an old SOLO_X becomes NEO_X and is removed, the new name wins when both are set, one note each.
-3. Nothing outside the compatibility code still reads or sets an old SOLO_* name.
+2. serving.old_names: one note for each old SOLO_X that is still set, and nothing is changed.
+3. The old names are gone from the code, but for that note and what recognises a server of an earlier version.
 
     python3 server/tests/test_env_names.py
 """
@@ -68,30 +68,27 @@ class Names(unittest.TestCase):
         self.assertEqual(both, [], "engine settings on the not_engine list: the fingerprint would miss them")
         self.assertIn('"KEY", "TOKEN", "SECRET", "PASS"', api)
 
-    def test_compat(self):
-        env = {"SOLO_PARK_GB": "4", "SOLO_KV_STREAM": "0", "NEO_KV_STREAM": "1", "SOLO_NGRAM": "ssd", "NEO_NGRAM": "ssd",
-               "SOLO_": "x", "OTHER": "y"}
-        notes = []
-        found = serving.env_compat(env, notes.append)
-        self.assertEqual(found, ["SOLO_KV_STREAM", "SOLO_NGRAM", "SOLO_PARK_GB"])
-        self.assertEqual(env, {"NEO_PARK_GB": "4", "NEO_KV_STREAM": "1", "NEO_NGRAM": "ssd", "SOLO_": "x", "OTHER": "y"})
-        self.assertEqual(len(notes), 3)
-        self.assertIn("SOLO_PARK_GB is now called NEO_PARK_GB; the old name works until 0.10.0", notes[2])
-        self.assertIn("different values", notes[0])  # KV_STREAM: 0 against 1
-        self.assertNotIn("different", notes[1])       # NGRAM: the same value
-        self.assertEqual(serving.env_compat(env, notes.append), [])  # once
+    def test_old_names(self):
+        env = {"SOLO_PARK_GB": "4", "NEO_KV_STREAM": "1", "SOLO_NGRAM": "ssd", "SOLO_": "x", "OTHER": "y"}
+        before, notes = dict(env), []
+        self.assertEqual(serving.old_names(env, notes.append), ["SOLO_NGRAM", "SOLO_PARK_GB"])
+        self.assertEqual(env, before)
+        self.assertEqual(notes[1], "neo: SOLO_PARK_GB is set but not read any more; its name is NEO_PARK_GB")
+        self.assertEqual(serving.old_names({"NEO_PARK_GB": "4"}, notes.append), [])
+        self.assertEqual(len(notes), 2)
 
-    def test_no_old_names(self):
-        allowed = {"engine/src/util.h", "engine/src/api.cpp", "engine/tools/neo_cli.cpp", "server/serving.py",
-                   "server/neo_server.py", "setup/neolib/proc.py", "server/tests/test_env_names.py", "server/run.sh",
-                   "server/run_unity.sh"}
+    def test_old_names_are_gone(self):
+        # serving.py: the note; proc.py and models.py: the script name of a running server of 0.7 or earlier, which an update
+        # must find and stop; cmp_lib.cu: the function names of earlier libraries, which it compares with this one
+        allowed = {"server/serving.py", "server/neo_server.py", "setup/neolib/proc.py", "setup/neolib/models.py",
+                   "engine/tests/cmp_lib.cu", "server/tests/test_env_names.py"}
         stale = []
         for p in walk("engine", "server", "setup", "release", ".github", "bench", "neo"):
             rel = os.path.relpath(p, ROOT).replace(os.sep, "/")
-            if rel in allowed:
+            if rel in allowed or rel.startswith(("bench/texts/", "bench/results")):
                 continue
             for i, line in enumerate(read(p).splitlines(), 1):
-                if re.search(r"\bSOLO_[A-Z]", line):
+                if re.search(r"solo", line, re.I):
                     stale.append(f"{rel}:{i}: {line.strip()[:100]}")
         self.assertEqual(stale, [])
 

@@ -10,7 +10,7 @@
 #include <random>
 #include <vector>
 
-using namespace solo;
+using namespace neo;
 
 static DW up(const GTensor& t) {
     uint8_t* d;

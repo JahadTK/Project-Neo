@@ -15,7 +15,7 @@
 #include <cstring>
 #include <vector>
 
-using namespace solo;
+using namespace neo;
 
 namespace {
 

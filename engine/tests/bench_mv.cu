@@ -8,7 +8,7 @@
 #include <map>
 #include <vector>
 
-using namespace solo;
+using namespace neo;
 
 int main(int argc, char** argv) {
     GGUF g(argv[1]);

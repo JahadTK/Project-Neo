@@ -5,7 +5,7 @@
 // crash, it returns wrong numbers. So each Model owns a Scratch, and the calling thread points at the model it serves.
 //
 // Thread-local is the right scope: a worker thread serves one card and one model at a time, and every entry point of the C
-// API (solo_prefill, solo_step, solo_force) calls solo_set_device first, which sets it. Loading is serialised (api.cpp),
+// API (neo_prefill, neo_step, neo_force) calls neo_set_device first, which sets it. Loading is serialised (api.cpp),
 // so a model being constructed is the only one on its thread.
 #pragma once
 #include "matvec.h"
@@ -14,7 +14,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-namespace solo {
+namespace neo {
 
 struct GTile;
 
@@ -57,4 +57,4 @@ void set_current_scratch(Scratch* s);
 // The same, for code that must have one: throws rather than dereference null.
 Scratch& scratch();
 
-}  // namespace solo
+}  // namespace neo

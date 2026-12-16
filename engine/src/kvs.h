@@ -11,7 +11,7 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 
-namespace solo {
+namespace neo {
 
 // K/V bytes of one block (4 tokens x 2 heads x 272) for K, and the same for V. In system memory a block is K then V.
 constexpr int KVS_HALF = 2176, KVS_BLOCK = 2 * KVS_HALF;
@@ -67,4 +67,4 @@ void kvs_forget(const KvsCache& c, int b0, cudaStream_t st);
 void kvs_drop(const KvsCache& c, int s1, int s0, cudaStream_t st);
 void kvs_gather(const KVView& kv, const int* list, const int* n, int nmax, cudaStream_t st);
 
-}  // namespace solo
+}  // namespace neo

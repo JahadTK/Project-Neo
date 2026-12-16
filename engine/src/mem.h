@@ -9,7 +9,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace solo {
+namespace neo {
 
 struct OutOfVram : std::runtime_error {
     using std::runtime_error::runtime_error;
@@ -31,4 +31,4 @@ void gpu_lend_end();
 void* gpu_tmp(size_t bytes);
 void gpu_tmp_free(void* p);
 
-}  // namespace solo
+}  // namespace neo

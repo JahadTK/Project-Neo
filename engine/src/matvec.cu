@@ -13,7 +13,7 @@
 #include <cstring>
 #include <vector>
 
-namespace solo {
+namespace neo {
 
 namespace {
 
@@ -1087,9 +1087,9 @@ void dequant_rows(const DW& W, int64_t r0, int64_t nr, float* out, cudaStream_t 
     CK(cudaGetLastError());
 }
 
-}  // namespace solo
+}  // namespace neo
 
-namespace solo {
+namespace neo {
 
 // y[slot*M + r] = W_{ids[slot]}[r] . x[slot / xdiv] for slot < nslots (expert rows through the routing table)
 void matvec_experts(const DW& W, const int* ids, int nslots, const float* x, int xdiv, float* y, cudaStream_t st) {
@@ -1099,9 +1099,9 @@ void matvec_experts(const DW& W, const int* ids, int nslots, const float* x, int
     CK(cudaGetLastError());
 }
 
-}  // namespace solo
+}  // namespace neo
 
-namespace solo {
+namespace neo {
 size_t matvec_vram() {
     const size_t a = (size_t)H2_MAXC * H2_MAXK * 2, b = (size_t)H2_MAXC * (H2_MAXK / 256 + H2_MAXK / 8) * 4;
     const size_t al = (size_t)LS_MAXC * H2_MAXK * 2, bl = (size_t)LS_MAXC * (H2_MAXK / 256 + H2_MAXK / 8) * 4;
@@ -1124,9 +1124,9 @@ void matvec_init() {
         CK(cudaMemset(s.cnt, 0, (size_t)CNT_N * 4));
     }
 }
-}  // namespace solo
+}  // namespace neo
 
-namespace solo {
+namespace neo {
 // W x into split-K partial sums: returns the part count P; part p of column c, row r at part[(p*ncols + c)*M + r]
 int matvec_partials(const DW& W, const float* x, int ncols, const float** part, cudaStream_t st) {
     if (W.K % 256) throw std::runtime_error("matvec: K must be a multiple of 256");
@@ -1136,9 +1136,9 @@ int matvec_partials(const DW& W, const float* x, int ncols, const float** part, 
     *part = scratch().part;
     return P;
 }
-}  // namespace solo
+}  // namespace neo
 
-namespace solo {
+namespace neo {
 namespace {
 template <int LT>
 void ls_pack_launch(const uint8_t* src, uint8_t* dst, int64_t K, int64_t M, cudaStream_t st) {
@@ -1214,4 +1214,4 @@ uint32_t ls_repack(uint32_t type, uint8_t* d, int64_t K, int64_t M, cudaStream_t
         throw std::runtime_error(fmt("ls_repack: %s rows differ after re-arrangement", qinfo(type).name));
     return lt;
 }
-}  // namespace solo
+}  // namespace neo

@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 
-namespace solo {
+namespace neo {
 
 struct SampleParams {
     float temp = 0.f;   // <= 0: greedy
@@ -47,4 +47,4 @@ constexpr int MASK_MAX_V = 1 << 18;
 int sample_row_masked(const float* logits, int row, int V, const SampleParams& sp, uint64_t seed, const uint32_t* mask,
                       int* out_tok, int* host_tok, cudaStream_t st);
 
-}  // namespace solo
+}  // namespace neo

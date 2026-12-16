@@ -8,7 +8,7 @@
 #include "gemml.cuh"
 #include "gemmc.cuh"
 
-namespace solo {
+namespace neo {
 template <int T>
 void launchC(const DW& W, const __half* xh, const float* xsinv, const float* xs16, const int* xrow, float* Y, int ldy,
              const int* yrow, const GTile* tiles, const int* ntiles, int max_tiles, int mode, cudaStream_t st, int ks,
@@ -32,4 +32,4 @@ void launchC(const DW& W, const __half* xh, const float* xsinv, const float* xs1
 GC_INST(T_Q8L);
 GC_INST(T_I3L);
 GC_INST(T_I3L8);
-}  // namespace solo
+}  // namespace neo

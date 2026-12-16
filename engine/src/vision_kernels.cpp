@@ -11,7 +11,7 @@
 #include <cstdlib>
 #include <vector>
 
-namespace solo {
+namespace neo {
 namespace vision {
 
 float dot_avx2(const float* r, const float* x, int K) {
@@ -90,4 +90,4 @@ void gemm_avx2(const float* W, const float* X, float* Y, int M, int K, int T, in
 void attention_avx2(const float* q, const float* k, const float* v, float* out, int N, int HD, int nq) { tiled::attention(q, k, v, out, N, HD, nq); }
 
 }  // namespace vision
-}  // namespace solo
+}  // namespace neo

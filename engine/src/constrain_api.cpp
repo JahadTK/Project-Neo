@@ -10,20 +10,20 @@
 #include <string>
 #include <vector>
 
-using namespace solo;
+using namespace neo;
 
-namespace solo {
-std::string g_open_err;  // why the last call that returns null did (solo_open, solo_vocab_new, the stores)
+namespace neo {
+std::string g_open_err;  // why the last call that returns null did (neo_open, neo_vocab_new, the stores)
 }
 
 extern "C" {
 
-// why the last solo_open returned null
-const char* solo_open_error() { return g_open_err.c_str(); }
+// why the last neo_open returned null
+const char* neo_open_error() { return g_open_err.c_str(); }
 
 // The vocabulary once per process: n tokens' bytes in blob, token i at [offs[i], offs[i + 1]); special[i] != 0 for control
 // tokens; n_vocab: the model's (ids from n on are never allowed)
-void* solo_vocab_new(const unsigned char* blob, const long* offs, int n, const unsigned char* special, int n_vocab) {
+void* neo_vocab_new(const unsigned char* blob, const long* offs, int n, const unsigned char* special, int n_vocab) {
     try {
         std::vector<std::string> t(n);
         std::vector<uint8_t> sp(special, special + n);
@@ -34,9 +34,9 @@ void* solo_vocab_new(const unsigned char* blob, const long* offs, int n, const u
         return nullptr;
     }
 }
-void solo_vocab_free(void* v) { delete (std::shared_ptr<Vocab>*)v; }
+void neo_vocab_free(void* v) { delete (std::shared_ptr<Vocab>*)v; }
 // a compiled grammar (shared, read-only, by every constraint made from it); null with the message in err
-void* solo_grammar_new(const char* text, char* err, int cap) {
+void* neo_grammar_new(const char* text, char* err, int cap) {
     try {
         return new std::shared_ptr<const Grammar>(Grammar::compile(text));
     } catch (const std::exception& e) {
@@ -44,11 +44,11 @@ void* solo_grammar_new(const char* text, char* err, int cap) {
         return nullptr;
     }
 }
-void solo_grammar_free(void* g) { delete (std::shared_ptr<const Grammar>*)g; }
+void neo_grammar_free(void* g) { delete (std::shared_ptr<const Grammar>*)g; }
 // one answer's constraint: in_think, the reasoning comes first and is free until think_end; eog: the end tokens; tool_open
 // >= 0: the answer may instead be tool calls that start with it;
 // specials: the control tokens the grammar writes as @0, @1, ...
-void* solo_constraint_new(void* vocab, void* grammar, int in_think, int think_end, const int* eog, int n_eog, int tool_open,
+void* neo_constraint_new(void* vocab, void* grammar, int in_think, int think_end, const int* eog, int n_eog, int tool_open,
                           const int* specials, int n_specials, char* err, int cap) {
     try {
         Constraint::Options o;
@@ -63,16 +63,16 @@ void* solo_constraint_new(void* vocab, void* grammar, int in_think, int think_en
         return nullptr;
     }
 }
-void solo_constraint_free(void* c) { delete (Constraint*)c; }
+void neo_constraint_free(void* c) { delete (Constraint*)c; }
 // for tests and tools without a card: 1 if tok may come next
-int solo_constraint_allows(void* c, int tok) {
+int neo_constraint_allows(void* c, int tok) {
     try {
         return ((Constraint*)c)->allows(tok) ? 1 : 0;
     } catch (const std::exception&) {
         return -1;
     }
 }
-int solo_constraint_advance(void* c, int tok) {
+int neo_constraint_advance(void* c, int tok) {
     try {
         ((Constraint*)c)->advance(tok);
         return 0;
@@ -80,9 +80,9 @@ int solo_constraint_advance(void* c, int tok) {
         return -1;
     }
 }
-int solo_constraint_complete(void* c) { return ((Constraint*)c)->complete() ? 1 : 0; }
+int neo_constraint_complete(void* c) { return ((Constraint*)c)->complete() ? 1 : 0; }
 // the allowed next tokens as a bitset of (n_vocab + 31) / 32 words; returns the words written
-int solo_constraint_mask(void* c, uint32_t* out, int words) {
+int neo_constraint_mask(void* c, uint32_t* out, int words) {
     try {
         auto* k = (Constraint*)c;
         const int w = std::min(words, (k->n_vocab() + 31) / 32);

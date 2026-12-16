@@ -10,7 +10,7 @@
 #include <algorithm>
 #include <vector>
 
-namespace solo {
+namespace neo {
 
 namespace {
 
@@ -419,4 +419,4 @@ void idx_select(float* q, const float* q_norm, const float* pk, size_t kst, floa
     }
 }
 
-}  // namespace solo
+}  // namespace neo

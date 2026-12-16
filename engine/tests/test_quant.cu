@@ -18,7 +18,7 @@
 #include <random>
 #include <vector>
 
-using namespace solo;
+using namespace neo;
 
 int main(int argc, char** argv) {
     if (argc < 2) {

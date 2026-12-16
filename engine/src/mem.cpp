@@ -7,7 +7,7 @@
 #include <mutex>
 #include <vector>
 
-namespace solo {
+namespace neo {
 namespace {
 std::mutex mu;
 std::map<void*, size_t> live;
@@ -102,4 +102,4 @@ void gpu_tmp_free(void* p) {
     tmp_at.erase(it);
     if (--tmp_cnt[i] == 0) lent[i].used = 0;  // a region is reused once all its temporaries are gone
 }
-}  // namespace solo
+}  // namespace neo

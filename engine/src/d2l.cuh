@@ -13,7 +13,7 @@
 // The chunk ends with one u16 per 4 slices: the super-block's fp16 d.
 #pragma once
 
-namespace solo {
+namespace neo {
 
 template <> struct QT<T_2XXL> { static constexpr int BLK = 256, BYTES = 66; };
 template <> struct QT<T_2XSL> { static constexpr int BLK = 256, BYTES = 74; };
@@ -166,4 +166,4 @@ __global__ void k_check_d2l(const uint8_t* __restrict__ a, const uint8_t* __rest
 }
 }  // namespace
 
-}  // namespace solo
+}  // namespace neo

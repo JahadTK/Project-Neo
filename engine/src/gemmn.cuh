@@ -16,7 +16,7 @@
 #include <cuda_fp16.h>
 #include <type_traits>
 
-namespace solo {
+namespace neo {
 
 // test switch (bench_gh GH_DBG): bit 0 = skip the weight dequant (constant weights), bit 1 = skip the multiply-adds,
 // bit 2 = all lanes of a warp load the same row, bit 3 = no weight loads, bit 4 = no activation loads
@@ -595,9 +595,9 @@ __global__ void __launch_bounds__(NTH, NTH == 512 ? 1 : (RM * RT >= 16 && BM == 
 }
 
 
-}  // namespace solo
+}  // namespace neo
 #include "gemml.cuh"
-namespace solo {
+namespace neo {
 
 // Launch: dense (xrow == yrow == nullptr) and expert tiles of bt tokens.
 template <int T>
@@ -636,4 +636,4 @@ void gn_launch(const DW& W, const __half* xh, const float* xsinv, const float* x
 #undef GN_ARGS
 }
 
-}  // namespace solo
+}  // namespace neo

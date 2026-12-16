@@ -15,7 +15,7 @@
 #include <string>
 #include <vector>
 
-using namespace solo;
+using namespace neo;
 
 int main(int argc, char** argv) {
     if (argc < 4) {
@@ -41,17 +41,17 @@ int main(int argc, char** argv) {
     // 2. the text model, through the C API the server uses
     void* L = dlopen(lib.c_str(), RTLD_NOW);
     if (!L) { fprintf(stderr, "cannot load %s: %s\n", lib.c_str(), dlerror()); return 2; }
-    auto open_ = (void*(*)(const char*, int, int, int, int))dlsym(L, "solo_open");
-    auto set_dev = (void(*)(void*))dlsym(L, "solo_set_device");
-    auto request = (void(*)(void*, const int*, int, int, const int*, int))dlsym(L, "solo_request");
-    auto prefill = (int(*)(void*, const int*, int, float, int, float, float, unsigned long long, int*))dlsym(L, "solo_prefill");
-    auto prefill_embd = (void(*)(void*, const float*, int))dlsym(L, "solo_prefill_embd");
-    auto prefill_pos = (void(*)(void*, const int*, int))dlsym(L, "solo_prefill_pos");
-    auto n_embd = (int(*)(void*))dlsym(L, "solo_n_embd");
-    auto step = (int(*)(void*, int*, int))dlsym(L, "solo_step");
-    auto close_ = (void(*)(void*))dlsym(L, "solo_close");
-    auto err = (const char*(*)())dlsym(L, "solo_open_error");
-    if (!prefill_embd) { fprintf(stderr, "this library has no image input (solo_prefill_embd)\n"); return 2; }
+    auto open_ = (void*(*)(const char*, int, int, int, int))dlsym(L, "neo_open");
+    auto set_dev = (void(*)(void*))dlsym(L, "neo_set_device");
+    auto request = (void(*)(void*, const int*, int, int, const int*, int))dlsym(L, "neo_request");
+    auto prefill = (int(*)(void*, const int*, int, float, int, float, float, unsigned long long, int*))dlsym(L, "neo_prefill");
+    auto prefill_embd = (void(*)(void*, const float*, int))dlsym(L, "neo_prefill_embd");
+    auto prefill_pos = (void(*)(void*, const int*, int))dlsym(L, "neo_prefill_pos");
+    auto n_embd = (int(*)(void*))dlsym(L, "neo_n_embd");
+    auto step = (int(*)(void*, int*, int))dlsym(L, "neo_step");
+    auto close_ = (void(*)(void*))dlsym(L, "neo_close");
+    auto err = (const char*(*)())dlsym(L, "neo_open_error");
+    if (!prefill_embd) { fprintf(stderr, "this library has no image input (neo_prefill_embd)\n"); return 2; }
     void* h = open_(model.c_str(), 65536, 0, 1, 1);
     if (!h) { fprintf(stderr, "open failed: %s\n", err()); return 1; }
     if (set_dev) set_dev(h);

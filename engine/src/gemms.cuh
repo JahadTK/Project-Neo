@@ -12,7 +12,7 @@
 //   of the fp32 additions: a lane adds its own flushes, then the lanes are added pairwise (fp32 regrouping only).
 #pragma once
 
-namespace solo {
+namespace neo {
 
 template <int T> __host__ __device__ constexpr bool gs_type() {
     return T == T_I3L || T == T_I3L8 || T == T_IQ2_XXS || T == T_IQ2_XS || T == T_IQ2_S || T == T_IQ3_XXS || d2_type<T>();
@@ -127,4 +127,4 @@ void launchS(const DW& W, const __half* xh, const float* xsinv, const int* xrow,
     }
 }
 
-}  // namespace solo
+}  // namespace neo

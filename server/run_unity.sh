@@ -4,9 +4,6 @@
 # All workers share the same model file and n-gram table (memory-mapped).
 CTX=${1:-65536}; GPUS=${2:-0}; PORT=${3:-8094}; shift 3 2>/dev/null || shift $#
 D=$(cd "$(dirname "$0")" && pwd)
-# a SOLO_X of the user's (the names before 0.8.0, honoured in 0.8 and 0.9) counts as NEO_X before the defaults below; the
-# server notes it in its log
-for v in ${!SOLO_@}; do n=NEO_${v#SOLO_}; [ -n "${!n+x}" ] || export "$n=${!v}"; done
 N=$(python3 -B "$D/../setup/neo_cli.py" _paths 2>/dev/null)   # model, python, library, n-gram source
 M=${NEO_MODEL:-$(sed -n 1p <<< "$N")}
 M=${M:-$HOME/models/Qwen4-35B-A3B-GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf}

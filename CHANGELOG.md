@@ -1,5 +1,106 @@
 # Changes
 
+## 0.10.0 (2026-12-16)
+
+- **Several conversations at once on one card** (`./neo config slots 2`, up to 4; off by default: with `slots = 1` nothing
+  changes). Nobody waits for a free card any more; the conversations share its speed instead:
+  - conversations that write together share the steps of the model, so the card writes more in total than it does for one:
+    about 20% more work in the same time with two, 25% with three and 29% with four. Each gets the same number of
+    steps, so one whose drafts are accepted more often writes more tokens per second;
+  - **a long prompt no longer stops the others.** It is read in the same 2,048-token parts as before, and between the 40
+    layers of each part the writing conversations get their steps. `balance` says how much of the card's time they keep:
+    next to a 60K-token prompt, a conversation goes on at 76, 46 or 20 tokens/s (`writing`, `balanced`, `reading`; 107
+    alone) while the prompt is read at 426, 656 or 865 (1041 alone);
+  - when several prompts wait, `prompt_order` says whose part is next: `shortest` (the least left to read), `turns` or
+    `order`. Changed on the web page, both settings take effect at once;
+  - **no answer changes.** A conversation's steps are computed as if it were alone: the same tokens and the same
+    log-probabilities, to the last bit, next to any others, in every order and balance;
+  - two people chatting on one card finish in 44 seconds what took 61 one after the other, and a short question is answered
+    after 0.2 to 1.3 seconds instead of 1 to 9. Two coding agents gain less, 302 seconds instead of 330: their edits are already
+    written many tokens at a time, in steps that are not shared;
+  - the same request sent several times at once (several samples of one prompt, parallel agents) runs side by side, and its
+    prompt is read once;
+  - each slot has the whole context, so a long one fits fewer times: of the sizes offered, two or three fit
+    with up to 256K and four with 128K. What does not fit is refused when it is set.
+- **OpenAI's Responses API** (`POST /v1/responses`), next to chat completions and Anthropic's Messages API. Codex CLI, the
+  OpenAI SDKs' `responses.create`, `.parse` and `.stream`, OpenAI's Agents SDK and the Vercel AI SDK work with it as they are:
+  - the whole event stream, function tools (strict ones too), tools in namespaces, every form of `tool_choice`, JSON
+    schemas, images (also ones a tool returns), log-probabilities, `input_tokens`, `truncation`;
+  - **custom tools with a grammar.** The input of a `custom` tool is held to its Lark grammar or regular expression while it is
+    written, so Codex's `apply_patch` gets a patch it can read;
+  - **reasoning goes back as it came.** The model's reasoning is in the reasoning item's `content`, and with
+    `include: ["reasoning.encrypted_content"]` also in that field, in base64 (not encrypted: there is nobody to hide it from). Sent
+    back, it keeps the prompt's tokens the same, so in a Codex session each turn reads only what is new;
+  - **`previous_response_id` works from memory only:** up to 64 MB of recent responses (`./neo config responses_mb`, 0 keeps
+    none), never on the drive, and nothing of a request with `store: false`;
+  - what Neo cannot do is said, not skipped: background mode, stored conversations, files, and the tools OpenAI runs get an error
+    that names them. Only web search, image generation and OpenAI's tool search, which Codex offers by default, are left out when
+    the request has other tools; the model is not told of them, and the response does not list them.
+- **Anthropic's Messages API: Claude Code and the current SDKs work.** The requests of Claude Code 2.1 and of Anthropic's Python
+  and Node SDKs were recorded and compared with the API's documentation:
+  - **Fixed: Claude Code could not start.** It sends its environment in a system message between the others, which was
+    refused. Such messages now stay in their place; `clear_at` and an effort set there are followed;
+  - **Fixed: a full context ended the session.** The error now says "prompt is too long: N tokens > M maximum", the words at which
+    Claude Code and others compact the conversation and go on;
+  - **Fixed: the SDKs' tool runners lost the conversation after the first tool call,** because the server ignored that they asked it
+    to keep it. It now says that it does not, with the code at which they send everything;
+  - tools that a tool search finds (`defer_loading`, `tool_reference`), and tools added or taken away in between, are shown to the model
+    where they come in, so the prompt before them is not read again;
+  - `thinking.display: "omitted"` gives an empty block whose signature carries the reasoning, so the model has it again in the next turn;
+  - in a Claude Code session of 22 turns with edits, a request read 55 new tokens (median) and reused 99% of its prompt;
+  - what would silently have done something else is refused: a last message of the assistant's (prefill), `mcp_servers`, `thread`, skills.
+    Documents of plain text and search results are read; PDFs are still refused. `max_tokens: 0` only reads the prompt.
+- **Changed: without a `thinking` field, the Messages API does not reason.** Until now the model reasoned at the server's default effort
+  and the answer did not show it, so a client that had turned thinking off waited for it all the same. To have it: send
+  `thinking: {"type": "adaptive"}`, or `"enabled"` with a budget. `output_config.effort` alone does not turn it on. The OpenAI APIs are
+  as before: without `reasoning_effort` the server's default applies.
+- **Fixed: stopping the server while a long answer was written ended in a crash,** and with several cards the conversations of the others
+  were lost. An answer that runs past `stop_grace` is now cut off after its current step, its client gets an error that says so,
+  and then every conversation is stored. "Restart now" on the web page cuts the answers off at once, as it says. The systemd service
+  gives the server the time that takes (it had 20 seconds). In every version with storage.
+- **Fixed: `./neo status` could end the server** when it ran on another card than card 0 and card 0 was full, and showed card 0's
+  free memory. Since 0.5.0.
+- **Fixed: a client that stopped reading its answer held the card,** for minutes, and everybody else with it; a paused terminal was enough.
+- **Fixed: the beginning of a stop string was part of the answer** when the stop string was longer than one token: with
+  `stop: "\nObservation:"` the answer ended in "Observation". In every version, in all APIs.
+- **Fixed: strict tools let a text parameter be shorter or longer than its `minLength` and `maxLength`,** or outside an enum that the
+  schema refers to (`$ref`, as pydantic writes it). Both are held now, lengths up to 1,000 characters. What a strict tool asks for
+  beyond that is named once in the server's log.
+- **Fixed, smaller:** a card taken off while the web page read its figures, or two cards taken off at once, could end the server; a wrong
+  API key with a long conversation gave a broken pipe instead of a 401; `max_tokens: 0` meant no limit and is refused in the OpenAI
+  APIs; fields of the wrong type gave a 500; `GET /v1/models/NAME` did not exist; the model list now gives the context's length.
+- **Fixed: with several cards, agents that share a system prompt and tools waited for each other while a card was free.** The
+  server told conversations apart by the first 512 tokens after a long system prompt, or of the whole prompt, so different
+  conversations that begin with the same tools looked like one, which is served in order on one card. It now goes by all the
+  tokens. Two such agents on two cards, with prompts of 5,000 tokens and answers of 300: the second's first token came after 4.7
+  seconds instead of 12, and in later turns after 0.1 to 0.5 instead of 1.6 to 8. One card was never affected. The same request sent
+  twice, or a follow-up sent before the answer is finished, waits for the card that has the conversation only while that is likely
+  to be quicker than reading the prompt on a free one. In every version since 0.5.0.
+- **The names from before 0.8.0 are gone,** as 0.8.0 announced: `SOLO_*` switches are no longer read (set `NEO_*`), and
+  `libsolo_api.so`, `solo_cli` and `server/solo_server.py` no longer exist. The server writes one line in its log for each
+  `SOLO_*` switch that is still set, so none stops working unnoticed.
+- **The engine library's C functions are called `neo_*`** (`neo_open`, `neo_prefill`, ...; `solo_*` before). Only a program
+  that loads `libneo.so` itself has to change; the server and setup are changed with it. Nothing in the engine's
+  arithmetic changed, and conversations stored by 0.9.0 are continued.
+- **Fixed: strict tools and JSON schemas with limits on whole numbers were refused,** among them every schema zod 4 writes for
+  `z.int()`, which holds the smallest and largest safe integer. `minimum`, `maximum`, `exclusiveMinimum` and
+  `exclusiveMaximum` are now enforced for `type: "integer"`: the model cannot write a number outside them. For `type: "number"` they
+  are still refused with a message that says so.
+- **Fixed: a restart from the web page lost the conversations it said it kept.** The page stops new requests first, and the
+  server took that for a second order to stop and ended before storing anything, so every conversation was read again
+  afterwards. `./neo restart` was not affected.
+- **Fixed: `return_progress` broke the stream it was asked for.** An error in the thread that watches a stream ended that
+  thread, so no progress was reported, no sign of life was sent during a long read, and a client that left was not noticed
+  until the answer began. In every version since 0.5.0.
+- **Fixed: a wrong first token when a prompt ends exactly where a set-aside conversation stands.** The state kept for that
+  conversation held the logits of another position. It takes a raw completion (`/v1/completions`) that the model ended by itself,
+  another conversation in between, and then the first one's prompt and answer sent back as they are. Chats, a repeated
+  prompt, "regenerate" and a retry after a lost connection were not affected, since their prompts end elsewhere or at
+  a point whose logits are right.
+  One case remains: a conversation that 0.9.0 or earlier set aside, continued and then stored on the drive, if its raw text is sent back
+  ending exactly at the point where it was set aside. Nothing marks that point in the old file; it is right again once the
+  conversation has been read anew.
+
 ## 0.9.0 (2026-12-16)
 
 - **Prompts are read faster, with the same results bit for bit.** On one card, prompts of 4K / 15K / 64K tokens are

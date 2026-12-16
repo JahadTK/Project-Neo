@@ -18,7 +18,7 @@
 #include <string>
 #include <vector>
 
-using namespace solo;
+using namespace neo;
 
 namespace {
 double q(std::vector<double> v, double p) {

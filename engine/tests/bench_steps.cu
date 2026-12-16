@@ -19,7 +19,7 @@
 #include <string>
 #include <vector>
 
-using namespace solo;
+using namespace neo;
 
 static std::vector<int> ints(const std::string& s) {
     std::vector<int> v;

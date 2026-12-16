@@ -81,6 +81,12 @@ def render(mon):
     for c in st["cards"]:
         g = {"gpu": c["gpu"]}
         o.add("neo_card_busy", "gauge", "1 while the card serves a request", bool(c["busy"]), g)
+        o.add("neo_card_slots", "gauge", "Conversations the card can serve at once", len(c.get("slots") or [0]), g)
+        o.add("neo_card_conversations_running", "gauge", "Conversations the card is serving now (reading or writing)",
+              sum(x["phase"] != "idle" for x in c.get("slots") or []), g)
+        if c.get("shared"):
+            o.add("neo_card_steps_total", "counter", "Writing steps of all conversations (cards with several slots)", c["shared"]["steps"], g)
+            o.add("neo_card_shared_steps_total", "counter", "Steps of the model that several conversations shared", c["shared"]["shared_steps"], g)
         o.add("neo_card_requests_total", "counter", "Requests the card has served", c["served"], g)
         o.add("neo_card_decode_tokens_per_second", "gauge", "The card's writing speed now", float(c["rate"] or 0.0), g)
         o.add("neo_card_conversations_parked", "gauge", "Conversations parked by this card", c.get("parked_here", 0), g)

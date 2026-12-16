@@ -9,7 +9,7 @@
 #include <cfloat>
 #include <stdexcept>
 
-namespace solo {
+namespace neo {
 
 namespace {
 
@@ -417,4 +417,4 @@ void sample_rows(const float* logits, int rows, int V, const SampleParams& sp, u
     k_sample<<<rows, NT, 0, st>>>(logits, V, sp, seed, out_tok, out_p);
 }
 
-}  // namespace solo
+}  // namespace neo

@@ -2,7 +2,7 @@
 
 #include <stdexcept>
 
-namespace solo {
+namespace neo {
 namespace {
 thread_local Scratch* g_cur = nullptr;
 }
@@ -15,4 +15,4 @@ Scratch& scratch() {
     return *g_cur;
 }
 
-}  // namespace solo
+}  // namespace neo

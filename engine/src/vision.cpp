@@ -30,7 +30,7 @@
 #include "src/webp/decode.h"  // libwebp's decoder (third_party/libwebp)
 
 
-namespace solo {
+namespace neo {
 
 namespace {
 
@@ -843,4 +843,4 @@ VisionResult VisionEncoder::encode_file(const std::string& path) const {
     return encode_bytes(buf.data(), buf.size());
 }
 
-}  // namespace solo
+}  // namespace neo

@@ -7,7 +7,7 @@
 // then one FFMA with the activation; the lane's 16 products go into two accumulators, times the block scale once.
 #pragma once
 
-namespace solo {
+namespace neo {
 
 __device__ __forceinline__ uint4 q8l_ld128(const uint8_t* p) {
     uint4 v;
@@ -67,4 +67,4 @@ __device__ __forceinline__ void q8l_x(const float* __restrict__ x, int c, int la
     }
 }
 
-}  // namespace solo
+}  // namespace neo

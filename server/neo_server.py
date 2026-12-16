@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Project Neo OpenAI-compatible server: /v1/chat/completions (streaming and not), /v1/completions, /v1/models,
-/health. One request at a time on one P100.
+/health. One request at a time on a P100, or several side by side (--slots).
 
 The tokenizer and the chat template come from the GGUF itself: GPT-2 byte-level BPE built from the file's vocab and
 merges with the qwen35 split pattern (what llama.cpp uses for pre-tokenizer 'qwen4'), and the file's Jinja template
@@ -11,6 +11,7 @@ usage: neo_server.py MODEL.gguf [--port 8094] [--ctx 65536] [--reasoning-effort 
 import argparse
 import collections
 import contextlib
+import copy
 import ctypes
 import hashlib
 import json
@@ -34,6 +35,7 @@ import logprobs
 import metrics
 import monitor
 import pool
+import responses_api
 import serving
 import tool_calls
 from tokenizers import AddedToken, Regex, Tokenizer, decoders, models, pre_tokenizers
@@ -139,114 +141,162 @@ CTX_RESERVE = 20  # positions kept free at the end of the context (a draft windo
 
 
 class Engine:
-    def __init__(self, lib, model, ctx, batch, mtp, lookup, device=0, store=None):
+    slot = 0  # which of the card's conversation slots this context is
+
+    def __init__(self, lib, model, ctx, batch, mtp, lookup, device=0, store=None, slots=1):
         self.L = ctypes.CDLL(lib)
         L = self.L
-        L.solo_open.restype = ctypes.c_void_p
-        L.solo_open.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        L.neo_open.restype = ctypes.c_void_p
+        L.neo_open.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
         # several cards: a card of its own, and the store every card shares (docs/UNITY-PLAN.md)
-        self.can_share = hasattr(L, "solo_open_dev")
+        self.can_share = hasattr(L, "neo_open_dev")
         if self.can_share:
-            L.solo_open_dev.restype = ctypes.c_void_p
-            L.solo_open_dev.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            L.neo_open_dev.restype = ctypes.c_void_p
+            L.neo_open_dev.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
                                         ctypes.c_int, ctypes.c_void_p]
-        L.solo_prefill.restype = ctypes.c_int
-        L.solo_prefill.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_float,
+        L.neo_prefill.restype = ctypes.c_int
+        L.neo_prefill.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_float,
                                    ctypes.c_int, ctypes.c_float, ctypes.c_float, ctypes.c_ulonglong,
                                    ctypes.POINTER(ctypes.c_int)]
-        L.solo_step.restype = ctypes.c_int
-        L.solo_step.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int]
-        L.solo_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_long)]
-        L.solo_n_ctx.argtypes = [ctypes.c_void_p]
-        L.solo_n_batch.argtypes = [ctypes.c_void_p]
-        L.solo_n_vocab.argtypes = [ctypes.c_void_p]
-        L.solo_open_error.restype = ctypes.c_char_p
-        L.solo_vram.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_long)]
-        L.solo_sys_end.argtypes = [ctypes.c_void_p, ctypes.c_int]
-        L.solo_park_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_long)]
-        L.solo_drop_parked.argtypes = [ctypes.c_void_p]
-        L.solo_disk_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_long)]
-        L.solo_close.argtypes = [ctypes.c_void_p]
-        L.solo_kv_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_long)]
-        L.solo_cancel.argtypes = [ctypes.c_void_p, ctypes.c_int]
-        L.solo_draft.argtypes = [ctypes.c_void_p, ctypes.c_int]
-        L.solo_request.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int,
+        L.neo_end.argtypes = [ctypes.c_void_p]
+        L.neo_step.restype = ctypes.c_int
+        L.neo_step.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int]
+        L.neo_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_long)]
+        L.neo_n_ctx.argtypes = [ctypes.c_void_p]
+        L.neo_n_batch.argtypes = [ctypes.c_void_p]
+        L.neo_n_vocab.argtypes = [ctypes.c_void_p]
+        L.neo_open_error.restype = ctypes.c_char_p
+        L.neo_vram.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_long)]
+        L.neo_sys_end.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        L.neo_park_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_long)]
+        L.neo_drop_parked.argtypes = [ctypes.c_void_p]
+        L.neo_disk_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_long)]
+        L.neo_close.argtypes = [ctypes.c_void_p]
+        L.neo_kv_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_long)]
+        L.neo_cancel.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        L.neo_draft.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        L.neo_request.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int,
                                    ctypes.POINTER(ctypes.c_int), ctypes.c_int]
-        L.solo_loop_config.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        L.neo_loop_config.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
                                        ctypes.c_float, ctypes.c_float, ctypes.c_int, ctypes.c_int]
-        L.solo_loop_status.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_long)]
-        L.solo_force.restype = ctypes.c_int
-        L.solo_force.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        L.neo_loop_status.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_long)]
+        L.neo_force.restype = ctypes.c_int
+        L.neo_force.argtypes = [ctypes.c_void_p, ctypes.c_int]
         # several cards (docs/UNITY-PLAN.md); absent in an engine from before 0.5.0
-        self.can_handover = hasattr(L, "solo_conv_export")
+        self.can_handover = hasattr(L, "neo_conv_export")
         if self.can_handover:
-            L.solo_set_device.argtypes = [ctypes.c_void_p]
-            L.solo_conv_export.restype = ctypes.c_void_p
-            L.solo_conv_export.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int]
-            L.solo_conv_import.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-            L.solo_conv_tokens.argtypes = [ctypes.c_void_p]
-            L.solo_conv_free.argtypes = [ctypes.c_void_p]
-            if hasattr(L, "solo_conv_export_next"):
-                L.solo_conv_export_next.restype = ctypes.c_void_p
-                L.solo_conv_export_next.argtypes = [ctypes.c_void_p]
-        if self.can_share and (device or store):
-            self.h = L.solo_open_dev(model.encode(), ctx, batch, 1 if mtp else 0, 1 if lookup else 0, device, store)
+            L.neo_set_device.argtypes = [ctypes.c_void_p]
+            L.neo_conv_export.restype = ctypes.c_void_p
+            L.neo_conv_export.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int]
+            L.neo_conv_import.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            L.neo_conv_tokens.argtypes = [ctypes.c_void_p]
+            L.neo_conv_free.argtypes = [ctypes.c_void_p]
+            if hasattr(L, "neo_holds"):
+                L.neo_holds.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
+            if hasattr(L, "neo_conv_export_next"):
+                L.neo_conv_export_next.restype = ctypes.c_void_p
+                L.neo_conv_export_next.argtypes = [ctypes.c_void_p]
+        if slots > 1:
+            if not hasattr(L, "neo_open_slots"):
+                raise EngineError("this engine library serves one conversation at a time per card (it is older than 0.10.0); run ./neo setup")
+            L.neo_open_slots.restype = L.neo_slot.restype = ctypes.c_void_p
+            L.neo_open_slots.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                         ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+            L.neo_slot.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            L.neo_slot_share.argtypes = [ctypes.c_void_p, ctypes.c_double]
+            L.neo_slot_order.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            L.neo_slot_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_long)]
+            L.neo_slot_storage.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            self.h = L.neo_open_slots(model.encode(), ctx, batch, 1 if mtp else 0, 1 if lookup else 0, device, store, slots)
+        elif self.can_share and (device or store):
+            self.h = L.neo_open_dev(model.encode(), ctx, batch, 1 if mtp else 0, 1 if lookup else 0, device, store)
         else:
-            self.h = L.solo_open(model.encode(), ctx, batch, 1 if mtp else 0, 1 if lookup else 0)
+            self.h = L.neo_open(model.encode(), ctx, batch, 1 if mtp else 0, 1 if lookup else 0)
         if not self.h:
-            raise EngineError(L.solo_open_error().decode("utf-8", "replace"))
-        self.n_ctx = L.solo_n_ctx(self.h)
-        self.n_batch = L.solo_n_batch(self.h)
+            raise EngineError(L.neo_open_error().decode("utf-8", "replace"))
+        self.n_ctx = L.neo_n_ctx(self.h)
+        self.n_batch = L.neo_n_batch(self.h)
         self.out = (ctypes.c_int * 64)()
         # only in newer libraries: stop a prompt read from another thread, and see how far it is
-        self.can_cancel = hasattr(L, "solo_cancel")
-        self.can_progress = hasattr(L, "solo_progress")
+        self.can_cancel = hasattr(L, "neo_cancel")
+        self.can_progress = hasattr(L, "neo_progress")
         if self.can_cancel:
-            L.solo_cancel.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            L.neo_cancel.argtypes = [ctypes.c_void_p, ctypes.c_int]
         if self.can_progress:
-            L.solo_progress.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_long)]
+            L.neo_progress.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_long)]
         # storage switched on while running, and shared by several cards (0.6.0)
-        self.can_store = hasattr(L, "solo_storage_attach")
+        self.can_store = hasattr(L, "neo_storage_attach")
         if self.can_store:
-            L.solo_storage_attach.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_double]
-            L.solo_disk_new.restype = ctypes.c_void_p
-            L.solo_disk_new.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_double, ctypes.c_char_p]
-            L.solo_disk_attach.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-            L.solo_store_all.argtypes = [ctypes.c_void_p]
-            L.solo_fingerprint.restype = ctypes.c_char_p
-            L.solo_fingerprint.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
+            L.neo_storage_attach.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_double]
+            L.neo_disk_new.restype = ctypes.c_void_p
+            L.neo_disk_new.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_double, ctypes.c_char_p]
+            L.neo_disk_attach.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            L.neo_store_all.argtypes = [ctypes.c_void_p]
+            L.neo_fingerprint.restype = ctypes.c_char_p
+            L.neo_fingerprint.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
         # image input (0.6.0): positions and image rows for the next prefill
-        self.can_images = hasattr(L, "solo_prefill_images")
+        self.can_images = hasattr(L, "neo_prefill_images")
         if self.can_images:
-            L.solo_prefill_pos.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int]
-            L.solo_prefill_images.argtypes = [ctypes.c_void_p, images.PREP_FN, images.ROW_FN, ctypes.c_void_p]
+            L.neo_prefill_pos.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int]
+            L.neo_prefill_images.argtypes = [ctypes.c_void_p, images.PREP_FN, images.ROW_FN, ctypes.c_void_p]
         # logprobs (0.7.0): the engine's log-softmax of the rows it sampled
-        self.can_logprobs = hasattr(L, "solo_logprobs") and L.solo_logprobs_size() == ctypes.sizeof(logprobs.Entry)
+        self.can_logprobs = hasattr(L, "neo_logprobs") and L.neo_logprobs_size() == ctypes.sizeof(logprobs.Entry)
         if self.can_logprobs:
-            L.solo_logprobs_config.argtypes = [ctypes.c_void_p, ctypes.c_int]
-            L.solo_logprobs.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+            L.neo_logprobs_config.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            L.neo_logprobs.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
             self.lp_buf = (logprobs.Entry * 64)()
         # constrained output (0.7.0): response_format, strict tools
-        self.can_constrain = hasattr(L, "solo_constrain")
+        self.can_constrain = hasattr(L, "neo_constrain")
         if self.can_constrain:
-            L.solo_vocab_new.restype = ctypes.c_void_p
-            L.solo_vocab_new.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_long), ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
-            L.solo_grammar_new.restype = ctypes.c_void_p
-            L.solo_grammar_new.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int]
-            L.solo_grammar_free.argtypes = [ctypes.c_void_p]
-            L.solo_constraint_new.restype = ctypes.c_void_p
-            L.solo_constraint_new.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int),
+            L.neo_vocab_new.restype = ctypes.c_void_p
+            L.neo_vocab_new.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_long), ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+            L.neo_grammar_new.restype = ctypes.c_void_p
+            L.neo_grammar_new.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int]
+            L.neo_grammar_free.argtypes = [ctypes.c_void_p]
+            L.neo_constraint_new.restype = ctypes.c_void_p
+            L.neo_constraint_new.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int),
                                               ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_char_p,
                                               ctypes.c_int]
-            L.solo_constraint_free.argtypes = [ctypes.c_void_p]
-            L.solo_constrain.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-            L.solo_constraint_stats.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_long)]
+            L.neo_constraint_free.argtypes = [ctypes.c_void_p]
+            L.neo_constrain.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            L.neo_constraint_stats.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_long)]
+
+    def at_slot(self, i):
+        """Another conversation slot of this card: the same model, a conversation of its own."""
+        e = copy.copy(self)
+        e.slot = i
+        e.h = self.L.neo_slot(self.h, i)
+        if not e.h:
+            raise EngineError(self.L.neo_open_error().decode("utf-8", "replace"))
+        e.out = (ctypes.c_int * 64)()
+        if self.can_logprobs:
+            e.lp_buf = (logprobs.Entry * 64)()
+        return e
+
+    def holds(self, ids, idle):
+        """(tokens, here): how many tokens these ids share with the conversation they go on with, if this card has it (0: it does not);
+        here: it is the one this context holds, not a parked one. idle: the context serves nothing now."""
+        here = ctypes.c_int(0)
+        return self.L.neo_holds(self.h, ids, len(ids), 1 if idle else 0, ctypes.byref(here)), bool(here.value)
+
+    def slot_stats(self):
+        s = (ctypes.c_long * 4)()
+        self.L.neo_slot_stats(self.h, s)
+        return dict(zip(("steps", "shared_steps", "in_shared_steps", "between_layers"), s))
 
     def request(self, stop, budget, mark):
         """Before prefill: where the answer will stop, and the tokens that start a reply."""
         s = sorted(t for t in stop if t >= 0)
-        self.L.solo_request(self.h, (ctypes.c_int * max(1, len(s)))(*s), len(s), budget, (ctypes.c_int * max(1, len(mark)))(*mark),
+        self.L.neo_request(self.h, (ctypes.c_int * max(1, len(s)))(*s), len(s), budget, (ctypes.c_int * max(1, len(mark)))(*mark),
                             len(mark))
+
+    @contextlib.contextmanager
+    def serving(self):
+        """Around one request, whatever ends it: from its prefill on, its conversation is nobody else's to park or move."""
+        try:
+            yield
+        finally:
+            self.L.neo_end(self.h)
 
     def prefill(self, ids, temp, top_k, top_p, min_p, seed, imgs=None):
         """imgs: (positions, images.Feed) for a prompt with images; both hold for this prefill only."""
@@ -257,26 +307,26 @@ class Engine:
                 raise EngineError("the engine library has no image input (it belongs to an older version)")
             pos, feed = imgs
             parr = (ctypes.c_int * len(pos))(*pos)  # kept alive until the prefill has run (the engine copies it too)
-            self.L.solo_prefill_pos(self.h, parr, len(ids))
-            self.L.solo_prefill_images(self.h, feed.prep, feed.row, None)
-        t = self.L.solo_prefill(self.h, arr, len(ids), temp, top_k, top_p, min_p, seed, ctypes.byref(comp))
+            self.L.neo_prefill_pos(self.h, parr, len(ids))
+            self.L.neo_prefill_images(self.h, feed.prep, feed.row, None)
+        t = self.L.neo_prefill(self.h, arr, len(ids), temp, top_k, top_p, min_p, seed, ctypes.byref(comp))
         return t, comp.value
 
     def cancel(self, on):
         if self.can_cancel:
-            self.L.solo_cancel(self.h, 1 if on else 0)
+            self.L.neo_cancel(self.h, 1 if on else 0)
 
     def progress(self):
         """(prompt tokens read so far, prompt tokens) of the running read, or None."""
         if not self.can_progress:
             return None
         v = (ctypes.c_long * 2)()
-        self.L.solo_progress(self.h, v)
+        self.L.neo_progress(self.h, v)
         return v[0], v[1]
 
     def step(self):
         """The next tokens, or None when the context is full."""
-        n = self.L.solo_step(self.h, self.out, 64)
+        n = self.L.neo_step(self.h, self.out, 64)
         if n < -1:
             raise EngineError("decode step failed (see the server log)")
         return list(self.out[:n]) if n > 0 else None
@@ -284,94 +334,99 @@ class Engine:
     def logprobs_config(self, k):
         """For the next requests: k < 0 off (the engine runs nothing for it), else the top-k count."""
         if self.can_logprobs:
-            self.L.solo_logprobs_config(self.h, k)
+            self.L.neo_logprobs_config(self.h, k)
         elif k >= 0:
             raise EngineError("the engine library has no logprobs (it belongs to an older version)")
 
     def constrain(self, c):
-        """The constraint of the next prefill and steps (a handle of solo_constraint_new), or None."""
+        """The constraint of the next prefill and steps (a handle of neo_constraint_new), or None."""
         if self.can_constrain:
-            self.L.solo_constrain(self.h, c)
+            self.L.neo_constrain(self.h, c)
 
     def constraint_stats(self, c):
         s = (ctypes.c_long * 9)()
-        self.L.solo_constraint_stats(self.h, c, s)
+        self.L.neo_constraint_stats(self.h, c, s)
         return {"checks": s[0], "masks": s[1], "masks_cached": s[2], "mask_ms": round(s[3] / 1e3, 2), "states": s[4],
                 "redrawn": s[5], "redrawn_again": s[6], "drafts_cut": s[7], "ms": round(s[8] / 1e3, 2)}
 
     def logprobs(self):
         """The entries of the tokens the last prefill, step or force decided."""
-        n = self.L.solo_logprobs(self.h, self.lp_buf, 64)
+        n = self.L.neo_logprobs(self.h, self.lp_buf, 64)
         return [logprobs.read(self.lp_buf[i]) for i in range(n)]
 
     def kv(self):
         s = (ctypes.c_long * 7)()
-        self.L.solo_kv_stats(self.h, s)
+        self.L.neo_kv_stats(self.h, s)
         return dict(zip(("window", "newest", "pinned_bytes", "fetched", "unslotted", "hits", "staged"), s)) if s[0] else None
 
     def parked(self):
         s = (ctypes.c_long * 12)()
-        self.L.solo_park_stats(self.h, s)
+        self.L.neo_park_stats(self.h, s)
         return dict(zip(("parked", "tokens", "bytes_used", "bytes_pinned", "bytes_budget", "hits", "partial_hits", "misses", "parkings", "evictions",
                          "last_park_us", "last_resume_us"), s))
 
     def stored(self):
         s = (ctypes.c_long * 12)()
-        self.L.solo_disk_stats(self.h, s)
+        self.L.neo_disk_stats(self.h, s)
         return dict(zip(("stored", "bytes", "bytes_limit", "bytes_written", "bytes_read", "writes", "reads", "evictions", "refused", "damaged",
                          "last_write_ms", "last_read_ms"), s)) if s[2] else None
 
     def close(self):
-        self.L.solo_close(self.h)
+        self.L.neo_close(self.h)
+
+    def store_all(self):
+        """This context's conversation and the card's parked ones to storage; waits until they are written."""
+        self.set_device()
+        self.L.neo_store_all(self.h)
 
     def vram(self):
         s = (ctypes.c_long * 2)()
-        self.L.solo_vram(self.h, s)
+        self.L.neo_vram(self.h, s)
         return list(s)
 
     def loop_config(self, mode, g):
-        self.L.solo_loop_config(self.h, mode, g["span"], g["min_rep"], g["window"], g["mult"], g["base"],
+        self.L.neo_loop_config(self.h, mode, g["span"], g["min_rep"], g["window"], g["mult"], g["base"],
                                 g["allowed"], g["decay"])
 
     def loop_status(self):
         s = (ctypes.c_long * 9)()
-        self.L.solo_loop_status(self.h, s)
+        self.L.neo_loop_status(self.h, s)
         return list(s)
 
     def force(self, tok):
-        return self.L.solo_force(self.h, tok)
+        return self.L.neo_force(self.h, tok)
 
     def stats(self):
         s = (ctypes.c_long * 4)()
-        self.L.solo_stats(self.h, s)
+        self.L.neo_stats(self.h, s)
         return list(s)
 
     # ---- several cards (docs/UNITY-PLAN.md) ---------------------------------------------------
 
     def set_device(self):
         """Make this context's card and scratch current for the calling thread. Every request starts with it."""
-        self.L.solo_set_device(self.h)
+        self.L.neo_set_device(self.h)
 
     def conv_export(self, prompt_ids):
         """Detach the parked conversation that shares the longest start with this prompt: an opaque handle, or None."""
         ids = [int(t) for t in prompt_ids]  # the engine matches token ids, not the routing key
         arr = (ctypes.c_int * max(1, len(ids)))(*ids)
-        return self.L.solo_conv_export(self.h, arr, len(ids)) or None
+        return self.L.neo_conv_export(self.h, arr, len(ids)) or None
 
     def conv_export_next(self):
         """Detach any conversation of this card, the running one included (a card being taken out); None when none is left."""
-        return self.L.solo_conv_export_next(self.h) or None
+        return self.L.neo_conv_export_next(self.h) or None
 
     def conv_tokens(self, handle):
         """How many tokens the exported conversation holds (for the log)."""
-        return self.L.solo_conv_tokens(handle)
+        return self.L.neo_conv_tokens(handle)
 
     def conv_import(self, handle):
         """Take a handle from conv_export over. False: refused, and the handle is still the caller's to free."""
-        return self.L.solo_conv_import(self.h, handle) == 0
+        return self.L.neo_conv_import(self.h, handle) == 0
 
     def conv_free(self, handle):
-        self.L.solo_conv_free(handle)
+        self.L.neo_conv_free(handle)
 
 
 ARGS = None
@@ -445,8 +500,8 @@ def conversation_key(prompt_ids, sys_end, header=None):
 def check_length(prompt_ids, n_ctx):
     room = n_ctx - len(prompt_ids) - CTX_RESERVE
     if room <= 0:
-        raise RequestError(f"the prompt has {len(prompt_ids)} tokens; the context of {n_ctx} tokens takes at most "
-                           f"{n_ctx - CTX_RESERVE - 1}", "context_length_exceeded")
+        raise RequestError(f"This model's maximum context length is {n_ctx - CTX_RESERVE - 1} tokens here, and the prompt has {len(prompt_ids)} "
+                           f"tokens (the server's context: {n_ctx})", "context_length_exceeded")
     if not prompt_ids:
         raise RequestError("the prompt is empty")
     return room
@@ -466,6 +521,15 @@ def detok(ids, marks):
     return "".join(out) + (TOK.decode(run, skip_special_tokens=False) if run else "")
 
 
+STOPPING = threading.Event()  # the answers being written are to end now (end_answers)
+
+
+def go_on():
+    """Between two steps of a request: raises serving.Stopping when the server is ending."""
+    if STOPPING.is_set():
+        raise serving.Stopping()
+
+
 def generate(prompt_ids, p, on_text=None, client=None, worker=None):
     """Runs one request on `worker`'s card (the pool's choice; None: the only card). on_text(kind, text) takes the
     'reasoning'/'content' pieces and may return True to stop. client: a serving.Client; when it leaves, the request ends
@@ -481,6 +545,7 @@ def generate(prompt_ids, p, on_text=None, client=None, worker=None):
     stops = p.get("stop") or []
     if isinstance(stops, str):
         stops = [stops]
+    stops = [s for s in stops if s]  # an empty one would end every answer before its first letter
     in_think = p.get("_in_think", False)
     eog = set() if p.get("ignore_eos") else EOG
     ends = p.get("_ends") or ()  # ids that end this part of the answer with finish "mark"
@@ -498,11 +563,12 @@ def generate(prompt_ids, p, on_text=None, client=None, worker=None):
     col = p.get("_lp")  # logprobs.Collector, or None: the request asks for none, and the engine computes none
     if col is not None:
         col.start(in_think)
-    with (worker.queue if worker is not None else WORKER.queue).turn(client):
+    with (worker.queue if worker is not None else WORKER.queue).turn(client), ENGINE.serving():
         ENGINE.set_device()
         ENGINE.cancel(False)
-        ENGINE.L.solo_draft(ENGINE.h, 0 if p.get("draft") is False else 1)  # "draft": false: one token per step
-        ENGINE.L.solo_sys_end(ENGINE.h, int(p.get("_sys_end") or 0))
+        go_on()  # after cancel(False): end_answers sets the flag first and cancels then
+        ENGINE.L.neo_draft(ENGINE.h, 0 if p.get("draft") is False else 1)  # "draft": false: one token per step
+        ENGINE.L.neo_sys_end(ENGINE.h, int(p.get("_sys_end") or 0))
         ENGINE.request(set(eog) | set(ends), max_tokens, p.get("_mark") or [])
         client.on_gone = lambda: ENGINE.cancel(True)
         ENGINE.loop_config(LOOP_MODES[lmode], lg)
@@ -516,17 +582,21 @@ def generate(prompt_ids, p, on_text=None, client=None, worker=None):
         if mon is not None:
             mon.reading(worker if worker is not None else WORKER)
         if p.get("_progress"):
-            client.progress = p["_progress"](t0)
+            client.progress = p["_progress"](t0, ENGINE)
         feed, img_in = None, None
         if found:
             feed = images.Feed(VISION, found)
+            feed.stop = STOPPING.is_set
             img_in = (pos4, feed)
         first, computed = ENGINE.prefill(prompt_ids, temp, top_k, top_p, min_p, seed, img_in)
         client.progress = None
         while first == -3:
             client.check()
             ENGINE.cancel(False)  # meant for an earlier request; what was read is kept
+            go_on()
             first, computed = ENGINE.prefill(prompt_ids, temp, top_k, top_p, min_p, seed, img_in)
+        if first < 0:
+            go_on()
         if first == -4:  # an image could not be read: the request fails, never without the image
             raise images.ImageError((feed.error if feed and feed.error else "an image of the prompt could not be read"))
         if first < 0:
@@ -536,8 +606,7 @@ def generate(prompt_ids, p, on_text=None, client=None, worker=None):
             mon.writing(computed, feed.encode_ms if feed else 0.0, feed.encoded if feed else 0)
         ids = []
         done = 0
-        maxstop = max([len(s) for s in stops] + [0])
-        full = ""
+        held = ""  # the end of the text so far, while a stop string may begin with it: not given yet
         reasoning, content = "", ""
         finish = "length"
         stop_hit = None
@@ -545,6 +614,7 @@ def generate(prompt_ids, p, on_text=None, client=None, worker=None):
         lps = ENGINE.logprobs() if col is not None else None  # one entry per pending token
         while True:
             client.check()
+            go_on()
             stop_now = False
             for j, t in enumerate(pending):
                 if t in eog:
@@ -570,19 +640,17 @@ def generate(prompt_ids, p, on_text=None, client=None, worker=None):
             else:
                 done = len(ids)
                 if stops:
-                    window = full[-maxstop:] + tail
-                    hit = None
-                    for s in stops:
-                        k = window.find(s)
-                        if k >= 0 and (hit is None or k < hit):
-                            hit = k
-                            stop_hit = tool_calls.plain(s)
-                    if hit is not None:
-                        cut = hit - len(full[-maxstop:])
-                        tail = tail[:max(cut, 0)]
+                    tail, held = held + tail, ""
+                    at = [(k, n) for n, x in enumerate(stops) for k in [tail.find(x)] if k >= 0]
+                    if at:
+                        k, n = min(at)
+                        tail, stop_hit = tail[:k], tool_calls.plain(stops[n])
                         finish = "stop"
                         stop_now = True
-                full += tail
+                    elif not stop_now:
+                        k = next((k for k in range(max(0, len(tail) - max(map(len, stops)) + 1), len(tail)) if any(x.startswith(tail[k:]) for x in stops)), None)
+                        if k is not None:
+                            tail, held = tail[:k], tail[k:]
                 new = tail
             if new:
                 # split reasoning / content at </think>
@@ -635,6 +703,13 @@ def generate(prompt_ids, p, on_text=None, client=None, worker=None):
                 break
             if col is not None:
                 lps = ENGINE.logprobs()
+        if held:  # the answer ended otherwise (the context is full, the loop guard): it was no stop string
+            if in_think:
+                reasoning += held
+            else:
+                content += held
+            if on_text:
+                on_text("reasoning" if in_think else "content", held)
         client.on_gone = None
         t2 = time.time()
         cstats = None
@@ -689,11 +764,14 @@ def chat_prompt(p):
         messages = tool_calls.history(msgs)
         if choice == "none":
             tools = None  # the model does not see the tools, so it cannot call them
-        text = render(messages, effort, tool_calls.guard(tools))
+        later = p.get("_later") or ()  # tools that the messages bring in (anthropic_api.Tools)
+        text = render(messages, effort, tool_calls.guard([t for t in tools or () if t["function"]["name"] not in later]))
     except tool_calls.ToolError as e:
         raise RequestError(str(e))
     except jinja2.TemplateError as e:
         raise RequestError(f"messages: {e}")
+    if p.get("_no_think") and text.endswith("<think>"):  # an effort, but no reasoning for this reply (anthropic_api)
+        text += "</think>"
     ids = ENCODE(text)
     if imgs:
         try:
@@ -719,7 +797,9 @@ def check_fields(p):
             continue
         if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v or not lo <= v <= hi:
             raise RequestError(f"{k}: must be a number from {lo} to {hi}")
-        if k in ("max_tokens", "max_completion_tokens", "n_predict") and v < 0:
+        if k in ("max_tokens", "max_completion_tokens", "n_predict") and v < 1:
+            if v == 0:  # it was taken for "not given", so the answer had no limit at all
+                raise RequestError(f"{k}: must be 1 or more (-1, or leaving it out: no limit)")
             p[k] = None  # llama.cpp's -1: no limit
         elif k == "seed":
             p[k] = int(v) % (1 << 64)
@@ -728,6 +808,10 @@ def check_fields(p):
     v = p.get("stop")
     if v is not None and not isinstance(v, str) and not (isinstance(v, list) and all(isinstance(x, str) for x in v)):
         raise RequestError("stop: must be a string or a list of strings")
+    for k, kind, what in (("stream_options", dict, "an object"), ("chat_template_kwargs", dict, "an object"), ("reasoning_effort", str, "a string"),
+                          ("stream", (bool, int), "true or false")):
+        if p.get(k) is not None and not isinstance(p[k], kind):
+            raise RequestError(f"{k}: must be {what}")
     if p.get("n") not in (None, 1):
         raise RequestError("n: only one answer per request is supported")
 
@@ -757,18 +841,18 @@ def grammar_handle(L, text):
             for b in TOKENS.bytes:
                 at += len(b)
                 offs.append(at)
-            CONSTRAIN["vocab"] = L.solo_vocab_new(blob, (ctypes.c_long * (n + 1))(*offs), n, bytes(TOKENS.special), VOCAB_N)
+            CONSTRAIN["vocab"] = L.neo_vocab_new(blob, (ctypes.c_long * (n + 1))(*offs), n, bytes(TOKENS.special), VOCAB_N)
             if not CONSTRAIN["vocab"]:
-                raise EngineError("constrained output: " + L.solo_open_error().decode("utf-8", "replace"))
+                raise EngineError("constrained output: " + L.neo_open_error().decode("utf-8", "replace"))
         g = G.get(text)
         if g is None:
             err = ctypes.create_string_buffer(1024)
-            g = L.solo_grammar_new(text.encode("utf-8"), err, 1024)
+            g = L.neo_grammar_new(text.encode("utf-8"), err, 1024)
             if not g:
                 raise RequestError("response_format: " + err.value.decode("utf-8", "replace"), "invalid_response_format")
             G[text] = g
             while len(G) > 64:  # constraints keep their own reference, so a grammar can go while one still runs
-                L.solo_grammar_free(G.popitem(last=False)[1])
+                L.neo_grammar_free(G.popitem(last=False)[1])
         else:
             G.move_to_end(text)
         return g
@@ -813,7 +897,7 @@ def constraint_for(p, in_think, tools, choice, forced=None):
     specials = opening[:1] + closing[:1]  # @0 and @1 in the tool grammar
     tool_open = opening[0] if tools and opening and choice != "none" and not strict else -1
     err = ctypes.create_string_buffer(1024)
-    c = L.solo_constraint_new(CONSTRAIN["vocab"], g, 1 if in_think else 0, THINK_END if THINK_END is not None else -1,
+    c = L.neo_constraint_new(CONSTRAIN["vocab"], g, 1 if in_think else 0, THINK_END if THINK_END is not None else -1,
                               (ctypes.c_int * len(eog))(*eog), len(eog), tool_open, (ctypes.c_int * max(1, len(specials)))(*specials),
                               len(specials), err, 1024)
     if not c:
@@ -824,7 +908,7 @@ def constraint_for(p, in_think, tools, choice, forced=None):
 def free_constraint(p):
     c = p.pop("_constraint", None)
     if c:
-        WORKER.engine.L.solo_constraint_free(c)
+        WORKER.engine.L.neo_constraint_free(c)
 
 
 def merge(a, b, prompt_n):
@@ -916,29 +1000,48 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(b)))
         if code == 401:
             self.send_header("WWW-Authenticate", "Bearer")
-        if code == 503:
+        if code in (503, 529):
             self.send_header("Retry-After", "5")
+        if self._anth:
+            self.send_header("request-id", obj.get("request_id") or anthropic_api.new_id("req_"))
         self.end_headers()
         self.wfile.write(b)
 
     _anth = False  # the request speaks Anthropic's API: its errors take Anthropic's shape
 
-    def _fail(self, code, msg, kind="invalid_request_error", what=None):
+    def _fail(self, code, msg, kind="invalid_request_error", what=None, details=None):
         self.log_message("%d: %s", code, msg)
         if self._anth:  # 503 (loading, stopping) is Anthropic's 529 overloaded_error
             code = 529 if code == 503 else 413 if what == "too_large" else code
-            return self._json(code, anthropic_api.error(code, msg))
+            return self._json(code, anthropic_api.error(code, msg, details))
         return self._json(code, serving.error(msg, kind, what))
 
     def _which(self, path):
         self._anth = path.startswith("/v1/messages") or (path.startswith("/v1/models") and "anthropic-version" in self.headers)
 
+    def _unread(self, most=32 << 20, seconds=10):
+        """After an answer that does not need the request's body: reads what the client is still sending, and closes. Without it a
+        client with a long conversation got a broken pipe while it sent, and never saw the answer."""
+        self.close_connection = True
+        end = time.time() + seconds
+        try:
+            left = min(int(self.headers.get("Content-Length") or 0), most)
+            while left > 0 and time.time() < end:
+                self.connection.settimeout(max(0.1, end - time.time()))
+                d = self.rfile.read1(min(left, 1 << 16))
+                if not d:
+                    return
+                left -= len(d)
+        except (OSError, ValueError):
+            pass
+
     def _allowed(self):
         if serving.allowed(self.headers, ARGS.api_key):
             return True
-        self.close_connection = True  # the body, if any, is not read
+        self.close_connection = True
         self._fail(401, "This server needs an API key: send the header 'Authorization: Bearer KEY' (or 'x-api-key: KEY').",
                    what="invalid_api_key")
+        self._unread()
         return False
 
     def do_GET(self):
@@ -955,17 +1058,22 @@ class Handler(BaseHTTPRequestHandler):
             return None
         if self._anth:  # Anthropic's model list (and one model), for a request with anthropic-version
             if path == "/v1/models":
-                return self._json(200, anthropic_api.models(ARGS.alias))
+                return self._json(200, anthropic_api.models(ARGS.alias, context_room()))
             if path == "/v1/models/" + ARGS.alias:
-                return self._json(200, anthropic_api.model(ARGS.alias))
+                return self._json(200, anthropic_api.model(ARGS.alias, context_room()))
             return self._fail(404, f"There is no model {path[len('/v1/models/'):]}; this server has {ARGS.alias}.")
-        if path in ("/v1/models", "/models"):
-            return self._json(200, {"object": "list", "data": [{"id": ARGS.alias, "object": "model", "created": 0,
-                                                                 "owned_by": "project-neo"}]})
+        if path in ("/v1/models", "/models", "/v1/models/" + ARGS.alias):
+            # the two names under which clients look for the context's length (Qwen Code and others)
+            n = POOL.workers[0].engine.n_ctx if ready() else None
+            m = {"id": ARGS.alias, "object": "model", "created": 0, "owned_by": "project-neo", **({"context_length": n, "max_model_len": n} if n else {})}
+            return self._json(200, {"object": "list", "data": [m]} if path.endswith("/models") else m)
+        if path.startswith(("/v1/responses", "/responses")):
+            return responses_api.serve(sys.modules[__name__], self, path)
         if path.startswith("/neo/") and MON is not None:
             return self._neo_get(path)
         if path == "/metrics" and MON is not None:  # Prometheus
-            b = metrics.render(MON).encode()
+            with FIGURES:
+                b = metrics.render(MON).encode()
             self.send_response(200)
             self.send_header("Content-Type", metrics.CONTENT_TYPE)
             self.send_header("Content-Length", str(len(b)))
@@ -976,28 +1084,43 @@ class Handler(BaseHTTPRequestHandler):
             if not ready():
                 return self._fail(503, "The model is still loading.", "server_error", "model_loading")
             # the first card's counters, as before, plus every card's own line (docs/UNITY-PLAN.md)
-            w = POOL.workers[0]
-            e = w.engine
-            s = e.stats()
-            v = e.vram()
-            return self._json(200, {"steps": s[0], "drafted": s[1], "accepted": s[2], "emitted": s[3],
-                                    "n_ctx": e.n_ctx, "batch": e.n_batch,
-                                    "vram_free": v[0], "vram_free_at_start": v[1], "kv_stream": e.kv(),
-                                    "conversations": e.parked(), "storage": e.stored(),
-                                    "cards": POOL.stats()})
+            with FIGURES:
+                w = POOL.workers[0]
+                e = w.engine
+                s = e.stats()
+                v = e.vram()
+                d = {"steps": s[0], "drafted": s[1], "accepted": s[2], "emitted": s[3],
+                                        "n_ctx": e.n_ctx, "batch": e.n_batch,
+                                        "vram_free": v[0], "vram_free_at_start": v[1], "kv_stream": e.kv(),
+                                        "conversations": e.parked(), "storage": e.stored(),
+                                        "cards": POOL.stats()}
+            return self._json(200, d)
         return self._fail(404, f"There is nothing at {path or '/'}.", what="not_found")
+
+    def do_DELETE(self):
+        path = self.path.split("?")[0].rstrip("/")
+        self._which(path)
+        if not self._allowed():
+            return None
+        if path.startswith(("/v1/responses/", "/responses/")):
+            return responses_api.serve(sys.modules[__name__], self, path)
+        return self._fail(404, f"There is nothing to delete at {path or '/'}.", what="not_found")
 
     def _neo_get(self, path):
         q = dict(x.split("=", 1) for x in (self.path.split("?", 1)[1].split("&") if "?" in self.path else []) if "=" in x)
         try:
             if path == "/neo/stats":
-                return self._json(200, MON.stats(q))
+                with FIGURES:
+                    d = MON.stats(q)
+                return self._json(200, d)
             if path == "/neo/settings":
                 return self._json(200, MON.settings())
             if path == "/neo/log":
                 return self._json(200, MON.log(min(max(int(q.get("n", 200)), 10), 2000)))
             if path == "/neo/restart-plan":
-                return self._json(200, MON.restart_plan())
+                with FIGURES:
+                    d = MON.restart_plan()
+                return self._json(200, d)
             if path.startswith("/neo/hardware"):
                 code, obj = MON.hardware("GET", path[len("/neo/hardware"):] or "/state")
                 return self._json(code, obj)
@@ -1024,15 +1147,18 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(code, obj)
         return self._fail(404, f"There is nothing at {path}.", what="not_found")
 
+    streaming = False  # a stream has begun on this connection's current request
+
     def do_POST(self):
+        self.streaming = False
         self._which(self.path.split("?")[0].rstrip("/"))
         if not self._allowed():
             return None
         try:
             n = int(self.headers["Content-Length"])
             if not 0 <= n <= 1 << 28:
-                self.close_connection = True
-                return self._fail(413, "The request is larger than 256 MB.", what="too_large")
+                self._fail(413, "The request is larger than 256 MB.", what="too_large")
+                return self._unread()
         except (TypeError, ValueError):
             self.close_connection = True
             return self._fail(411, "The request needs a valid Content-Length header.")
@@ -1050,6 +1176,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._neo_post(path, p)
             if path in ("/v1/messages", "/v1/messages/count_tokens"):
                 return self.messages(p, path.endswith("count_tokens"))
+            if path.startswith(("/v1/responses", "/responses")):  # OpenAI's Responses API
+                return responses_api.serve(sys.modules[__name__], self, path, p)
             chat = path in ("/v1/chat/completions", "/chat/completions")
             if not chat and path not in ("/v1/completions", "/completions", "/completion"):
                 return self._fail(404, f"There is nothing at {path or '/'}.", what="not_found")
@@ -1072,6 +1200,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._fail(400, str(e), what=e.code)
         except images.ImageError as e:
             return self._fail(400, str(e), what="invalid_image")
+        except serving.Stopping as e:
+            if self.streaming:  # the stream has said it (serving.Client)
+                return self.log_message("an answer was cut off: the server is stopping")
+            return self._fail(503, str(e), "server_error", "stopping")
         except (serving.Gone, BrokenPipeError, ConnectionResetError, TimeoutError):
             self.close_connection = True
             return self.log_message("the client closed the connection")
@@ -1091,7 +1223,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             p, opt = anthropic_api.to_chat(body)
         except anthropic_api.ApiError as e:
-            return self._fail(e.status, str(e))
+            return self._fail(e.status, str(e), details=e.details)
         if not ready():
             return self._fail(503, "The model is still loading; try again in a moment.")
         if POOL.closed and not count:
@@ -1101,19 +1233,24 @@ class Handler(BaseHTTPRequestHandler):
         if count:
             return self._json(200, {"input_tokens": len(ids)})
         key = conversation_key(ids, p.get("_sys_end") or 0, self.headers.get("X-Conversation-Id"))
-        check_length(ids, POOL.workers[0].engine.n_ctx)
+        room = POOL.workers[0].engine.n_ctx - CTX_RESERVE - 1
+        if len(ids) > room:
+            return self._fail(400, anthropic_api.too_long(len(ids), room))
         loop_settings(p)
         stream = p["stream"]
+        if opt["only_read"] and stream:
+            return self._fail(400, "max_tokens: 0 (only read the prompt) needs stream: false")
         mid, model = anthropic_api.new_id(), opt["model"] or ARGS.alias
         client = anthropic_api.Client(self, stream) if stream else serving.Client(self, False)
-        ev = anthropic_api.Events(client, opt["show_thinking"]) if stream else None
+        ev = anthropic_api.Events(client, opt["show_thinking"], "thinking-token-count" in (self.headers.get("anthropic-beta") or "")) if stream else None
         one = p.get("parallel_tool_calls") is False
         forced = choice == "required" or isinstance(choice, dict)
-        names = [t["function"]["name"] for t in tools] if forced else []
+        names = [t["function"]["name"] for t in tools if t["function"]["name"] not in p.get("_withheld", ())] if forced else []
         if isinstance(choice, dict):
             names = [choice["name"]]
             one = one or not choice.get("more")
         reply = tool_calls.Reply(tools, ev.emit if stream else None, one)
+        reply.drop_cut = True
         if tools:
             p["_marks"] = MARKS
         p["_lp"] = None
@@ -1130,9 +1267,11 @@ class Handler(BaseHTTPRequestHandler):
                         r = forced_call(ids, p, reply, client, names, worker) if forced else generate(ids, p, reply.text, client, worker)
                         result["r"] = r
                         finish = reply.finish(r["finish"])
+                        r["limit"] = p["max_tokens"]
+                        r["n_think"] = (r["ids"].index(THINK_END) if THINK_END in r["ids"] else r["n_gen"]) if p["_in_think"] else 0
                         if forced and not reply.calls and finish != "length":
                             raise EngineError("tool_choice asked for a tool call, but the model did not write a valid one")
-                    except serving.Gone:
+                    except (serving.Gone, serving.Stopping):
                         raise
                     except Exception as e:  # noqa
                         if not stream:
@@ -1144,7 +1283,7 @@ class Handler(BaseHTTPRequestHandler):
                     if stream:
                         ev.finish(r, finish)
                         return client.end()
-            return self._json(200, anthropic_api.message(mid, model, reply, r, finish, opt["show_thinking"]))
+            return self._json(200, anthropic_api.message(mid, model, reply, r, finish, opt))
         except BaseException as e:
             result["error"] = e
             raise
@@ -1187,12 +1326,12 @@ class Handler(BaseHTTPRequestHandler):
             elif v[0]:
                 client.send(with_lp(chunk({"reasoning_content" if kind == "reasoning" else "content": v[0]} if chat else v[0]), kind))
 
-        def progress(t0):
+        def progress(t0, engine):
             """return_progress, as llama-server has it: chunks with prompt_progress while the prompt is read."""
             state = {"last": -1, "cache": None, "t": 0.0}
 
             def get():
-                v = (worker.engine if worker is not None else WORKER.engine).progress()
+                v = engine.progress()
                 if v is None or v[1] != len(ids) or v[0] == state["last"] or time.time() - state["t"] < 0.9:
                     return None
                 if state["cache"] is None:
@@ -1237,7 +1376,7 @@ class Handler(BaseHTTPRequestHandler):
                 finish = reply.finish(r["finish"])
                 if forced and not reply.calls and finish != "length":
                     raise EngineError("tool_choice asked for a tool call, but the model did not write a valid one")
-            except serving.Gone:
+            except (serving.Gone, serving.Stopping):
                 raise
             except Exception as e:  # noqa
                 if not stream:
@@ -1286,7 +1425,7 @@ class Nobody:
 NOBODY = Nobody()
 
 
-DISK = None  # the DiskStore the cards share, when several cards store conversations (solo_disk_new)
+DISK = None  # the DiskStore the cards share, when several cards store conversations (neo_disk_new)
 
 
 def storage_on(folder, gb):
@@ -1305,29 +1444,52 @@ def storage_on(folder, gb):
         for w in POOL.workers:
             hold.enter_context(w.queue.turn(NOBODY))
         if POOL.store is None:
-            if es[0].L.solo_storage_attach(es[0].h, folder.encode(), float(gb)) != 0:
-                raise EngineError(es[0].L.solo_open_error().decode("utf-8", "replace"))
+            if es[0].L.neo_storage_attach(es[0].h, folder.encode(), float(gb)) != 0:
+                raise EngineError(es[0].L.neo_open_error().decode("utf-8", "replace"))
+            for e in es[1:]:  # the card's other slots
+                e.L.neo_slot_storage(es[0].h, e.h)
             return
         L = es[0].L
-        fp = L.solo_fingerprint(ARGS.model.encode(), es[0].n_batch, 0 if ARGS.no_mtp else 1)
-        d = L.solo_disk_new(POOL.store, folder.encode(), float(gb), fp)
+        fp = L.neo_fingerprint(ARGS.model.encode(), es[0].n_batch, 0 if ARGS.no_mtp else 1)
+        d = L.neo_disk_new(POOL.store, folder.encode(), float(gb), fp)
         if not d:
-            raise EngineError(L.solo_open_error().decode("utf-8", "replace"))
+            raise EngineError(L.neo_open_error().decode("utf-8", "replace"))
         for e in es:
-            if L.solo_disk_attach(e.h, d) != 0:
+            if L.neo_disk_attach(e.h, d) != 0:
                 raise EngineError("a card does not park conversations (NEO_PARK_GB=0?), so it cannot store them")
         DISK = d
 
 
+def end_answers(limit=20.0):
+    """Cut off the requests that are running (the pool is closed already): each ends after its current step or prompt chunk, and
+    its client is told. Returns the cards, if any, that are still at work after `limit` seconds: nothing may touch them."""
+    STOPPING.set()
+    for w in POOL.workers:
+        if w.engine is not None:
+            w.engine.cancel(True)  # a prompt being read ends after its chunk
+    end = time.time() + limit
+    while True:
+        late = {w.gpu for w in POOL.workers if w.busy or w.queue.busy}
+        if not late or time.time() >= end:
+            return late
+        time.sleep(0.02)
+
+
 def stop_and_store(grace=8.0):
-    """End the server: new requests are refused, the answers being written get `grace` seconds, then every card's
-    conversations (the running one and the parked ones, 2,048 tokens or more) go to storage, if it is on, and the process
-    ends. With storage_on() first, what is in RAM and on the cards survives the restart."""
-    POOL.drain(grace)
+    """End the server: new requests are refused, the answers being written get `grace` seconds and are then cut off, every
+    card's conversations (the running one and the parked ones, 2,048 tokens or more) go to storage, if it is on, and the
+    process ends. With storage_on() first, what is in RAM and on the cards survives the restart. Nothing is freed: the page
+    may still ask for figures, and the process is gone in a moment."""
     try:
-        for w in POOL.workers if KEEP_CONVERSATIONS else ():  # the web page's restart may drop them instead
-            if w.engine is not None and w.engine.stored():  # parked conversations survive a restart when storage is on
-                w.engine.close()
+        POOL.drain(grace)
+        late = end_answers()
+        if late:
+            print(f"neo: card {', '.join(map(str, sorted(late)))} did not finish its step; its conversations are not stored",
+                  file=sys.stderr, flush=True)
+        for w in reversed(POOL.workers) if KEEP_CONVERSATIONS else ():  # the web page's restart may drop them instead
+            if w.engine is not None and w.gpu not in late and w.engine.stored():  # storage is on
+                w.engine.store_all()
+        serving.flushed(2.0)  # the last words of the streams that were cut off
     finally:
         os._exit(0)
 
@@ -1335,6 +1497,7 @@ def stop_and_store(grace=8.0):
 CARDS = {}  # nvidia-smi number -> {"state": loading | ready | removing | failed, "since", "error"}; see cards_state()
 LOAD_S = []  # how long the cards took to load, for the progress of the next one
 CARDS_MU = threading.Lock()
+FIGURES = threading.Lock()  # held while /stats, /metrics or the page reads figures from the engines: a card taken out is closed after that
 
 
 def cards_state():
@@ -1342,7 +1505,9 @@ def cards_state():
     failed), seconds in it, the loading progress from 0 to 1 (an estimate from how long the earlier cards took), and for a
     card in the pool what it is doing."""
     out = []
-    live = {w.gpu: w for w in POOL.workers} if POOL else {}
+    live = {}
+    for w in POOL.workers if POOL else []:
+        live.setdefault(w.gpu, []).append(w)
     with CARDS_MU:
         items = sorted(CARDS.items())
     for g, c in items:
@@ -1354,7 +1519,7 @@ def cards_state():
             e["progress"] = 1.0
         w = live.get(g)
         if w is not None:
-            e.update(busy=w.busy, served=w.served, conversation=w.key is not None)
+            e.update(busy=sum(x.busy for x in w), served=sum(x.served for x in w), conversation=any(x.key is not None for x in w))
         e.pop("since", None)
         out.append(e)
     return out
@@ -1369,10 +1534,41 @@ def _remember_cards():
         c = conf.load(quiet=True)
         if c is None:
             return
-        c["gpus"] = ",".join(str(w.gpu) for w in sorted(POOL.workers, key=lambda w: w.gpu))
+        c["gpus"] = ",".join(str(g) for g in sorted({w.gpu for w in POOL.workers}))
         conf.save(c)
     except Exception as e:  # noqa: BLE001 - the server goes on; the setting is only for the next start
         print(f"neo: neo.conf not updated with the cards: {e}", file=sys.stderr, flush=True)
+
+
+# how a card shares its time between writing and reading prompts when its slots want both: ms of writing for each ms of reading
+BALANCE = {"writing": 1.5, "balanced": 0.6, "reading": 0.2}
+# when several slots have a prompt to read, whose part is next (gate.h); it changes who waits, never an answer
+PROMPT_ORDER = {"turns": 0, "shortest": 1, "order": 2}
+
+
+def slot_workers(gpu, e):
+    """The pool's workers for a card: one for each of its conversation slots."""
+    if ARGS.slots <= 1:
+        return [pool.Worker(None, gpu, e)]
+    e.L.neo_slot_share(e.h, BALANCE[ARGS.balance])
+    e.L.neo_slot_order(e.h, PROMPT_ORDER[ARGS.prompt_order])
+    return [pool.Worker(None, gpu, e if i == 0 else e.at_slot(i), slot=i) for i in range(ARGS.slots)]
+
+
+def set_balance(name):
+    """The balance setting, from now on."""
+    ARGS.balance = name
+    for w in POOL.workers if POOL else []:
+        if ARGS.slots > 1 and w.engine is not None and w.slot == 0:
+            w.engine.L.neo_slot_share(w.engine.h, BALANCE[name])
+
+
+def set_prompt_order(name):
+    """The prompt order setting, from now on."""
+    ARGS.prompt_order = name
+    for w in POOL.workers if POOL else []:
+        if ARGS.slots > 1 and w.engine is not None and w.slot == 0:
+            w.engine.L.neo_slot_order(w.engine.h, PROMPT_ORDER[name])
 
 
 def add_card(gpu, wait=False):
@@ -1391,16 +1587,17 @@ def add_card(gpu, wait=False):
     def run():
         t0 = time.time()
         try:
-            e = Engine(ARGS.lib, ARGS.model, ARGS.ctx, ARGS.batch, not ARGS.no_mtp, not ARGS.no_lookup, device=gpu, store=POOL.store)
+            e = Engine(ARGS.lib, ARGS.model, ARGS.ctx, ARGS.batch, not ARGS.no_mtp, not ARGS.no_lookup, device=gpu, store=POOL.store,
+                       slots=ARGS.slots)
             if e.n_batch != POOL.workers[0].engine.n_batch:  # one fingerprint and one store layout for every card
                 e.close()
                 raise EngineError(f"card {gpu} chose a prompt batch of {e.n_batch}, the others {POOL.workers[0].engine.n_batch} "
                                   "(less free VRAM?); set --batch to the same for all")
-            if DISK is not None and e.L.solo_disk_attach(e.h, DISK) != 0:
+            if DISK is not None and e.L.neo_disk_attach(e.h, DISK) != 0:
                 e.close()
                 raise EngineError(f"card {gpu} does not park conversations, so it cannot share their storage")
             LOAD_S.append(time.time() - t0)
-            POOL.add(pool.Worker(None, gpu, e))
+            POOL.add(*slot_workers(gpu, e))
             with CARDS_MU:
                 CARDS[gpu] = {"state": "ready", "since": time.time()}
             print(f"neo: card {gpu} added in {time.time() - t0:.0f} s", file=sys.stderr, flush=True)
@@ -1426,8 +1623,9 @@ def remove_card(gpu, wait=False, timeout=None):
     w = next((x for x in POOL.workers if x.gpu == gpu), None) if POOL else None
     if w is None:
         raise EngineError(f"card {gpu} is not serving")
-    if len([x for x in POOL.workers if not x.leaving]) < 2:
+    if not [x for x in POOL.workers if x.gpu != gpu and not x.leaving]:
         raise EngineError("the last card cannot be taken out")
+    mine = [x for x in POOL.workers if x.gpu == gpu]
     with CARDS_MU:
         CARDS[gpu] = {"state": "removing", "since": time.time()}
 
@@ -1436,7 +1634,10 @@ def remove_card(gpu, wait=False, timeout=None):
         try:
             moved, tokens = POOL.remove(w, timeout)
             WORKER = POOL.workers[0]
-            w.engine.close()
+            with FIGURES:  # nobody finds the card in the pool any more, and who had found it is done
+                pass
+            for x in reversed(mine):  # its slots; the card is freed with the last
+                x.engine.close()
             with CARDS_MU:
                 CARDS.pop(gpu, None)
             print(f"neo: card {gpu} taken out; {moved} conversations ({tokens} tokens) moved to another card", file=sys.stderr, flush=True)
@@ -1455,18 +1656,28 @@ def remove_card(gpu, wait=False, timeout=None):
 
 def stopper(grace):
     """SIGTERM: new requests are refused, the current answer gets `grace` seconds, then the process ends."""
+    stopping = []  # not POOL.closed: a restart from the web page closes the pool first, and its conversations are stored here
+
     def run():
         stop_and_store(grace)
 
     def handle(sig, frame):
-        if POOL is None or POOL.closed:
+        if POOL is None or stopping:  # nothing to store yet, or a second signal: end now
             os._exit(0)
+        stopping.append(sig)
         threading.Thread(target=run, daemon=True).start()
     signal.signal(signal.SIGTERM, handle)
     signal.signal(signal.SIGINT, handle)
 
 
 class Server(ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        """A connection that ended on its own is a line in the log, not a traceback."""
+        e = sys.exc_info()[1]
+        if isinstance(e, (ConnectionError, TimeoutError)):
+            return sys.stderr.write(f"{time.strftime('%H:%M:%S')} a client closed its connection ({type(e).__name__})\n")
+        return super().handle_error(request, client_address)
+
     daemon_threads = True
     request_queue_size = 64
     address_family = socket.AF_INET
@@ -1480,6 +1691,11 @@ class Server(ThreadingHTTPServer):
 def ready():
     """Whether every card has its model (before that, requests get 503)."""
     return POOL is not None and POOL.loaded()
+
+
+def context_room():
+    """The longest prompt that is taken, in tokens; None while the model loads."""
+    return POOL.workers[0].engine.n_ctx - CTX_RESERVE - 1 if ready() else None
 
 
 def conf_gpu():
@@ -1499,23 +1715,23 @@ def make_store(cards, args):
     (engine/src/model.h, Model::store_sizes). The model checks them again when it attaches, so a disagreement fails at load.
     """
     L = ctypes.CDLL(args.lib)
-    if not hasattr(L, "solo_store_sizes"):
+    if not hasattr(L, "neo_store_sizes"):
         raise EngineError("this engine library cannot share a conversation store between cards (it is older than 0.5.0); "
                           "run ./neo setup, or build it again with engine/build.sh")
-    L.solo_store_sizes.restype = ctypes.c_int
-    L.solo_store_sizes.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.POINTER(ctypes.c_long)]
-    L.solo_store_new.restype = ctypes.c_void_p
-    L.solo_store_new.argtypes = [ctypes.c_long, ctypes.c_long]
-    L.solo_store_budget.argtypes = [ctypes.c_void_p, ctypes.c_long]
-    L.solo_open_error.restype = ctypes.c_char_p
+    L.neo_store_sizes.restype = ctypes.c_int
+    L.neo_store_sizes.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.POINTER(ctypes.c_long)]
+    L.neo_store_new.restype = ctypes.c_void_p
+    L.neo_store_new.argtypes = [ctypes.c_long, ctypes.c_long]
+    L.neo_store_budget.argtypes = [ctypes.c_void_p, ctypes.c_long]
+    L.neo_open_error.restype = ctypes.c_char_p
     s = (ctypes.c_long * 3)()
-    if L.solo_store_sizes(args.model.encode(), 0 if args.no_mtp else 1, s) != 0:
-        raise EngineError(L.solo_open_error().decode("utf-8", "replace"))
-    store = L.solo_store_new(s[0], s[1])
+    if L.neo_store_sizes(args.model.encode(), 0 if args.no_mtp else 1, s) != 0:
+        raise EngineError(L.neo_open_error().decode("utf-8", "replace"))
+    store = L.neo_store_new(s[0], s[1])
     if not store:
         raise EngineError("cannot make the shared conversation store")
     budget = park_budget()
-    L.solo_store_budget(store, budget)
+    L.neo_store_budget(store, budget)
     print(f"neo: one conversation store for {len(cards)} cards: pages of {s[0] / 1048576:.1f} MiB, snapshots of "
           f"{s[1] / 1048576:.1f} MiB, up to {budget / 1e9:.1f} GB", flush=True)
     return store
@@ -1547,7 +1763,7 @@ def main(gpus=None):
     """Serve. gpus: the cards to use (None: the one this process was given, as 0.4.0 did). Several cards share one
     conversation store and one port (docs/UNITY-PLAN.md); multi_gpu_server.py passes the list."""
     global ARGS, POOL, WORKER, TOK, VOCAB, EOG, TEMPLATE, VISION, IMAGE_PAD, VOCAB_N
-    serving.env_compat()  # the old SOLO_* names, before any setting is read and before the engine library loads
+    serving.old_names()  # a note for each SOLO_* setting that is still set: they are not read any more
     ap = argparse.ArgumentParser()
     ap.add_argument("model")
     ap.add_argument("--host", default="127.0.0.1")
@@ -1558,6 +1774,14 @@ def main(gpus=None):
     ap.add_argument("--kv-window", type=int, default=0,
                     help="tokens of K/V per layer kept in VRAM, the rest in system memory (env NEO_KV_WINDOW); unset: the whole context if it "
                     "fits, else as many as fit")
+    ap.add_argument("--slots", type=int, default=int(os.environ.get("NEO_SLOTS") or 1), choices=range(1, 5), metavar="1-4",
+                    help="conversations at once on each card (env NEO_SLOTS); 1 (default): one at a time, the others wait. Each slot "
+                    "has a context of --ctx tokens, and they share the card's speed")
+    ap.add_argument("--balance", default=os.environ.get("NEO_BALANCE") or "balanced", choices=list(BALANCE),
+                    help="with several slots, while one reads a prompt and others write: who goes first (env NEO_BALANCE)")
+    ap.add_argument("--prompt-order", default=os.environ.get("NEO_PROMPT_ORDER") or "shortest", choices=list(PROMPT_ORDER),
+                    help="with several slots, when several prompts wait to be read (env NEO_PROMPT_ORDER): shortest, the one "
+                    "with the least left first (default); turns, a part of each in turn; order, one after the other as they came")
     ap.add_argument("--alias", default="qwen4-35b-a3b")
     ap.add_argument("--reasoning-effort", default="xhigh", choices=["off", "low", "high", "xhigh"])
     ap.add_argument("--loop-guard", default=os.environ.get("NEO_LOOP_GUARD", "nudge"), choices=list(LOOP_MODES),
@@ -1579,9 +1803,12 @@ def main(gpus=None):
                     help="the largest image file accepted, in MB (default 20)")
     ap.add_argument("--image-cache-mb", type=float, default=float(os.environ.get("NEO_IMAGE_CACHE_MB") or 256),
                     help="system memory for the rows of recently encoded images (default 256 MB)")
+    ap.add_argument("--responses-mb", type=float, default=responses_api.STORE_MB,
+                    help="memory for responses kept for previous_response_id (/v1/responses), in MB; 0: none are kept (default 64)")
     ap.add_argument("--lib", default=os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                                   "../engine/build/libneo.so"))
     ARGS = ap.parse_args()
+    responses_api.STORE.resize(ARGS.responses_mb)
     if not serving.is_local(ARGS.host) and not ARGS.api_key and not ARGS.no_key_on_network:
         sys.exit(f"neo: cannot start: --host {ARGS.host} opens the server to the network, and there is no API key. Set NEO_API_KEY "
                  "(or --api-key), or add --no-key-on-network if that is really what you want.")
@@ -1627,7 +1854,7 @@ def main(gpus=None):
         try:
             t0 = time.time()
             got[i] = Engine(ARGS.lib, ARGS.model, ARGS.ctx, ARGS.batch, not ARGS.no_mtp, not ARGS.no_lookup,
-                            device=cards[i], store=store)
+                            device=cards[i], store=store, slots=ARGS.slots)
             LOAD_S.append(time.time() - t0)
         except AttributeError as e:  # a function is missing
             got[i] = f"the engine library belongs to another version ({str(e).split(':')[-1].strip()} is missing). Run ./neo setup, or build "                      "it again with engine/build.sh"
@@ -1643,9 +1870,11 @@ def main(gpus=None):
             # a half-working pool would silently halve the throughput: name the card and stop
             print(f"neo: cannot start: card {cards[i]}: {got[i]}", file=sys.stderr, flush=True)
             os._exit(1)
-    workers = [pool.Worker(i, cards[i], got[i]) for i in range(len(cards))]
+    workers = [w for i in range(len(cards)) for w in slot_workers(cards[i], got[i])]
+    for i, w in enumerate(workers):
+        w.index = i
     CARDS.update({g: {"state": "ready", "since": time.time()} for g in cards})
-    VOCAB_N = got[0].L.solo_n_vocab(got[0].h)  # ids from here on are image tokens (images.py)
+    VOCAB_N = got[0].L.neo_n_vocab(got[0].h)  # ids from here on are image tokens (images.py)
     POOL = pool.Pool(workers, store)
     WORKER = workers[0]  # the paths that do not route (one card)
     # several cards store parked conversations in one place, made here (one card does it itself at load)

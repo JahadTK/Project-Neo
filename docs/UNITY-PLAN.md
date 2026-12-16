@@ -46,34 +46,34 @@ Non-goals for 0.5.0: tensor parallelism (one request across several cards), imag
 
 ## 4. Engine changes (`engine/src`)
 
-All additive: `solo_open` and every existing entry point keep their behaviour, so the 0.4.0 engine file stays usable
+All additive: `neo_open` and every existing entry point keep their behaviour, so the 0.4.0 engine file stays usable
 and `engine/tools/neo_cli.cpp` is untouched.
 
 ### 4.1 New C API (`api.cpp`, `api.h`)
 
 | Function | Purpose |
 | --- | --- |
-| `void* solo_open_dev(path, ctx, batch, mtp, lookup, device)` | `solo_open` with an explicit card. `solo_open` becomes `solo_open_dev(..., 0)`. |
-| `void solo_set_device(h)` | `cudaSetDevice` for the calling thread. Called at the top of `solo_prefill`/`solo_step` so a worker thread never depends on what another thread left current. |
-| `void* solo_store(h)` | The `SlabStore` this context uses, for the next worker. |
-| `void solo_store_budget(store, bytes)` | One budget for the shared store (today each `Generator` sets its own). |
-| `void* solo_conv_export(h, prompt, n)` | Detach the parked conversation matching `prompt` (longest common prefix, engine semantics) and return an opaque handle holding its pages, snapshots, tokens and last token. `NULL` if none is parked. |
-| `int solo_conv_import(h, handle)` | Attach that handle to this context's parked list. `0` = ok. |
-| `int solo_conv_tokens(handle)` | Its token count (for logging and the router). |
-| `void solo_conv_free(handle)` | Give the references back (handle not imported, or import failed). |
+| `void* neo_open_dev(path, ctx, batch, mtp, lookup, device)` | `neo_open` with an explicit card. `neo_open` becomes `neo_open_dev(..., 0)`. |
+| `void neo_set_device(h)` | `cudaSetDevice` for the calling thread. Called at the top of `neo_prefill`/`neo_step` so a worker thread never depends on what another thread left current. |
+| `void* neo_store(h)` | The `SlabStore` this context uses, for the next worker. |
+| `void neo_store_budget(store, bytes)` | One budget for the shared store (today each `Generator` sets its own). |
+| `void* neo_conv_export(h, prompt, n)` | Detach the parked conversation matching `prompt` (longest common prefix, engine semantics) and return an opaque handle holding its pages, snapshots, tokens and last token. `NULL` if none is parked. |
+| `int neo_conv_import(h, handle)` | Attach that handle to this context's parked list. `0` = ok. |
+| `int neo_conv_tokens(handle)` | Its token count (for logging and the router). |
+| `void neo_conv_free(handle)` | Give the references back (handle not imported, or import failed). |
 
 ### 4.2 Internals
 
-1. **`ModelOptions::device`** is set from `solo_open_dev`. `Model` already reads it (`model.cu:204-210`); nothing else
+1. **`ModelOptions::device`** is set from `neo_open_dev`. `Model` already reads it (`model.cu:204-210`); nothing else
    changes.
 2. **Shared store injection.** `Model::store` becomes `std::shared_ptr<SlabStore>`; `ModelOptions` gains
    `std::shared_ptr<SlabStore> store`. The ctor uses the given store, else makes one. On attach it checks page and
    snapshot sizes against the model and throws on a mismatch.
 3. **Serialised loading.** `mem.cpp` keeps process-global state (`sealed`, `lent`, `tmp_at`), and `gpu_lend_end()`
-   throws if another load holds a temporary. Add a load mutex in `api.cpp` around `solo_open_dev` and document the
+   throws if another load holds a temporary. Add a load mutex in `api.cpp` around `neo_open_dev` and document the
    invariant: *model construction is serialised; serving is not.* No change to `mem.cpp`.
 4. **Budget ownership.** `Generator::set_parking(budget, set_store_budget = true)`; the pool passes `false` and sets
-   the one budget through `solo_store_budget`.
+   the one budget through `neo_store_budget`.
 5. **Global eviction.** `Generator::slab_for` can only evict from its own parked list. With a shared budget, worker A
    must be able to make room by asking B to evict. Add `SlabStore::set_reclaim(std::function<void(size_t)>)`, called
    when the store is over budget and the local list is empty; the pool installs a hook that evicts each worker's LRU
@@ -81,8 +81,8 @@ and `engine/tools/neo_cli.cpp` is untouched.
 6. **Shared `DiskStore`.** `Generator::disk` becomes `std::shared_ptr<DiskStore>`; `set_storage` gains an overload
    taking one. The fingerprint is computed once (worker 0) and passed to all workers, and `batch` is fixed and equal
    on every card in multi-card mode, so all workers agree on the fingerprint.
-7. **Handover.** `solo_conv_export` walks the parked list with the same `common()` prefix rule `prefill` uses, moves
-   the `Conv` out of the list (keeping its slab references) and returns it as a handle. `solo_conv_import` pushes it
+7. **Handover.** `neo_conv_export` walks the parked list with the same `common()` prefix rule `prefill` uses, moves
+   the `Conv` out of the list (keeping its slab references) and returns it as a handle. `neo_conv_import` pushes it
    into the target's list. Nothing else in the proven parking code changes.
 8. **A parked list that can be read while its worker is busy.** Export happens from the HTTP thread while the source
    worker may be mid-`prefill` on a *different* conversation, and `prefill` mutates `parked_` (park, resume, evict).
@@ -115,8 +115,8 @@ with no duplicated request path:
 Routing in `Pool.turn(key, client)`:
 
 1. Key → preferred worker. If that worker is idle → take it (its parked conversation resumes in ~20-50 ms).
-2. Preferred worker busy → take an idle worker. If it is not the preferred one, **hand over**: `solo_conv_export` on
-   the preferred worker, `solo_conv_import` on the target, update the affinity. Export needs no lock on the source
+2. Preferred worker busy → take an idle worker. If it is not the preferred one, **hand over**: `neo_conv_export` on
+   the preferred worker, `neo_conv_import` on the target, update the affinity. Export needs no lock on the source
    worker because the conversation is *parked*, and the store is shared.
 3. Preferred worker busy **with this same conversation** → wait for it (serialising one conversation is correct).
 4. No worker idle → wait; a client that disconnects gives up its place (reuse `serving.Queue`'s logic).
@@ -164,7 +164,7 @@ and keeps the single-card fields for compatibility.
 | --- | --- |
 | `test_shared_store` (Phase 0) | One page, two cards, same address, right contents, concurrent reads. |
 | `test_multi_ctx` | Two contexts, two cards, one store: park on A, export, import on B, resume; the next 32 tokens are **bit-identical** to never having moved it. |
-| `test_conv_export` | Export of a missing/evicted conversation returns `NULL`; import twice fails; `solo_conv_free` after a failed import leaks nothing (checked via `solo_store_used`). |
+| `test_conv_export` | Export of a missing/evicted conversation returns `NULL`; import twice fails; `neo_conv_free` after a failed import leaks nothing (checked via `neo_store_used`). |
 | `test_pool` (no GPU) | Affinity, busy reroute, same-conversation serialisation, disconnect while waiting, handover fallback. |
 
 ### 9.2 Server
@@ -193,8 +193,8 @@ Run on the test machine, 3x P100, stock clocks, 175 W, 64K context:
 | Phase | Work | Commit point |
 | --- | --- | --- |
 | 0 | `test_shared_store`; decides §4.3 | `engine: shared store across cards, test` |
-| 1 | Engine API: `solo_open_dev`, `solo_set_device`, store injection, load mutex, budget, reclaim | `engine: device selection and a shared conversation store` |
-| 2 | Handover: `solo_conv_export/import/free`, `test_multi_ctx` | `engine: hand a parked conversation to another card` |
+| 1 | Engine API: `neo_open_dev`, `neo_set_device`, store injection, load mutex, budget, reclaim | `engine: device selection and a shared conversation store` |
+| 2 | Handover: `neo_conv_export/import/free`, `test_multi_ctx` | `engine: hand a parked conversation to another card` |
 | 3 | `server/pool.py` + refactor of `neo_server.py`; single card must still pass `test_api.py` | `server: worker pool, one request path` |
 | 4 | `multi_gpu_server.py`, routing, handover, `/stats` | `server: one port, several cards` |
 | 5 | `./neo` multi-card, doctor | `setup: several cards` |
@@ -307,7 +307,7 @@ cover compared them against the advertised 101 as if they were the same thing.
 | sha256 | `633df9398f68e237e81022830e7bde4db87f7c3c6c213b494059f67f70600c33` |
 | source | `3bd451c5bdcf527ac1aba39949979497e391db4e60eaa0298f05214eab05dc09` (matches this tree) |
 | glibc floor | 2.17; no libstdc++ symbols needed |
-| symbols | `solo_open_dev`, `solo_conv_export`, `solo_store_sizes` and the rest of the 0.5.0 API are present |
+| symbols | `neo_open_dev`, `neo_conv_export`, `neo_store_sizes` and the rest of the 0.5.0 API are present |
 
 Checked by installing it the way `./neo setup` does (`engine.ready_made()` against a local copy of the release file): the
 SHA-256 is verified, the library loads, and a two-card server started from it passes `./neo test`.

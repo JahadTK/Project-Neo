@@ -22,9 +22,13 @@ KEYS = {  # name: (default, what)
     "projector_file": ("", "The image projector's file, if it is not next to the model."),
     "gpus": ("0", "Which cards, by the numbers nvidia-smi shows: one (0) or as many as the computer has (0,1,2,...). They share one port and one model."),
     "context": ("65536", "Context in tokens: 64K (65536), 128K, 256K, 512K, 768K or 1M (1048576). What does not fit on the card stays in memory."),
+    "slots": ("1", "Conversations at once on each card: 1 (the others wait their turn) to 4. Each has the whole context; they share the card's speed and memory."),
+    "balance": ("balanced", "With several slots, when one reads a prompt while others write, who goes first: writing, balanced or reading."),
+    "prompt_order": ("shortest", "With several slots, when several prompts wait to be read: shortest (the least left first), turns (a part of each in turn) or order (one after the other)."),
     "conversations_ram": ("auto", "Memory for conversations that are set aside, in GB: auto, 0 (off) or a number."),
     "conversations_disk": ("0", "Drive space for conversations that do not fit there, in GB. 0: off. The files hold their text."),
     "conversations_folder": ("", "Where those files go (default: .neo/conversations)."),
+    "responses_mb": ("64", "Memory for responses kept for previous_response_id (OpenAI's Responses API), in MB, oldest given up first; never on the drive. 0: none are kept."),
     "port": ("8094", "The port the server listens on."),
     "host": ("127.0.0.1", "127.0.0.1: only this computer. 0.0.0.0: the whole network (an api_key is advised)."),
     "api_key": ("", "Clients must send it as 'Authorization: Bearer KEY'. Empty: no key."),
@@ -108,6 +112,17 @@ def check(k, v):
             v = "1048576"
         if not v.isdigit() or not 1024 <= int(v) <= 1048576:
             raise ValueError("the context is 64K, 128K, 256K, 512K, 768K or 1M (or a number of tokens, at most 1048576)")
+    elif k == "slots":
+        if v not in ("1", "2", "3", "4"):
+            raise ValueError("slots is 1 (one conversation at a time on each card), 2, 3 or 4")
+    elif k == "balance":
+        v = v.lower()
+        if v not in ("writing", "balanced", "reading"):
+            raise ValueError("balance is writing, balanced or reading")
+    elif k == "prompt_order":
+        v = v.lower()
+        if v not in ("turns", "shortest", "order"):
+            raise ValueError("prompt_order is turns, shortest or order")
     elif k in ("conversations_ram", "conversations_disk"):
         v = {"off": "0"}.get(v.lower(), v.lower())
         if not (re.fullmatch(r"\d+(\.\d+)?", v) or (v == "auto" and k == "conversations_ram")):
@@ -160,7 +175,7 @@ def check(k, v):
             raise ValueError(f"{k} is a whole number")
         if k == "image_max_tokens" and not 64 <= int(v) <= 768:
             raise ValueError("image_max_tokens is 64 to 768")
-    elif k in ("stop_grace", "image_max_mb", "image_cache_mb"):
+    elif k in ("stop_grace", "image_max_mb", "image_cache_mb", "responses_mb"):
         if not re.fullmatch(r"\d+(\.\d+)?", v) or float(v) > 100000:
             raise ValueError(f"{k} is a number")
         if k == "image_max_mb" and not 1 <= float(v) <= 200:
@@ -183,12 +198,22 @@ def is_local(host):
     return host in ("localhost", "::1") or host.startswith("127.")
 
 
+# the longest context each slot can have with 2, 3 and 4 of them on a card (measured with the engine, which checks again at start)
+SLOT_CONTEXT = {2: 478208, 3: 289792, 4: 191488}
+
+
 def validate(c):
     for k in KEYS:
         try:
             c[k] = check(k, c[k])
         except ValueError as e:
             raise Stop(f"neo.conf: {k} = {c[k]}: {e}", "Fix it with ./neo config, or in the file itself.")
+    n, ctx = int(c["slots"]), int(c["context"])
+    if ctx > SLOT_CONTEXT.get(n, ctx):
+        fit = [m for m in (3, 2) if m < n and ctx <= SLOT_CONTEXT[m]]
+        raise Stop(f"{n} conversations at once on a card do not fit with a context of {ctx // 1024}K each: with {n}, it can be up to {SLOT_CONTEXT[n] // 1024}K.",
+                   [f"Fewer at once:  ./neo config slots {fit[0] if fit else 1}",
+                    f"Or a shorter context:  ./neo config context {max(v for v in CONTEXTS.values() if v <= SLOT_CONTEXT[n]) // 1024}K"])
     return c
 
 

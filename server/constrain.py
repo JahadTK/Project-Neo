@@ -11,6 +11,8 @@ The grammar language: rules `name ::= expression`, with "literals" (JSON escapes
 take only whole, valid UTF-8 characters, so no string can close, and no answer end, in the middle of one.
 """
 import json
+import math
+import sys
 
 # whitespace between JSON tokens: enough for indentation, never endless (a model drawn to blank space cannot stall on it);
 # before and after the value, a short run only
@@ -36,7 +38,9 @@ ANNOTATIONS = {"title", "description", "default", "examples", "$schema", "$id", 
                "writeOnly", "strict", "name", "additionalItems", "contentMediaType", "contentEncoding"}
 SUPPORTED = {"type", "enum", "const", "properties", "required", "additionalProperties", "items", "prefixItems", "minItems",
              "maxItems", "minLength", "maxLength", "pattern", "format", "anyOf", "oneOf", "allOf", "$ref", "$defs",
-             "definitions", "nullable"}
+             "definitions", "nullable", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"}
+RANGE = ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum")  # enforced for whole numbers, refused for others
+INT_MAX = 10 ** 19 - 1  # the largest whole number the grammar writes (BASE's integer)
 FORMATS = {
     "date": r"[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])",
     "time": r"([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\.[0-9]{1,9})?(Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9])?",
@@ -323,6 +327,50 @@ def regex_grammar(src):
 
 # --------------------------------------------------------------------------------------------------------- schema
 
+def _digits(a, b):
+    """The numbers from a to b, digit strings of the same length, as a grammar expression."""
+    n = len(a)
+    if a == b:
+        return f'"{a}"'
+    if a == "0" * n and b == "9" * n:
+        return "[0-9]" + (f"{{{n},{n}}}" if n > 1 else "")
+    if n == 1:
+        return f"[{a}-{b}]"
+    if a[0] == b[0]:
+        return f'"{a[0]}" {_digits(a[1:], b[1:])}'
+    lo, hi, alts, rest = int(a[0]), int(b[0]), [], n - 1
+    if a[1:] != "0" * rest:
+        alts.append(f'"{lo}" {_digits(a[1:], "9" * rest)}')
+        lo += 1
+    last = None
+    if b[1:] != "9" * rest:
+        last = f'"{hi}" {_digits("0" * rest, b[1:])}'
+        hi -= 1
+    if lo <= hi:
+        alts.append(f"[{lo}-{hi}] " + _digits("0" * rest, "9" * rest))
+    if last:
+        alts.append(last)
+    return alts[0] if len(alts) == 1 else "( " + " | ".join(alts) + " )"
+
+
+def int_range(lo, hi):
+    """The whole numbers from lo to hi (lo <= hi), written without leading zeros, as a grammar expression."""
+    alts = []
+    if lo < 0:
+        alts += [f'"-" {x}' for x in _lengths(max(1, -hi), -lo)]
+    if hi >= 0:
+        alts += _lengths(max(0, lo), hi)
+    return "( " + " | ".join(alts) + " )"
+
+
+def _lengths(a, b):
+    """int_range for 0 <= a <= b: one expression for each number of digits."""
+    out = []
+    for n in range(len(str(a)), len(str(b)) + 1):
+        out.append(_digits(str(max(a, 10 ** (n - 1) if n > 1 else 0)), str(min(b, 10 ** n - 1))))
+    return out
+
+
 class Schema:
     def __init__(self, root, prefix="s"):
         self.root = root
@@ -376,6 +424,29 @@ class Schema:
             self.fail(path, f"{key} above {MAX_LEN} is not supported")
         return v
 
+    def integer(self, s, path):
+        """A whole number with limits. Limits further out than the grammar's own largest number change nothing."""
+        lo, hi = -INT_MAX, INT_MAX
+        for k in RANGE:
+            v = s.get(k)
+            if v is None:
+                continue
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v:
+                self.fail(path, f"{k} must be a number")
+            if v in (float("inf"), float("-inf")):
+                v = INT_MAX + 1 if v > 0 else -INT_MAX - 1
+            if k == "minimum":
+                lo = max(lo, math.ceil(v))
+            elif k == "maximum":
+                hi = min(hi, math.floor(v))
+            elif k == "exclusiveMinimum":
+                lo = max(lo, math.floor(v) + 1)
+            else:
+                hi = min(hi, math.ceil(v) - 1)
+        if lo > hi:
+            self.fail(path, "no whole number is within " + " and ".join(f"{k} {s[k]}" for k in RANGE if s.get(k) is not None))
+        return "integer" if (lo, hi) == (-INT_MAX, INT_MAX) else int_range(lo, hi)
+
     def expr(self, s, path):
         """The grammar expression for schema s."""
         if s is True or s == {}:
@@ -388,6 +459,11 @@ class Schema:
         if unknown:
             self.fail(path, "not supported: " + ", ".join(sorted(unknown)) + " (the server enforces every keyword it accepts; "
                       "remove these or check them yourself)")
+        ranged = [k for k in RANGE if s.get(k) is not None]
+        if ranged and (("enum" in s or "const" in s) or "integer" not in (s["type"] if isinstance(s.get("type"), list) else [s.get("type")])
+                       or "number" in (s["type"] if isinstance(s.get("type"), list) else [])):
+            self.fail(path, "not supported: " + ", ".join(ranged) + " (the server enforces them for type integer only; remove "
+                      "these or check them yourself)")
         if "$ref" in s:
             if len([k for k in s if k not in ANNOTATIONS and k not in ("$ref", "$defs", "definitions")]):
                 self.fail(path, "$ref next to other keywords is not supported")
@@ -437,6 +513,8 @@ class Schema:
         return alts[0] if len(alts) == 1 else "( " + " | ".join(alts) + " )"
 
     def typed(self, t, s, path):
+        if t == "integer" and any(s.get(k) is not None for k in RANGE):
+            return self.integer(s, path)
         if t in ("boolean", "null", "integer", "number"):
             return t
         if t == "string":
@@ -582,6 +660,40 @@ def _kinds(s, root):
     return tool_calls.kinds(s, root)
 
 
+TEXT_LEN = 1000  # the largest minLength or maxLength held for a parameter that is written as plain text
+NOTED = set()  # the notes already in the log
+
+
+def _note(tool, param, keys):
+    """One line in the log for what a strict tool asks for and the server does not hold the model to."""
+    line = f"neo: strict tool {tool}, parameter {param}: not enforced: {', '.join(sorted(keys))}"
+    if keys and line not in NOTED and len(NOTED) < 1000:
+        NOTED.add(line)
+        print(line, file=sys.stderr, flush=True)
+
+
+def _text_param(s, path):
+    """(the grammar of a parameter that is text, the keywords it does not hold). The value stands in the call as it is, not as JSON,
+    and ends at P_END. With a limit on its length it must not hold P_END's beginning, or the count could go on past the end: it
+    is one line of any characters, or lines without "<"."""
+    left = {k for k in s if k not in ANNOTATIONS and k not in ("type", "enum", "pattern", "format", "minLength", "maxLength", "$defs", "definitions")}
+    size = {k for k in ("minLength", "maxLength") if k in s}
+    if "enum" in s:
+        return "( " + " | ".join(lit(str(x)) for x in s["enum"]) + " )", left
+    src = s.get("pattern") or FORMATS.get(s.get("format"))
+    if src:
+        return Regex(src.strip("^$"), where=path).compile(), left | size
+    n = {k: s[k] for k in size if isinstance(s[k], int) and not isinstance(s[k], bool) and 0 <= s[k] <= TEXT_LEN}
+    left |= size - set(n)
+    lo, hi = n.get("minLength", 0), n.get("maxLength")
+    if hi is not None and hi < lo:  # nothing can satisfy both
+        hi, left = None, left | {"maxLength"}
+    if hi is not None or lo:
+        one = " | ".join(rep(c, lo, hi if hi is not None else lo) for c in ("[^\\n]", "[^<]"))
+        return f"( {one} )" + ("" if hi is not None else " param-text"), left
+    return "param-text", left
+
+
 def tool_grammar(tools, one=False, answer=None, forced=None):
     """The answer as tool calls in the model's format, the arguments of strict tools held to their schemas.
 
@@ -590,7 +702,7 @@ def tool_grammar(tools, one=False, answer=None, forced=None):
     server has opened ("\\n<function=NAME>\\n" written): the answer starts with that call's parameters.
     Control tokens: @0 is <tool_call>, @1 </tool_call>."""
     sc = Schema({}, prefix="t")
-    fns, by = [], {}
+    fns, by, extra = [], {}, []
     for t in tools:
         f = t["function"]
         name, params = f["name"], f.get("parameters") or {}
@@ -598,6 +710,8 @@ def tool_grammar(tools, one=False, answer=None, forced=None):
         sc.refs = {}
         r = sc.name("tool-" + name)
         if f.get("strict"):
+            own = f.get("grammar") or {}  # parameters with a grammar of their own (lark.py): (expression, rules)
+            extra += [x for _, rules in own.values() for x in rules]
             props = params.get("properties") or {}
             if not isinstance(props, dict):
                 raise SchemaError(f"tools: {name}: parameters.properties must be an object")
@@ -608,13 +722,18 @@ def tool_grammar(tools, one=False, answer=None, forced=None):
                     raise SchemaError(f"tools: {name}: a parameter name cannot hold <, > or a newline")
                 ks = _kinds(v, params)
                 path = f"tools/{name}/parameters/properties/{k}"
-                if ks == {"string"} and isinstance(v, dict) and "enum" in v:
-                    val = "( " + " | ".join(lit(str(x)) for x in v["enum"]) + " )"
-                elif ks == {"string"} and isinstance(v, dict) and ("pattern" in v or "format" in v):
-                    src = v.get("pattern") or FORMATS.get(v.get("format"))
-                    val = Regex(src.strip("^$"), where=path).compile() if src else "param-text"
+                w = v
+                for _ in range(8):  # an enum of its own is often a reference (pydantic)
+                    w = sc.resolve(w["$ref"], path)[0] if isinstance(w, dict) and isinstance(w.get("$ref"), str) else w
+                if k in own:
+                    val = own[k][0]
+                elif ks == {"string"} and isinstance(w, dict) and not any(x in w for x in ("anyOf", "oneOf", "allOf")):
+                    val, left = _text_param(w, path)
+                    _note(name, k, left)
                 elif not ks or "string" in ks:
                     val = "param-text"  # text as it is (the parser keeps it a string)
+                    _note(name, k, {x for x in (w if isinstance(w, dict) else {}) if x not in ANNOTATIONS and x not in (
+                        "type", "nullable", "anyOf", "oneOf", "$defs", "definitions", "properties", "items")})
                 else:
                     val = sc.expr(v, "/" + path)  # JSON of the schema
                 one_p = f'{lit("<parameter=" + k + ">")} "\\n" {val} {lit(P_END)} "\\n"'
@@ -634,7 +753,7 @@ def tool_grammar(tools, one=False, answer=None, forced=None):
         root = "free-text ( calls lead )?"
     else:
         root = f"( lead {answer} lead ) | ( lead calls lead )"
-    lines = [f"root ::= {root}"] + [f"{k} ::= {v}" for k, v in sc.rules.items()] + BASE + [
+    lines = [f"root ::= {root}"] + [f"{k} ::= {v}" for k, v in sc.rules.items()] + extra + BASE + [
     ] + avoid(P_END, "param-text") + [
         'call-text ::= [^\\x00]*',  # any text (control tokens are never text)
         'free-text ::= [^\\x00]*']
@@ -656,7 +775,8 @@ def dedupe(text):
 
 
 def strict_tools(tools):
-    return bool(tools) and any((t.get("function") or {}).get("strict") is True for t in tools)
+    """Whether calls are constrained: a strict tool, or only some of the tools allowed (responses_api.py)."""
+    return bool(tools) and any((t.get("function") or {}).get(k) is True for t in tools for k in ("strict", "only"))
 
 
 def instruction(p):

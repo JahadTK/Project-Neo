@@ -8,7 +8,7 @@
 #include <cstdio>
 #include <vector>
 
-using namespace solo;
+using namespace neo;
 
 constexpr int NE = 2048, NM = 40;
 constexpr size_t RB = 272, MB = (size_t)4 * NE * RB;

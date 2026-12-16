@@ -6,7 +6,7 @@
 #include "gemmh.cuh"
 #include "gemmn.cuh"
 
-namespace solo {
+namespace neo {
 void gemmn_set_dbg_a(int v);
 void gemmn_set_dbg_b(int v);
 void gemmn_set_dbg_c(int v);
@@ -32,4 +32,4 @@ template void launchN<T_IQ3_S>(const DW&, const __half*, const float*, const flo
                            const int*, const GTile*, const int*, int, int, int, cudaStream_t, int, float*, size_t);
 void gemmn_set_dbg(int v) { gemmn_set_dbg_a(v); gemmn_set_dbg_b(v); gemmn_set_dbg_c(v); }
 void gemmn_set_dbg_a(int v) { CK(cudaMemcpyToSymbol(g_gn_dbg, &v, sizeof v)); }
-}  // namespace solo
+}  // namespace neo

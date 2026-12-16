@@ -1,7 +1,7 @@
 // Project Neo: the vision encoder's AVX2 kernels (vision_kernels.cpp). Called only when the CPU has AVX2.
 #pragma once
 
-namespace solo {
+namespace neo {
 namespace vision {
 
 float dot_avx2(const float* r, const float* x, int K);
@@ -21,4 +21,4 @@ void gemm_avx512(const float* W, const float* X, float* Y, int M, int K, int T, 
 void attention_avx512(const float* q, const float* k, const float* v, float* out, int N, int HD, int nq);
 
 }  // namespace vision
-}  // namespace solo
+}  // namespace neo

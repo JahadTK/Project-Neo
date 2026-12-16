@@ -13,7 +13,7 @@
 #include <vector>
 #include <algorithm>
 
-using namespace solo;
+using namespace neo;
 static int g_dbg = 0;
 
 constexpr int NE = 2048, NM = 40, NR = 260, KD = 4 * NE;

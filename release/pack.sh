@@ -14,7 +14,6 @@ if strings -a "$L" | grep -E "/home/|/root/|/run/media|/mnt/|$USER@" | head -3 |
 echo "highest glibc symbol: $(objdump -T "$L" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1); libstdc++ symbols needed: $(objdump -T "$L" | grep -cE 'UND.*(GLIBCXX|CXXABI)' || true)"
 D=neo-engine-$V-linux-x86_64
 mkdir "$W/$D"; cp "$L" "$ROOT/release/NOTICE.txt" "$ROOT/LICENSE" "$W/$D/"
-ln -s libneo.so "$W/$D/libsolo_api.so"  # its name before 0.8.0, for 0.8 and 0.9
 tar -C "$W" --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 -cf - "$D" | gzip -9n > "$OUT/$D.tar.gz"
 cp "$W/neo_cli" "$OUT/"
 python3 -I - "$ROOT" "$OUT/$D.tar.gz" "$V" <<'P'

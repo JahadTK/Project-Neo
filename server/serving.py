@@ -13,25 +13,26 @@ from collections import deque
 PING = 10.0  # seconds of silence after which a stream sends a comment, so that clients and proxies do not time out
 
 
-def env_compat(environ=None, log=None):
-    """The settings were called SOLO_* before 0.8.0. Each SOLO_X becomes NEO_X (unless NEO_X is set: the new name wins) and
-    is then removed, with one line in the log per name, so the engine sees only the new names and the note comes once.
-    The old names work in 0.8 and 0.9; 0.10.0 drops them. Returns the old names found."""
+def old_names(environ=None, log=None):
+    """The settings were called SOLO_* before 0.8.0, and 0.10.0 no longer reads those names. One line in the log for each that
+    is still set, so a setting does not stop working unnoticed. Returns them."""
     environ = os.environ if environ is None else environ
     log = log or (lambda m: print(m, file=sys.stderr, flush=True))
-    found = []
-    for k in sorted(x for x in environ if x.startswith("SOLO_") and len(x) > 5):
-        v, n = environ.pop(k), "NEO_" + k[5:]
-        differs = n in environ and environ[n] != v
-        environ.setdefault(n, v)
-        log(f"neo: {k} is now called {n}; the old name works until 0.10.0"
-            + (" (both are set, to different values: the new name's is used)" if differs else ""))
-        found.append(k)
+    found = sorted(k for k in environ if k.startswith("SOLO_") and len(k) > 5)
+    for k in found:
+        log(f"neo: {k} is set but not read any more; its name is NEO_{k[5:]}")
     return found
 
 
 class Gone(Exception):
     """The client closed the connection."""
+
+
+class Stopping(Exception):
+    """The server is ending: an answer is cut off, or a request that waits is not served."""
+
+    def __init__(self, msg="The server is stopping, so this answer was not finished. Ask again when it is back."):
+        super().__init__(msg)
 
 
 def allowed(headers, key):
@@ -99,6 +100,17 @@ class Queue:
                 self.cv.wait(0.2)
 
 
+CLIENTS = set()  # the streams with something still to send (flushed)
+BACKLOG = 64 << 20  # bytes kept for a client that does not read; an answer waits for it only beyond that
+
+
+def flushed(seconds):
+    """Waits until every stream has sent what it has, no longer than `seconds`: the process is about to end."""
+    end = time.time() + seconds
+    while CLIENTS and time.time() < end:
+        time.sleep(0.02)
+
+
 class Client:
     """One request's connection. While its request runs, a thread watches it: on_gone() once when the client leaves, and for a
     stream a comment after every PING seconds of silence, or progress reports if the request asked for them."""
@@ -112,6 +124,8 @@ class Client:
         self.done = threading.Event()
         self.on_gone = None
         self.progress = None  # a function that gives the next progress chunk, or None
+        self.out, self.size, self.more, self.sender = deque(), 0, threading.Condition(), None  # what is still to be sent
+        self.plain = getattr(handler, "request_version", "") == "HTTP/1.0"  # such a client does not know chunks: the end is the close
 
     # the stream's first bytes, its keep-alive, its last bytes (the Anthropic API changes them)
     HELLO, PING, DONE = b": connected\n\n", b": waiting\n\n", b"data: [DONE]\n\n"
@@ -131,19 +145,78 @@ class Client:
 
     def __enter__(self):
         if self.stream:
+            self.h.streaming = True  # from here on an error goes into the stream
             self.h.send_response(200)
             self.h.send_header("Content-Type", "text/event-stream")
             self.h.send_header("Cache-Control", "no-cache")
             self.h.send_header("X-Accel-Buffering", "no")
-            self.h.send_header("Transfer-Encoding", "chunked")
+            if self.plain:
+                self.h.send_header("Connection", "close")
+                self.h.close_connection = True
+            else:
+                self.h.send_header("Transfer-Encoding", "chunked")
             self.h.end_headers()
+            self.sender = threading.Thread(target=self._send, daemon=True)
+            self.sender.start()
             if self.HELLO:
                 self.write(self.HELLO)
         threading.Thread(target=self._watch, daemon=True).start()
         return self
 
-    def __exit__(self, *a):
+    def __exit__(self, kind=None, e=None, tb=None):
+        if self.stream and isinstance(e, Stopping) and not self.done.is_set():
+            try:
+                self.cut(str(e))
+            except Gone:
+                pass
         self.done.set()
+        if self.sender:  # the card is free by now: only this connection waits until the client has read the rest
+            if isinstance(e, Gone):
+                self.left = True
+            with self.more:
+                self.more.notify_all()
+            self.sender.join()
+
+    def _send(self):
+        """Sends what write() collects. A client that reads slowly, or not at all, holds up this thread and not the card."""
+        CLIENTS.add(self)
+        try:
+            while True:
+                with self.more:
+                    while not self.out and not self.left and not self.done.is_set():
+                        self.more.wait(1)
+                    if self.left or not self.out:
+                        return
+                    data = b"".join(self.out)
+                    self.out.clear()
+                self.h.wfile.write(data)
+                self.h.wfile.flush()
+                with self.more:
+                    self.size -= len(data)
+                    self.more.notify_all()
+        except (OSError, ValueError):
+            self.left = True
+            if self.on_gone and not self.done.is_set():
+                self.on_gone()
+        finally:
+            CLIENTS.discard(self)
+            with self.more:
+                self.more.notify_all()
+
+    def _put(self, data):
+        if self.left:
+            raise Gone()
+        with self.more:
+            while self.size > BACKLOG and not self.left:
+                self.more.wait(1)
+            self.out.append(data)
+            self.size += len(data)
+            self.more.notify_all()
+
+    def cut(self, msg):
+        """The server stops in the middle of this stream: its last chunk says so."""
+        self.send(error(msg, "server_error", "stopping"))
+        self.end()
 
     def _watch(self):
         while not self.done.wait(0.5):
@@ -165,12 +238,7 @@ class Client:
         with self.lock:
             if self.done.is_set():
                 return
-            try:
-                self.h.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
-                self.h.wfile.flush()
-            except (OSError, ValueError):
-                self.left = True
-                raise Gone()
+            self._put(data if self.plain else b"%x\r\n%s\r\n" % (len(data), data))
             self.last = time.time()
 
     def send(self, obj):
@@ -179,10 +247,7 @@ class Client:
     def end(self):
         if self.DONE:
             self.write(self.DONE)
-        self.done.set()
         with self.lock:
-            try:
-                self.h.wfile.write(b"0\r\n\r\n")
-                self.h.wfile.flush()
-            except (OSError, ValueError):
-                raise Gone()
+            if not self.plain:
+                self._put(b"0\r\n\r\n")
+            self.done.set()

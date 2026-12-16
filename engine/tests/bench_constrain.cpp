@@ -17,7 +17,7 @@
 #include <fstream>
 #include <sstream>
 
-using namespace solo;
+using namespace neo;
 using clk = std::chrono::steady_clock;
 
 static double pct(std::vector<double> v, double p) {

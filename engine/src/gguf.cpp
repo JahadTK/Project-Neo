@@ -9,7 +9,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-namespace solo {
+namespace neo {
 
 namespace {
 
@@ -213,4 +213,4 @@ const GTensor& GGUF::need(const std::string& name) const {
     return *t;
 }
 
-}  // namespace solo
+}  // namespace neo

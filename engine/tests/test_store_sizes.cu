@@ -1,4 +1,4 @@
-// test_store_sizes: the store sizes computed from the model file alone (solo_store_sizes) must be exactly what the loaded
+// test_store_sizes: the store sizes computed from the model file alone (neo_store_sizes) must be exactly what the loaded
 // model uses (page_bytes, state_bytes). The pool makes the one shared store from the former before any card loads, so a
 // disagreement would show up as a wrong page or a snapshot that does not fit.
 //
@@ -19,16 +19,16 @@ int main(int argc, char** argv) {
     setenv("NEO_KV_STREAM", "1", 0);
     void* L = dlopen(lib.c_str(), RTLD_NOW);
     if (!L) { fprintf(stderr, "cannot load %s: %s\n", lib.c_str(), dlerror()); return 2; }
-    auto sizes = (int(*)(const char*, int, long*))dlsym(L, "solo_store_sizes");
-    auto open_dev = (void*(*)(const char*, int, int, int, int, int, void*))dlsym(L, "solo_open_dev");
-    auto store_new = (void*(*)(long, long))dlsym(L, "solo_store_new");
-    auto store_free = (void(*)(void*))dlsym(L, "solo_store_free");
-    auto close_ = (void(*)(void*))dlsym(L, "solo_close");
-    auto err = (const char*(*)())dlsym(L, "solo_open_error");
+    auto sizes = (int(*)(const char*, int, long*))dlsym(L, "neo_store_sizes");
+    auto open_dev = (void*(*)(const char*, int, int, int, int, int, void*))dlsym(L, "neo_open_dev");
+    auto store_new = (void*(*)(long, long))dlsym(L, "neo_store_new");
+    auto store_free = (void(*)(void*))dlsym(L, "neo_store_free");
+    auto close_ = (void(*)(void*))dlsym(L, "neo_close");
+    auto err = (const char*(*)())dlsym(L, "neo_open_error");
     if (!sizes || !open_dev || !store_new) { fprintf(stderr, "this library has no store API\n"); return 2; }
 
     long s[3] = {0, 0, 0};
-    if (sizes(model, 1, s) != 0) { fprintf(stderr, "solo_store_sizes: %s\n", err()); return 1; }
+    if (sizes(model, 1, s) != 0) { fprintf(stderr, "neo_store_sizes: %s\n", err()); return 1; }
     printf("from the file: page %ld bytes, snapshot %ld bytes, %ld attention layers\n", s[0], s[1], s[2]);
 
     // a store of exactly those sizes must be accepted, and one page short must be refused. (One byte less would not do:

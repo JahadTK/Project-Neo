@@ -19,7 +19,7 @@ for row in r:
     if len(row) <= ni or not row[di] or row[ni].startswith("[CUDA"):
         continue
     name = re.sub(r"\(.*", "", row[ni]).replace("void ", "")
-    name = re.sub(r"solo::(_GLOBAL__N__\w+::)?", "", name)
+    name = re.sub(r"neo::(_GLOBAL__N__\w+::)?", "", name)
     rows.append((float(row[si]) * ss, float(row[di]) * ds, name))
 rows = rows[int(len(rows) * 0.4):]
 by = defaultdict(list)

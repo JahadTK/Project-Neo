@@ -37,21 +37,21 @@ class Vision:
 
     def __init__(self, lib, path, cache_mb=256):
         L = ctypes.CDLL(lib) if isinstance(lib, str) else lib
-        L.solo_vis_open.restype = ctypes.c_void_p
-        L.solo_vis_open.argtypes = [ctypes.c_char_p]
-        L.solo_vis_error.restype = ctypes.c_char_p
-        L.solo_vis_close.argtypes = [ctypes.c_void_p]
-        L.solo_vis_dim.argtypes = [ctypes.c_void_p]
-        L.solo_vis_max_tokens.argtypes = [ctypes.c_void_p]
-        L.solo_vis_probe.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.POINTER(ctypes.c_int)]
-        L.solo_vis_encode.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_void_p, ctypes.c_long,
+        L.neo_vis_open.restype = ctypes.c_void_p
+        L.neo_vis_open.argtypes = [ctypes.c_char_p]
+        L.neo_vis_error.restype = ctypes.c_char_p
+        L.neo_vis_close.argtypes = [ctypes.c_void_p]
+        L.neo_vis_dim.argtypes = [ctypes.c_void_p]
+        L.neo_vis_max_tokens.argtypes = [ctypes.c_void_p]
+        L.neo_vis_probe.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.POINTER(ctypes.c_int)]
+        L.neo_vis_encode.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_void_p, ctypes.c_long,
                                       ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_double)]
         self.L = L
-        self.v = L.solo_vis_open(path.encode())
+        self.v = L.neo_vis_open(path.encode())
         if not self.v:
-            raise OSError(f"the image encoder cannot load {path}: {L.solo_vis_error().decode(errors='replace')}")
-        self.dim = L.solo_vis_dim(self.v)
-        self.max_tokens = L.solo_vis_max_tokens(self.v)
+            raise OSError(f"the image encoder cannot load {path}: {L.neo_vis_error().decode(errors='replace')}")
+        self.dim = L.neo_vis_dim(self.v)
+        self.max_tokens = L.neo_vis_max_tokens(self.v)
         st = os.stat(path)
         # what an image's rows depend on besides its bytes: the projector and the size cap
         self.tag = f"{os.path.basename(path)}|{st.st_size}|{int(st.st_mtime)}|{self.max_tokens}".encode()
@@ -64,8 +64,8 @@ class Vision:
     def probe(self, data):
         """(width, height, nx, ny) from the header, or ImageError."""
         info = (ctypes.c_int * 6)()
-        if self.L.solo_vis_probe(self.v, data, len(data), info) != 0:
-            raise ImageError(self.L.solo_vis_error().decode(errors="replace"))
+        if self.L.neo_vis_probe(self.v, data, len(data), info) != 0:
+            raise ImageError(self.L.neo_vis_error().decode(errors="replace"))
         return info[0], info[1], info[4], info[5]
 
     def rows(self, img):
@@ -81,8 +81,8 @@ class Vision:
         info = (ctypes.c_int * 6)()
         ms = (ctypes.c_double * 2)()
         t0 = time.time()
-        if self.L.solo_vis_encode(self.v, img.data, len(img.data), out, n, info, ms) != 0:
-            raise ImageError(self.L.solo_vis_error().decode(errors="replace"))
+        if self.L.neo_vis_encode(self.v, img.data, len(img.data), out, n, info, ms) != 0:
+            raise ImageError(self.L.neo_vis_error().decode(errors="replace"))
         took = (time.time() - t0) * 1e3
         if (info[4], info[5]) != (img.nx, img.ny):  # cannot happen: probe and encode size the image the same way
             raise ImageError(f"the image encoded to {info[4]}x{info[5]} tokens, not the {img.nx}x{img.ny} expected")
@@ -263,7 +263,7 @@ def positions(n, found):
 
 
 class Feed:
-    """The engine's side of one prefill: which images to encode, and where their rows are (solo_prefill_images)."""
+    """The engine's side of one prefill: which images to encode, and where their rows are (neo_prefill_images)."""
 
     def __init__(self, vision, found):
         self.vision = vision
@@ -274,6 +274,7 @@ class Feed:
         self.encoded = self.cached = 0
         self.encode_ms = 0.0
         self.asked_from = None
+        self.stop = lambda: False  # looked at between two images: the server is ending
         self.prep = PREP_FN(self._prepare)
         self.row = ROW_FN(self._row)
 
@@ -283,6 +284,8 @@ class Feed:
             for k, (s, img) in enumerate(self.found):
                 if s + img.n <= start or k in self.rows:
                     continue
+                if self.stop():
+                    return 1
                 try:
                     r, enc, ms = self.vision.rows(img)
                 except ImageError as e:

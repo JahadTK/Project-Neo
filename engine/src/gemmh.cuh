@@ -19,7 +19,7 @@
 #error "gemmh.cuh: fp16 activations may be subnormal and the denormal guards apply: do not build with --use_fast_math"
 #endif
 
-namespace solo {
+namespace neo {
 
 template <int T> __host__ __device__ constexpr bool gh_type() {
     return T == T_Q8_0 || T == T_Q8L || T == T_Q4_K || T == T_Q5_K || T == T_Q6_K || T == T_IQ4_XS || T == T_Q4L ||
@@ -254,4 +254,4 @@ __device__ __forceinline__ void dqi(const uint8_t* __restrict__ row, int sb, int
     }
 }
 
-}  // namespace solo
+}  // namespace neo

@@ -5,7 +5,7 @@
 #include "matvec.h"
 #include "kvs.h"
 
-namespace solo {
+namespace neo {
 
 // hyper-connections
 void hc_init(const float* x0, float* res, int T, int n_embd, int hc, cudaStream_t st);
@@ -81,15 +81,15 @@ void ple_commit(const float* B, const float* conv_w, float* hist, int n, int C, 
 // misc
 void bf16_rows_to_f32(const uint16_t* src, float* dst, int n, cudaStream_t st);
 
-}  // namespace solo
+}  // namespace neo
 
-namespace solo {
+namespace neo {
 void mtp_prep(const float* x0, const float* hin, const float* enorm, const float* hnorm, float* eh, int T, int n_embd,
               int hc, float eps, cudaStream_t st);
 }
 
 #include "gemm.h"
-namespace solo {
+namespace neo {
 // expert kernels for windows grouped by expert (tiles from moe_build_tiles with tile width 16): each expert's rows
 // are read and decoded once per window. eg/eu/yp are indexed by pair (token*n_used + slot).
 void moe_gate_up_g(const DW& g, const DW& u, const float* x, const int* pairs, const int* toks, const GTile* tiles,
@@ -97,12 +97,12 @@ void moe_gate_up_g(const DW& g, const DW& u, const float* x, const int* pairs, c
 void moe_down_g(const DW& d, const float* h, const int* pairs, const GTile* tiles, const int* ntiles, int max_tiles,
                 float* yp, cudaStream_t st);
 }
-namespace solo {
+namespace neo {
 // shared expert for small windows: moe[t] += (Wd silu(Wg x) (Wu x)) * sigmoid(w_sg . x), two launches
 void shared_ffn(const DW& g, const DW& u, const DW& d, const float* wsg, const float* x, float* h, float* sg,
                 float* moe, int T, cudaStream_t st);
 }
-namespace solo {
+namespace neo {
 // hc mixer tail (hc_lo + up-projection + hc_mix) in one launch, for small windows
 uint32_t i3l_repack(uint8_t* d, int64_t K, int64_t nrows, cudaStream_t st);
 uint32_t d2l_repack(uint32_t type, uint8_t* d, int64_t K, int64_t nrows, cudaStream_t st);
@@ -115,7 +115,7 @@ size_t hc_tail_vram();    // bytes hc_tail_init takes
 void hc_up_mix(const DW& up, const float* part, int P, int nr, bool has_inject, const float* xn, float* mixed, float* inject,
                int T, int n_embd, cudaStream_t st);
 }
-namespace solo {
+namespace neo {
 // GDN core for small windows in one launch: beta/alpha from W_ba (BF16), gates, delta rule, gated RMS norm;
 // writes beta and g (for the deferred-commit replay) and the normalized outputs
 void gdn_fused(const float* qkv, const float* x, const uint16_t* wba, const float* dt, const float* a, float* state,

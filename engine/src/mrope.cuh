@@ -5,7 +5,7 @@
 // docs/VISION-NOTES.md.
 #pragma once
 
-namespace solo {
+namespace neo {
 
 struct Pos4 {
     int t, h, w, s;
@@ -25,4 +25,4 @@ __device__ __forceinline__ int mrope_pos(const Pos4& p, int pair, const int* sec
     return p.s;
 }
 
-}  // namespace solo
+}  // namespace neo

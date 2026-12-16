@@ -15,7 +15,7 @@
 
 #include "qtypes.h"
 
-namespace solo {
+namespace neo {
 
 __device__ __forceinline__ float bf16_to_f(uint16_t h) { return __uint_as_float(((uint32_t)h) << 16); }
 
@@ -259,7 +259,7 @@ template <> __device__ __forceinline__ void dq8<T_IQ4_XS>(const uint8_t* __restr
     for (int i = 0; i < 8; ++i) v[i] = d * __ldg(kvalues_iq4nl + (hi ? (q4[i] >> 4) : (q4[i] & 0xf)));
 }
 
-}  // namespace solo
+}  // namespace neo
 
 #include "ls.cuh"
 #ifndef NEO_NO_I3L  // tests/bench_ls.cu carries its own I3L prototype

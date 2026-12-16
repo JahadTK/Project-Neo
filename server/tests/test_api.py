@@ -37,6 +37,9 @@ def chat(**kw):
     return raw("POST", "/v1/chat/completions", json.dumps(kw))
 
 
+silent = [0.0]  # the longest time the last stream() heard nothing
+
+
 def stream(on_line=None, **kw):
     """(chunks, comments, time of the headers, time of the first chunk with data from the model)"""
     kw.setdefault("reasoning_effort", "off")
@@ -45,7 +48,9 @@ def stream(on_line=None, **kw):
     c.request("POST", "/v1/chat/completions", json.dumps(dict(kw, stream=True)), HEAD)
     r = c.getresponse()
     t_head, t_first, out, com = time.time() - t, None, [], 0
+    last, silent[0] = time.time(), 0.0
     for ln in r:
+        silent[0], last = max(silent[0], time.time() - last), time.time()
         if ln.startswith(b":"):
             com += 1
         if ln.startswith(b"data: {"):
@@ -129,6 +134,8 @@ long = " ".join(f"{i} is followed by {i + 1};" for i in range(3500))
 o, com, t_head, t_first = stream(messages=[{"role": "user", "content": f"{time.time()} {long} How does this list go on? One line."}], max_tokens=20, return_progress=True)
 prog = [d["prompt_progress"] for d in o if "prompt_progress" in d]
 ok(t_head < 1 and t_first > 5, "headers come at once", f"{t_head:.2f} s, first text after {t_first:.1f} s, {com} comments, {len(prog)} progress chunks" + (f", {prog[0]} ... {prog[-1]}" if prog else ""))
+ok(len(prog) > 2 and prog[-1]["processed"] > prog[0]["processed"], "return_progress reports the read", f"{len(prog)} reports")
+ok(silent[0] < 11, "and the stream is never silent for more than 10 s", f"{silent[0]:.1f} s")
 ok(o[-1]["usage"]["prompt_tokens"] > 20000, "a long prompt", o[-1]["usage"])
 o, com, _, _ = stream(messages=[{"role": "user", "content": "Hi"}], max_tokens=5, stream_options={"include_usage": True})
 ok(o[-1]["choices"] == [] and o[-1]["usage"]["completion_tokens"] > 0, "include_usage")
@@ -158,24 +165,48 @@ for st in (False, True):
     a.close()
     t = until(lambda h: not h["busy"])
     ok(t < 2, f"a client that leaves while the answer is written ({'stream' if st else 'plain'})", f"free after {t:.2f} s")
+places = raw("GET", "/stats")[1].get("cards") or {}  # as many answers at once as the server has cards and slots
+places = len(places.get("cards") or [0]) * (places.get("slots") or 1)
+more = [open_request(f"{i} {story}", stream=True) for i in range(places - 1)]
 a = open_request(story, stream=True)
-until(lambda h: h["busy"])
+until(lambda h: h["busy"] >= places)
 b, c = open_request(story), open_request(story, stream=True)
 until(lambda h: h["waiting"] == 2)
 ok(health()["waiting"] == 2, "two requests wait")
 b.close()
 t = until(lambda h: h["waiting"] == 1)
 ok(t < 2, "a waiting client that leaves gives up its place", f"{t:.2f} s")
-a.close()
-c.close()
+for x in [a, c, *more]:
+    x.close()
 t = until(lambda h: not h["busy"] and not h["waiting"])
 ok(t < 4, "everything is free again", f"{t:.2f} s")
-a = open_request(f"{time.time()} {long}", stream=True)
-until(lambda h: h["busy"])
-time.sleep(2)
-a.close()
-t = until(lambda h: not h["busy"], 90)
-ok(t < 4, "a client that leaves during a long read", f"free after {t:.2f} s" + ("" if t < 4 else " (needs the engine's solo_cancel)"))
+for prog in (False, True):
+    a = open_request(f"{time.time()} {long}", stream=True, **({"return_progress": True} if prog else {}))
+    until(lambda h: h["busy"])
+    time.sleep(2)
+    a.close()
+    t = until(lambda h: not h["busy"], 90)
+    ok(t < 4, "a client that leaves during a long read" + (", with return_progress" if prog else ""),
+       f"free after {t:.2f} s" + ("" if t < 4 else " (needs the engine's neo_cancel)"))
+# a raw completion sent back as the prompt after the model had ended it: the prompt then ends exactly where the set-aside conversation
+# stands, and the next token is the end again (before 0.10.0: a token from another position's logits)
+def comp(prompt, n=24):
+    d = raw("POST", "/v1/completions", json.dumps({"prompt": prompt, "max_tokens": n, "temperature": 0}))[1]["choices"][0]
+    return d["text"], d["finish_reason"]
+
+
+facts = " ".join(f"Shelf {i} holds {i * 7 % 50} books." for i in range(60))
+wrong = []
+for i in range(4):
+    P = f"<|im_start|>user\n{time.time()} {facts} How many books does shelf {i + 3} hold? One short sentence.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    T, how = comp(P, 60)
+    at_once = comp(P + T)  # with nothing in between
+    for k in range(5):  # others take its place, in every slot of the card
+        comp(f"{time.time()} {k} " + "Some other text about the sea. " * 50, 3)
+    again = comp(P + T)
+    if how != "stop" or again != ("", "stop") or at_once != ("", "stop"):
+        wrong.append((T, how, at_once, again))
+ok(not wrong, "a finished completion sent back as the prompt ends at once", wrong[:2] if wrong else "")
 res = []
 ts = [threading.Thread(target=lambda i=i: res.append((i, chat(messages=[{"role": "user", "content": f"What is {i} + 1? Only the number."}], max_tokens=8)[1]["choices"][0]["message"]["content"].strip()))) for i in range(6)]
 for x in ts:
@@ -183,6 +214,6 @@ for x in ts:
     time.sleep(0.05)
 for x in ts:
     x.join()
-ok([r for r in res if r[1] != str(r[0] + 1)] == [] and [r[0] for r in res] == sorted(r[0] for r in res), "six at once are answered in order", res)
+ok([r for r in res if r[1] != str(r[0] + 1)] == [] and (places > 1 or [r[0] for r in res] == sorted(r[0] for r in res)), "six at once are answered in order", res)
 print("all good" if not bad else f"{bad} FAILED")
 sys.exit(bool(bad))

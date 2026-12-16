@@ -5,7 +5,7 @@
 
 #include <algorithm>
 
-namespace solo {
+namespace neo {
 namespace {
 
 constexpr int HW = KVS_HALF / 16;  // 16-byte words of a block's K (or V)
@@ -266,4 +266,4 @@ void kvs_stage_plan(const KVView& kv, const KvsCache& c, const int* cells, int T
     kvs_gather(kv, list + 2, list, 112, st);
 }
 
-}  // namespace solo
+}  // namespace neo

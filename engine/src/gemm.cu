@@ -10,7 +10,7 @@
 #include "gemmh.cuh"
 #include "gemmn.h"
 
-namespace solo {
+namespace neo {
 
 namespace {
 
@@ -1072,9 +1072,9 @@ void moe_combine(const float* yp, const float* w, float* moe, int T, int n_used,
 }
 
 
-}  // namespace solo
+}  // namespace neo
 
-namespace solo {
+namespace neo {
 // VRAM gemm_init(max_T, kpart) takes
 size_t gemm_vram(int max_T) {
     const size_t cap = (size_t)max_T * 8192;
@@ -1128,4 +1128,4 @@ void gemm_h2_check(const DW& W, const char* name) {
     gpu_tmp_free(bad);
     if (h) throw std::runtime_error(fmt("gemm half2: %u values of %s do not decompose exactly", h, name));
 }
-}  // namespace solo
+}  // namespace neo

@@ -15,7 +15,7 @@
 #include <random>
 #include <vector>
 
-using namespace solo;
+using namespace neo;
 
 #include "xe_proto.cuh"
 

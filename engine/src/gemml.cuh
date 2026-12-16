@@ -9,7 +9,7 @@
 // (bit-identical outputs).
 #pragma once
 
-namespace solo {
+namespace neo {
 
 template <int T> __host__ __device__ constexpr bool gl_type() {
     return T == T_I3L || T == T_I3L8 || T == T_Q5L || T == T_Q4L || T == T_Q6L || T == T_I4L || T == T_IQ2_XXS ||
@@ -417,4 +417,4 @@ __global__ void __launch_bounds__(BT == 64 ? 512 : 256, BT == 32 ? 2 : 1) k_gemm
     }
 }
 
-}  // namespace solo
+}  // namespace neo

@@ -20,7 +20,7 @@
 // so a weight costs one AND and one FFMA. Accumulators are kept per field position and scaled back exactly.
 #pragma once
 
-namespace solo {
+namespace neo {
 
 template <int T> __host__ __device__ constexpr bool ls_type() { return T == T_Q4L || T == T_Q5L || T == T_Q6L || T == T_I4L; }
 template <int T> __host__ __device__ constexpr int ls_words() { return T == T_Q4L ? 9 : T == T_Q5L ? 11 : T == T_Q6L ? 13 : 8; }
@@ -371,4 +371,4 @@ __device__ __forceinline__ void ls_g8(const LSRow<T>& s, int g8, const I4Tab& tb
     }
 }
 
-}  // namespace solo
+}  // namespace neo

@@ -16,7 +16,7 @@
 #include <cfloat>
 #include <vector>
 
-namespace solo {
+namespace neo {
 
 namespace {
 
@@ -2909,9 +2909,9 @@ void bf16_rows_to_f32(const uint16_t* src, float* dst, int n, cudaStream_t st) {
     k_bf16_f32<<<(n + 255) / 256, 256, 0, st>>>(src, dst, n);
 }
 
-}  // namespace solo
+}  // namespace neo
 
-namespace solo {
+namespace neo {
 namespace {
 // MTP input (graph_mtp): per stream s, [rms(e) * enorm | rms(h over all streams) * hnorm, stream s]
 __global__ void k_mtp_prep(const float* __restrict__ x0, const float* __restrict__ hin, const float* __restrict__ enorm,
@@ -2939,9 +2939,9 @@ void mtp_prep(const float* x0, const float* hin, const float* enorm, const float
               int hc, float eps, cudaStream_t st) {
     k_mtp_prep<<<T, 256, 0, st>>>(x0, hin, enorm, hnorm, eh, n_embd, hc, eps);
 }
-}  // namespace solo
+}  // namespace neo
 
-namespace solo {
+namespace neo {
 void moe_gate_up_g(const DW& g, const DW& u, const float* x, const int* pairs, const int* toks, const GTile* tiles,
                    const int* ntiles, int max_tiles, float* eg, float* eu, cudaStream_t st) {
     NEO_QTYPE_SWITCH(g.type, launch_gate_up_g, g, u, x, pairs, toks, tiles, ntiles, max_tiles, eg, eu, st);
@@ -2950,9 +2950,9 @@ void moe_down_g(const DW& d, const float* h, const int* pairs, const GTile* tile
                 float* yp, cudaStream_t st) {
     NEO_QTYPE_SWITCH(d.type, launch_down_g, d, h, pairs, tiles, ntiles, max_tiles, yp, st);
 }
-}  // namespace solo
+}  // namespace neo
 
-namespace solo {
+namespace neo {
 // router logits + shared expert gate/up in one launch (decode/windows), the shared down projection later
 bool shared_router_fusable(const DW& g, const DW& u, const DW& d, const DW& router) {
     static const int on = env_int("NEO_ROUTER_FUSE", 1) && env_int("NEO_Q8L_MV", 1);
@@ -2974,16 +2974,16 @@ void shared_ffn(const DW& g, const DW& u, const DW& d, const float* wsg, const f
                 float* moe, int T, cudaStream_t st) {
     NEO_QTYPE_SWITCH(g.type, launch_shared, g, u, d, wsg, x, h, sg, moe, T, st);
 }
-}  // namespace solo
+}  // namespace neo
 
-namespace solo {
+namespace neo {
 void hc_up_mix(const DW& up, const float* part, int P, int nr, bool has_inject, const float* xn, float* mixed, float* inject,
                int T, int n_embd, cudaStream_t st) {
     NEO_TYPE_SWITCH(up.type, launch_hc_up_mix, up, part, P, nr, has_inject, xn, mixed, inject, T, n_embd, st);
 }
-}  // namespace solo
+}  // namespace neo
 
-namespace solo {
+namespace neo {
 void gdn_fused(const float* qkv, const float* x, const uint16_t* wba, const float* dt, const float* a, float* state,
                const float* z, int ldz, const float* nw, float* out, int T, int nkh, int nvh, int K, float eps,
                bool commit, float* beta_out, float* g_out, cudaStream_t st) {
@@ -2995,9 +2995,9 @@ void gdn_fused(const float* qkv, const float* x, const uint16_t* wba, const floa
         k_gdn_fused<<<nvh, SD, 0, st>>>(qkv, x, wba, dt, a, state, z, ldz, nw, out, T, nkh, nvh, K, eps, commit ? 1 : 0,
                                         beta_out, g_out);
 }
-}  // namespace solo
+}  // namespace neo
 
-namespace solo {
+namespace neo {
 // hc tail scratch of the model this thread serves (scratch.h)
 #define g_hct_part (scratch().hct_part)
 #define g_hct_bar (scratch().hct_bar)
@@ -3025,4 +3025,4 @@ bool hc_tail(const DW& di, const DW& up, float* res, const float* out, const flo
     CK(cudaGetLastError());
     return true;
 }
-}  // namespace solo
+}  // namespace neo

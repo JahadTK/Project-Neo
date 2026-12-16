@@ -10,7 +10,7 @@
 #include <cstring>
 #include <string>
 
-using namespace solo;
+using namespace neo;
 
 int main(int argc, char** argv) {
     if (argc < 3) {

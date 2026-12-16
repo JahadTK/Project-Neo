@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <cstddef>
 
-namespace solo {
+namespace neo {
 
 enum QType : uint32_t {
     T_F32 = 0,
@@ -110,4 +110,4 @@ inline size_t row_bytes(uint32_t t, int64_t n) {
     return (size_t)(n / q.block) * q.bytes;
 }
 
-}  // namespace solo
+}  // namespace neo

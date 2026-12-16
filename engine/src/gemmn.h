@@ -3,7 +3,7 @@
 #include <cuda_fp16.h>
 #include "gemm.h"
 
-namespace solo {
+namespace neo {
 template <int T>
 void launchN(const DW& W, const __half* xh, const float* xsinv, const float* xs16, const int* xrow, float* Y, int ldy,
              const int* yrow, const GTile* tiles, const int* ntiles, int max_tiles, int mode, int bt, cudaStream_t st,
@@ -17,4 +17,4 @@ void gemmn_set_dbg(int v);
 // k_gemmS (gemms.cuh, compiled in gemms.cu): expert tiles of at most 8 tokens
 void gemm_small_launch(const DW& W, const __half* xh, const float* xsinv, const int* xrow, float* Y, int ldy,
                        const int* yrow, const GTile* tiles, const int* ntiles, int max_tiles, cudaStream_t st);
-}  // namespace solo
+}  // namespace neo

@@ -6,7 +6,7 @@
 #pragma once
 #include "dequant.cuh"
 
-namespace solo {
+namespace neo {
 
 // Lookup tables of the IQ formats. Lanes index them at random, which the read-only cache serves one line at a
 // time; kernels copy them into shared memory (qtab_load) and pass those pointers.
@@ -143,10 +143,10 @@ __device__ __forceinline__ void xsum8(const float (&xv)[NC][8], float (&s)[NC]) 
     _Pragma("unroll") for (int c = 0; c < NC; ++c) acc[c] = fmaf(d, sq[c], acc[c]);
 
 
-}  // namespace solo
+}  // namespace neo
 
 // The specializations are written as one function template per type, dispatched by dotq<T, NC>.
-namespace solo {
+namespace neo {
 
 template <int T, int NC>
 __device__ __forceinline__ void dotq(const uint8_t* __restrict__ b, int s, int lane, const float (&xv)[NC][8],
@@ -314,9 +314,9 @@ __device__ __forceinline__ void dotq(const uint8_t* __restrict__ b, int s, int l
     }
 }
 
-}  // namespace solo
+}  // namespace neo
 
-namespace solo {
+namespace neo {
 
 // dq8 with the lookup tables from shared memory (same arithmetic as dequant.cuh, so the same values)
 template <int T>
@@ -405,14 +405,14 @@ __device__ __forceinline__ void dq8t(const uint8_t* __restrict__ row, int sb, in
     }
 }
 
-}  // namespace solo
+}  // namespace neo
 
 // ---------------------------------------------------------------- half2 test path (NEO_HALF2, off by default)
 // Activations arrive as fp16, scaled per (column, super-block) by a power of two 2^e so the largest |x| is in
 // [32, 64); xi = 2^-e undoes it in fp32. Each lane's 8-term sub-block dot is done with half2: two fp16 partial sums of
 // 4 products each (even and odd positions), converted to fp32 and added. Block scales, mins and the row sum stay
 // fp32. Bounds: |q| <= 128 and |x| < 64 give partial sums < 4 * 8192 = 32768 < 65504.
-namespace solo {
+namespace neo {
 
 template <int T> __host__ __device__ constexpr bool h2_type() {
     return T == T_Q8_0 || T == T_Q8L || T == T_Q4_K || T == T_Q5_K || T == T_Q6_K || T == T_IQ4_XS;
@@ -533,4 +533,4 @@ __device__ __forceinline__ void dotq_h(const uint8_t* __restrict__ b, int s, int
     }
 }
 
-}  // namespace solo
+}  // namespace neo

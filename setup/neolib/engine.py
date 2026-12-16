@@ -15,7 +15,6 @@ from . import conf, net, system as S, ui
 from .ui import Stop
 
 LIB = "libneo.so"
-OLD_LIB = "libsolo_api.so"  # its name before 0.8.0: a hand build of 0.8 or 0.9 still makes it (a link)
 PIP = ("https://files.pythonhosted.org/packages/de/f0/c81e05b613866b76d2d1066490adf1a3dbc4ee9d9c839961c3fc8a6997af/pip-26.0.1-py3-none-any.whl", "bdb1b08f4274833d62c1aa29e20907365a2ceb950410df15fc9521bad440122b", 1787723)
 MAMBA = ("https://conda.anaconda.org/conda-forge/linux-64/micromamba-2.10.0-0.tar.bz2",
          "9a97976244929bbae28fb1fae504e74a3e7e6d1932870e3a03321f01b7fbd07b", 7317886)
@@ -78,7 +77,7 @@ def install(lib, kind, root=conf.ROOT, extra=()):
 
 def loads(lib, root=conf.ROOT):
     """'' if the library loads on this system and has the functions the server in root calls, else the reason."""
-    calls = sorted(set(re.findall(r"\bL\.(solo_\w+)\.argtypes", S.read(os.path.join(root, "server/neo_server.py"))))) or ["solo_open"]
+    calls = sorted(set(re.findall(r"\bL\.(\w+)\.argtypes", S.read(os.path.join(root, "server/neo_server.py"))))) or ["neo_open"]
     rc, _, err = S.run([sys.executable, "-I", "-c", "import ctypes,sys; L = ctypes.CDLL(sys.argv[1]); [getattr(L, f) for f in sys.argv[2:]]",
                         lib, *calls], 60)
     return "" if rc == 0 else (err.strip().splitlines() or ["unknown error"])[-1]
@@ -116,8 +115,6 @@ def ready_made(root=conf.ROOT):
 def earlier_build(root=conf.ROOT):
     """A library built by hand with engine/build.sh: (path, 'current' or 'old'), or None."""
     p = os.path.join(root, "engine/build", LIB)
-    if not os.path.exists(p):
-        p = os.path.join(root, "engine/build", OLD_LIB)
     if not os.path.exists(p):
         return None
     t = os.path.getmtime(p)

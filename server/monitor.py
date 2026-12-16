@@ -39,10 +39,11 @@ SERIES_S = 3600        # one reading a second, for the graphs
 HARDWARE = "http://127.0.0.1:18089"  # neo_hardware.py, the root helper (sudo ./neo hardware enable)
 
 # settings the page can change without a restart; every other one restarts the server
-LIVE = {"reasoning", "api_key", "alias", "loop_guard", "loop_escalate", "image_fetch", "image_max_mb"}
+LIVE = {"reasoning", "api_key", "alias", "loop_guard", "loop_escalate", "image_fetch", "image_max_mb", "balance", "prompt_order",
+        "responses_mb"}
 # settings the page offers (the rest stay with ./neo config)
 OFFERED = ("variant", "gpus", "context", "ngram", "images", "reasoning", "conversations_ram", "conversations_disk",
-           "conversations_folder", "host", "port", "api_key",
+           "conversations_folder", "slots", "balance", "prompt_order", "responses_mb", "host", "port", "api_key",
            "draft_mtp", "draft_lookup", "loop_guard", "loop_escalate", "batch", "alias", "stop_grace", "ngram_warm",
            "image_fetch", "image_max_mb", "image_cache_mb", "image_max_tokens", "image_threads",
            "model", "ngram_file", "projector_file", "extra_args")
@@ -65,11 +66,12 @@ def short(key):
 
 class Req:
     __slots__ = ("id", "conv", "card", "gpu", "t_queued", "t_start", "t_read", "t_end", "n_prompt", "computed", "n_gen",
-                 "encode_ms", "images", "images_encoded", "finish", "error", "drafted", "accepted", "phase")
+                 "encode_ms", "images", "images_encoded", "finish", "error", "drafted", "accepted", "phase", "slot")
 
     def __init__(self, rid, conv, n_prompt, images):
         self.id, self.conv, self.n_prompt, self.images = rid, conv, n_prompt, images
         self.card = self.gpu = None
+        self.slot = 0
         self.t_queued = time.time()
         self.t_start = self.t_read = self.t_end = None
         self.computed = self.n_gen = self.drafted = self.accepted = 0
@@ -82,6 +84,7 @@ class Req:
     def reading(self, worker):
         if worker is not None:
             self.card, self.gpu = worker.index, phys(worker.gpu)
+            self.slot = getattr(worker, "slot", 0)
         self.t_start = time.time()
         self.phase = "reading"
 
@@ -157,7 +160,7 @@ class Monitor:
             if error is None:
                 how = r.finish or "unknown"
             else:  # a client that left is not a failure of the server
-                how = "cancelled" if type(error).__name__ in ("Gone", "BrokenPipeError", "ConnectionResetError") else "error"
+                how = "cancelled" if type(error).__name__ in ("Gone", "Stopping", "BrokenPipeError", "ConnectionResetError") else "error"
             self.finishes[how] += 1
             t["prompt"] += r.n_prompt
             t["read"] += r.computed
@@ -266,26 +269,40 @@ class Monitor:
                     homes.setdefault(gi, set()).add(short(key))
         parked_total = {"ram": 0, "ram_bytes": 0, "ram_budget": 0}
         stored = None
+        groups = {}  # a card's workers: one, or one for each of its conversation slots
         for w in (pool.workers if pool is not None else []):
-            e = w.engine
-            g = phys(w.gpu)
-            run = next((r for r in live if r.gpu == g and r.phase in ("reading", "writing")), None)
-            park = e.parked() if (e is not None and ready) else {}
+            groups.setdefault(phys(w.gpu), []).append(w)
+        for g, ws in groups.items():
+            e = ws[0].engine
+            park = e.parked() if (e is not None and ready) else {}  # the card's slots share one list
             if park:
                 parked_total["ram"] += park.get("parked", 0)
                 parked_total["ram_bytes"] = max(parked_total["ram_bytes"], park.get("bytes_used", 0))  # one shared store
                 parked_total["ram_budget"] = max(parked_total["ram_budget"], park.get("bytes_budget", 0))
             if stored is None and e is not None and ready:
                 stored = e.stored()
+            slots = []
+            for w in ws:
+                run = next((r for r in live if r.gpu == g and r.slot == getattr(w, "slot", 0) and r.phase in ("reading", "writing")), None)
+                slots.append({
+                    "phase": run.phase if run else "idle", "conv": run.conv if run else None,
+                    "context": (run.n_prompt + run.n_gen) if run else None,
+                    "rate": run.rate() if run and run.phase == "writing" else None,
+                    "read_progress": (w.engine.progress() if run and run.phase == "reading" and w.engine is not None else None),
+                })
             last = max((r for r in done if r.gpu == g), key=lambda r: r.t_end, default=None)
+            # the card's own line: what its slots do together (one slot: what it does)
+            top = next((x for x in slots if x["phase"] == "writing"), None) or next((x for x in slots if x["phase"] == "reading"), slots[0])
+            rates = [x["rate"] for x in slots if x["rate"] is not None]
             cards.append({
-                "gpu": g, "busy": w.busy, "served": w.served,
-                "phase": run.phase if run else "idle", "conv": run.conv if run else None,
-                "context": (run.n_prompt + run.n_gen) if run else None, "n_ctx": e.n_ctx if e is not None else None,
-                "rate": run.rate() if run and run.phase == "writing" else None,
-                "read_progress": (e.progress() if run and run.phase == "reading" and e is not None else None),
+                "gpu": g, "busy": sum(w.busy for w in ws), "served": sum(w.served for w in ws),
+                "phase": top["phase"], "conv": top["conv"],
+                "context": top["context"], "n_ctx": e.n_ctx if e is not None else None,
+                "rate": sum(rates) if rates else None,
+                "read_progress": top["read_progress"],
                 "parked_here": park.get("parked", 0) if park else 0,
                 "last_conv": last.conv if last else None, "last_end": last.t_end if last else None,
+                "slots": slots, "shared": e.slot_stats() if len(ws) > 1 and e is not None else None,
                 "hw": gpus_tel.get(g),
             })
         # totals: writing summed now; prompt reading over the requests read in the last minute; drafting over the window
@@ -338,7 +355,7 @@ class Monitor:
         variant = (c or {}).get("variant") or ("swift" if "Swift" in model else "ista")
         return {"version": version, "variant": variant, "model": model,
                 "context": s.POOL.workers[0].engine.n_ctx if s.POOL and s.POOL.workers and s.POOL.workers[0].engine else None,
-                "gpus": [phys(w.gpu) for w in s.POOL.workers] if s.POOL else [], "images": getattr(s, "VISION", None) is not None,
+                "gpus": sorted({phys(w.gpu) for w in s.POOL.workers}) if s.POOL else [], "slots": getattr(a, "slots", 1), "images": getattr(s, "VISION", None) is not None,
                 "host": getattr(a, "host", None), "port": getattr(a, "port", None), "key": bool(getattr(a, "api_key", None)),
                 "managed": self.managed(), "hardware": self.hardware_ok()}
 
@@ -444,7 +461,12 @@ class Monitor:
         """Saves each change through ./neo config (its checks and downloads); live ones also take effect now."""
         results = {}
         neo = os.path.join(ROOT, "neo")
-        for k, v in changes.items():
+        todo = list(changes.items())
+        for i, (k, v) in enumerate(todo):
+            if k in ("slots", "context") and i < len(changes) and len(changes.keys() & {"slots", "context"}) == 2:
+                todo.append((k, v))  # each must fit with the other: what the first try refuses may fit after the other's change
+            if k in results and results[k]["ok"]:
+                continue
             if k == "service":
                 r = subprocess.run([neo, "service", "on" if str(v) == "on" else "off"], cwd=ROOT, capture_output=True, text=True,
                                    timeout=120, stdin=subprocess.DEVNULL)
@@ -465,6 +487,12 @@ class Monitor:
             if ok and k in ("alias", "loop_guard", "loop_escalate"):  # read by every request
                 c = conf.load(quiet=True) or {}
                 setattr(self.s.ARGS, k, int(c[k]) if k == "loop_escalate" else c[k])
+            if ok and k == "balance" and hasattr(self.s, "set_balance"):
+                self.s.set_balance((conf.load(quiet=True) or {})[k])
+            if ok and k == "prompt_order" and hasattr(self.s, "set_prompt_order"):
+                self.s.set_prompt_order((conf.load(quiet=True) or {})[k])
+            if ok and k == "responses_mb" and hasattr(self.s, "responses_api"):
+                self.s.responses_api.STORE.resize(float((conf.load(quiet=True) or {})[k]))
             if ok and k in ("image_fetch", "image_max_mb") and getattr(self.s, "IMAGE_OPT", None) is not None:
                 c = conf.load(quiet=True) or {}
                 if k == "image_fetch":
@@ -489,7 +517,8 @@ class Monitor:
             if stored is None:
                 stored = w.engine.stored()
         if not parked:
-            ram = sum((w.engine.parked() or {}).get("parked", 0) for w in s.POOL.workers if w.engine is not None) if s.POOL else 0
+            ram = sum((w.engine.parked() or {}).get("parked", 0) for w in s.POOL.workers
+                      if w.engine is not None and not getattr(w, "slot", 0)) if s.POOL else 0  # a card's slots share one list
             parked = ram
         return {"running": len(running), "queued": len(queued), "parked_ram": parked, "too_small": small,
                 "storage": bool(stored), "can_attach": hasattr(s, "storage_on"), "managed": self.managed()}
@@ -512,12 +541,9 @@ class Monitor:
         s.KEEP_CONVERSATIONS = bool(keep)
 
         def run():
-            if when == "now":
-                for w in s.POOL.workers:
-                    if w.engine is not None:
-                        w.engine.cancel(True)
-            s.POOL.drain(3600 if when == "after" else 30)
-            if folder:
+            s.POOL.drain(3600 if when == "after" else 0)
+            late = s.end_answers()  # "now": the answers being written are cut off
+            if folder and not late:
                 try:
                     os.makedirs(folder, exist_ok=True)
                     s.storage_on(folder, float(attach_gb))

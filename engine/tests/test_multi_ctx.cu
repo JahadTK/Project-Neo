@@ -12,7 +12,7 @@
 #include <string>
 #include <vector>
 
-using namespace solo;
+using namespace neo;
 
 namespace {
 
@@ -41,20 +41,20 @@ struct Api {
             if (!p) { fprintf(stderr, "%s is missing from %s: this is not the engine of this version\n", n, lib); exit(2); }
             return p;
         };
-        open_dev = (decltype(open_dev))sym("solo_open_dev");
-        store_new = (decltype(store_new))sym("solo_store_new");
-        store_free = (decltype(store_free))sym("solo_store_free");
-        store_budget = (decltype(store_budget))sym("solo_store_budget");
-        set_device = (decltype(set_device))sym("solo_set_device");
-        request = (decltype(request))sym("solo_request");
-        prefill = (decltype(prefill))sym("solo_prefill");
-        step = (decltype(step))sym("solo_step");
-        conv_export = (decltype(conv_export))sym("solo_conv_export");
-        conv_import = (decltype(conv_import))sym("solo_conv_import");
-        conv_tokens = (decltype(conv_tokens))sym("solo_conv_tokens");
-        conv_free = (decltype(conv_free))sym("solo_conv_free");
-        close = (decltype(close))sym("solo_close");
-        open_error = (decltype(open_error))sym("solo_open_error");
+        open_dev = (decltype(open_dev))sym("neo_open_dev");
+        store_new = (decltype(store_new))sym("neo_store_new");
+        store_free = (decltype(store_free))sym("neo_store_free");
+        store_budget = (decltype(store_budget))sym("neo_store_budget");
+        set_device = (decltype(set_device))sym("neo_set_device");
+        request = (decltype(request))sym("neo_request");
+        prefill = (decltype(prefill))sym("neo_prefill");
+        step = (decltype(step))sym("neo_step");
+        conv_export = (decltype(conv_export))sym("neo_conv_export");
+        conv_import = (decltype(conv_import))sym("neo_conv_import");
+        conv_tokens = (decltype(conv_tokens))sym("neo_conv_tokens");
+        conv_free = (decltype(conv_free))sym("neo_conv_free");
+        close = (decltype(close))sym("neo_close");
+        open_error = (decltype(open_error))sym("neo_open_error");
     }
 };
 
