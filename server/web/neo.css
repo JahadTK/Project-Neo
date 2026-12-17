@@ -32,7 +32,8 @@ h3 { color: var(--head); font-size: 14px; margin-bottom: 6px; display: flex; ali
 .grid { display: grid; gap: 10px; margin-bottom: 10px; }
 .g4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .g3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-.gcards { grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); }
+.gcards { grid-template-columns: repeat(12, minmax(0, 1fr)); }
+.gcards > * { grid-column: span var(--span, 4); }
 @media (max-width: 820px) { .g4 { grid-template-columns: repeat(2, minmax(0, 1fr)); } .g3 { grid-template-columns: 1fr; } main { padding: 10px; } }
 
 /* top bar */
@@ -161,13 +162,43 @@ tr.req:hover td, tr.req:focus td { background: rgba(196, 118, 208, .07); outline
 .powlist { display: grid; gap: 6px; }
 .powlist > div { display: grid; grid-template-columns: 150px minmax(0, 1fr) 110px; gap: 10px; align-items: center; font-size: 13px; }
 .powlist .num { text-align: right; font-variant-numeric: tabular-nums; }
-/* more than four cards: smaller panels, several to a row */
-.gcards.compact { grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); }
-.gcards.compact .big { font-size: 20px; }
-.gcards.compact .card-spark { height: 24px; }
-.gcards.compact .card-hw, .gcards.compact .small { font-size: 11.5px; }
+/* a card's box: its conversation slots as tiles, like the cores of a processor. The box has one size, however many there are */
+.gpu { display: flex; flex-direction: column; height: 470px; box-sizing: border-box; min-width: 0; }
+.gpu.other .btn { align-self: stretch; }
+.gpu.other .slot-n b { color: var(--grey); }
+.gpu .unit { margin-right: 8px; }
+.slots { display: grid; gap: 8px; flex: 1; min-height: 0; margin: 8px 0; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) minmax(0, 1fr); }
+.slots.n1 { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+.slots.n2 { grid-template-columns: minmax(0, 1fr); }
+.slots.n3 .slot:first-child { grid-column: 1 / -1; }
+.slot { background: var(--raised); border: 1px solid var(--border); border-radius: 9px; padding: 8px 10px; display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }
+.slot-h { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--grey); }
+.slot-c { margin-left: auto; font-family: ui-monospace, Consolas, monospace; }
+.slot-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
+.slot-n { display: flex; justify-content: space-between; margin: 3px 0 2px; }
+.slot-n > div:last-child { text-align: right; }
+.slot-n b { display: block; font-size: 21px; line-height: 1.15; font-variant-numeric: tabular-nums; }
+.slot-n b.was { opacity: .45; }
+.slot-n small { color: var(--grey); font-size: 11px; white-space: nowrap; }
+.slots.n1 .slot-n b { font-size: 28px; }
+.slot-g { flex: 1; min-height: 0; height: 0; width: 100%; display: block; }
+.slot .bar { margin: 6px 0 4px; flex: none; }
+.slot-t { display: flex; justify-content: space-between; column-gap: 8px; font-size: 11px; color: var(--grey); white-space: nowrap; overflow: hidden; }
+.slot-t > span { overflow: hidden; text-overflow: ellipsis; }
+/* a narrow tile (four cards in a row with four slots each) keeps the speeds and the context, and drops the rest */
+.slot { container-type: inline-size; }
+@container (max-width: 135px) {
+  .slot-n b { font-size: 18px; }
+  .slot .wide { display: none; }
+}
+/* more than four cards: lower boxes, in full rows */
+.gcards.compact .gpu { height: 424px; }
 /* phones */
-@media (max-width: 1000px) { .sysrow { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 1000px) {
+  .sysrow, .gcards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .gcards > * { grid-column: auto; }
+  .gcards > :first-child:nth-last-child(odd) { grid-column: 1 / -1; }
+}
 @media (max-width: 560px) {
   body { font-size: 13.5px; }
   main { padding: 8px; }
@@ -176,7 +207,7 @@ tr.req:hover td, tr.req:focus td { background: rgba(196, 118, 208, .07); outline
   .big { font-size: 21px; } .mid { font-size: 15px; }
   .top { gap: 6px; } .brand { display: none; } .tab { padding: 6px 10px; }
   #status-line { width: 100%; font-size: 12px; }
-  .gcards, .gcards.compact { grid-template-columns: 1fr 1fr; }
+  .gcards { grid-template-columns: minmax(0, 1fr); }
   .gcards .big { font-size: 18px; }
   .pop { padding: 8px; } .pop .panel { padding: 12px; max-height: calc(100vh - 16px); }
   #pop-body .tablewrap.sticky { max-height: calc(100vh - 150px); }
@@ -185,7 +216,7 @@ tr.req:hover td, tr.req:focus td { background: rgba(196, 118, 208, .07); outline
   .warnings > div { flex-wrap: wrap; }
   .savebar { position: static; }
 }
-@media (max-width: 340px) { .g4, .sysrow, .gcards, .gcards.compact { grid-template-columns: 1fr; } }
+@media (max-width: 340px) { .g4, .sysrow, .gcards { grid-template-columns: 1fr; } }
 .log { margin: 10px 0 0; max-height: 360px; overflow: auto; background: var(--stripe-b); border: 1px solid var(--border); border-radius: 8px;
        padding: 8px 10px; font: 12px/1.45 Consolas, "DejaVu Sans Mono", monospace; color: var(--grey); white-space: pre-wrap; word-break: break-all; }
 details.more > summary { cursor: pointer; list-style: none; display: flex; align-items: baseline; gap: 8px; }

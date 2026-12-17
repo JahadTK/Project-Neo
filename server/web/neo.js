@@ -136,7 +136,8 @@ document.addEventListener("click", (e) => {
 });
 function render(d) {
   const s = d.server;
-  const writing = d.cards.filter((c) => c.phase === "writing").length, reading = d.cards.filter((c) => c.phase === "reading").length;
+  const slots = d.cards.flatMap((c) => c.slots);  // conversations, not cards: a card may serve several
+  const writing = slots.filter((x) => x.phase === "writing").length, reading = slots.filter((x) => x.phase === "reading").length;
   const state = !d.ready ? `<span class="dot off"></span>loading the model` :
     d.restarting ? `<span class="dot read"></span>restarting` :
     writing || reading ? `<span class="dot on"></span>${writing} writing${reading ? ` · ${reading} reading` : ""}${d.queue.length ? ` · ${d.queue.length} queued` : ""}` :
@@ -150,7 +151,8 @@ function render(d) {
       <button class="x" data-hide="${esc(w.id)}" aria-label="Hide">×</button></span></div>`).join("");
   const t = d.totals;
   $("t-writing").innerHTML = `${fmt(t.writing)} <span class="unit">tok/s</span>`;
-  $("t-writing-sub").textContent = `${writing} of ${d.cards.length} card${d.cards.length > 1 ? "s" : ""} writing`;
+  $("t-writing-sub").textContent = !d.cards.length ? "no card has the model yet" : slots.length > d.cards.length ? `${writing} conversation${writing === 1 ? "" : "s"} on ${d.cards.filter((c) => c.rate).length} of ${d.cards.length} card${d.cards.length > 1 ? "s" : ""}`
+    : `${writing} of ${d.cards.length} card${d.cards.length > 1 ? "s" : ""} writing`;
   $("t-reading").innerHTML = t.reading == null ? `– <span class="unit">tok/s</span>` : `${fmt(t.reading)} <span class="unit">tok/s</span>`;
   $("t-reading-sub").textContent = t.reading == null ? "no prompt read in the last minute" : "over the last minute";
   $("t-draft").innerHTML = t.draft == null ? "–" : `${fmt(100 * t.draft)}<span class="unit">%</span>`;
@@ -212,24 +214,61 @@ function tabStatus(d, writing, reading) {
   $("favicon").href = `data:image/svg+xml,${encodeURIComponent(svg)}`;
 }
 
+const BALANCE_NAME = {writing: "writing first", balanced: "balanced", reading: "reading first"};
+const ORDER_NAME = {shortest: "shortest prompt first", turns: "prompts in turns", order: "prompts in order"};
+
+// one conversation slot of a card: both speeds at all times, the one it does not do now dimmed and as it was last
+function renderSlot(el, x, c, d) {
+  const w = x.phase === "writing", r = x.phase === "reading", colour = w ? "var(--orchid)" : r ? "var(--peri)" : "var(--parked)";
+  el.classList.toggle("idle", !w && !r);
+  el.querySelector(".slot-dot").style.background = colour;
+  el.querySelector(".slot-c").textContent = x.conv || "free";
+  el.title = w ? `Context ${ktok(x.context)} of ${ktok(c.n_ctx)} tokens, ${fmt(x.written)} written in this answer` : "";
+  const num = (box, live, now, before, name) => {
+    const v = live && now != null ? now : before;
+    box.firstChild.textContent = v == null ? "–" : fmt(v);
+    box.firstChild.classList.toggle("was", !(live && now != null));
+    box.lastChild.innerHTML = live || v == null ? name : `${name}<span class="wide"> · last</span>`;
+  };
+  const [bw, br] = el.querySelectorAll(".slot-n > div");
+  num(bw, w, x.rate, x.last_write, "writing");
+  num(br, r, x.read_rate, x.last_read, "reading");
+  const k = `${c.gpu}.${x.slot}`, at = (i) => d.series.map((p) => ((p.slots || {})[k] || [0, 0])[i]);
+  const own = (i, col) => { const v = at(i), top = Math.max(...v, i ? 1100 : 130); return {values: v.map((y) => y / top), colour: col}; };
+  spark(el.querySelector(".slot-g"), [own(1, "var(--peri)"), own(0, "var(--orchid)")], 1);  // each on its own scale
+  const p = r && x.read_progress, ctx = x.context || x.last_context || 0, bar = el.querySelector(".bar > i"), [a, b] = el.querySelectorAll(".slot-t > span");
+  bar.style.background = colour;
+  bar.style.width = `${p ? pct(p[0], p[1]) : pct(ctx, c.n_ctx)}%`;
+  a.textContent = p ? `read ${fmt(pct(p[0], p[1]))}% of ${ktok(p[1])}` : w ? `${ktok(ctx)} / ${ktok(c.n_ctx)}` : x.last_conv ? `last: ${x.last_conv}, ${ktok(ctx)}` : "not used yet";
+  b.textContent = p ? (x.read_rate ? `${secs((p[1] - p[0]) / x.read_rate)} left` : "") : w ? `${fmt(x.written)} new` : x.last_end ? `${secs(d.now - x.last_end)} ago` : "";
+}
+
 function renderCards(d) {
   // every card in nvidia-smi's order: Neo's cards solid, the others dashed (the user's choice: number order)
   const host = $("cards");
   const others = d.other_cards || [];
   const all = d.cards.map((c) => ({...c, neo: true})).concat(others.map((c) => ({...c, neo: false}))).sort((a, b) => a.gpu - b.gpu);
-  const shape = all.map((c) => `${c.gpu}${c.neo ? "n" : c.loadable ? "+" : ""}`).join(",");
+  const shape = all.map((c) => `${c.gpu}${c.neo ? `n${c.slots.length}` : c.loadable ? "+" : ""}`).join(",");
   if (host.dataset.shape !== shape) {
     host.dataset.shape = shape;
     host.classList.toggle("compact", all.length > 4);
-    host.innerHTML = all.map((c) => c.neo ? `<div class="box click" tabindex="0" data-pop="gpu" data-gpu="${c.gpu}">
-      <h3 class="card-h"></h3><div class="big card-rate"></div>${svgSpark("spark card-spark")}
-      <div class="muted card-what"></div><div class="bar" style="margin:6px 0"><i class="card-ctx" style="background:var(--orchid)"></i></div>
-      <div class="muted card-ctx-t"></div><div class="muted card-hw" style="margin-top:4px"></div></div>`
-      : `<div class="box other" data-gpu="${c.gpu}"><h3 class="card-h">Card ${c.gpu}${c.hw.pcie_width ? ` · x${c.hw.pcie_width}` : ""}</h3>
+    host.innerHTML = all.map((c) => c.neo ? `<div class="box click gpu" tabindex="0" data-pop="gpu" data-gpu="${c.gpu}">
+      <h3 class="card-h"></h3><div class="big card-rate"></div><div class="muted card-what"></div>
+      <div class="slots n${c.slots.length}">${c.slots.map((x, i) => `<div class="slot" data-slot="${i}">
+        <div class="slot-h"><span class="slot-dot"></span><span>${c.slots.length > 1 ? i + 1 : "conversation"}</span><span class="slot-c"></span></div>
+        <div class="slot-n"><div><b class="w"></b><small></small></div><div><b class="r"></b><small></small></div></div>
+        ${svgSpark("slot-g")}<div class="bar"><i></i></div><div class="slot-t"><span></span><span class="wide"></span></div></div>`).join("")}</div>
+      <div class="muted card-hw"></div></div>`
+      : `<div class="box other gpu" data-gpu="${c.gpu}"><h3 class="card-h">Card ${c.gpu}${c.hw.pcie_width ? ` · x${c.hw.pcie_width}` : ""}</h3>
         <div class="mid muted">${c.loadable ? "free" : c.p100 ? "in use by another program" : "not used by Neo"}</div>
-        <div class="muted small" style="margin:4px 0 8px">${esc(c.hw.name || "")}${c.p100 ? "" : " · Neo runs on Tesla P100s"}</div>
-        <div class="muted card-hw"></div>
-        ${c.loadable ? `<button class="btn primary" data-load="${c.gpu}" style="margin-top:10px">Load the model here</button>` : ""}</div>`).join("");
+        <div class="muted small">${esc(c.hw.name || "")}${c.p100 ? "" : " · Neo runs on Tesla P100s"}</div>
+        <div class="slots n1"><div class="slot idle"><div class="slot-h"><span class="slot-dot" style="background:var(--parked)"></span><span>the card itself</span><span class="slot-c card-temp"></span></div>
+          <div class="slot-n"><div><b class="o-load"></b><small>load</small></div><div><b class="o-power"></b><small>power</small></div></div>
+          ${svgSpark("slot-g")}<div class="bar"><i style="background:var(--parked)"></i></div><div class="slot-t"><span></span><span></span></div></div></div>
+        ${c.loadable ? `<button class="btn primary" data-load="${c.gpu}">Load the model here</button>` : `<div class="muted small o-note">${c.p100 ? "Neo can use it once the other program has left it" : ""}</div>`}</div>`).join("");
+    // up to four in a row, then rows of three or four; a first row with fewer is stretched to the full width (12 grid columns)
+    const n = all.length, per = n <= 4 ? n : n <= 6 || n === 9 ? 3 : 4, rest = n % per || per;
+    [...host.children].forEach((el, i) => el.style.setProperty("--span", 12 / (i < rest ? rest : per)));
   }
   for (const c of all) {
     const el = host.querySelector(`[data-gpu="${c.gpu}"]`), g = c.hw || {};
@@ -241,25 +280,31 @@ function renderCards(d) {
         : change.state === "removing" ? `<span class="r">taking the model off…</span>` : `<span class="bad">failed: ${esc(change.error || "")}</span>`;
       const btn = el.querySelector("[data-load]");
       if (btn) btn.hidden = change.state !== "failed";
+      const note = el.querySelector(".o-note");
+      if (note) note.textContent = "";
     }
     if (!c.neo) {
-      el.querySelector(".card-hw").textContent = `VRAM ${gb(g.mem_used)} / ${gb(g.mem_total)} GB · ${fmt(g.temp)} °C · ${fmt(g.power)} W · load ${fmt(g.util)}%`;
+      el.querySelector(".card-temp").textContent = g.temp == null ? "" : `${fmt(g.temp)} °C`;
+      el.querySelector(".o-load").textContent = g.util == null ? "–" : `${fmt(g.util)}%`;
+      el.querySelector(".o-power").textContent = g.power == null ? "–" : `${fmt(g.power)} W`;
+      spark(el.querySelector(".slot-g"), [{values: d.series.map((p) => (p.gpus || {})[c.gpu] || 0), colour: "var(--grey)"}], 100);
+      el.querySelector(".bar > i").style.width = `${pct(g.mem_used, g.mem_total)}%`;
+      const [m, k] = el.querySelectorAll(".slot-t > span");
+      m.textContent = `VRAM ${gb(g.mem_used)} / ${gb(g.mem_total)} GB`;
+      k.textContent = g.sm_clock ? `${fmt(g.sm_clock)} MHz` : "";
       continue;
     }
     el.querySelector(".card-h").textContent = `Card ${c.gpu}` + (g.pcie_width ? ` · x${g.pcie_width}` : "");
-    const rate = el.querySelector(".card-rate");
-    if (c.phase === "writing") rate.innerHTML = `<span class="w">${fmt(c.rate)}</span> <span class="unit">tok/s</span>`;
-    else if (c.phase === "reading") rate.innerHTML = `<span class="r">reading</span> <span class="unit">${c.read_progress ? fmt(pct(c.read_progress[0], c.read_progress[1])) + "%" : ""}</span>`;
-    else rate.innerHTML = `idle`;
-    spark(el.querySelector(".card-spark"), [{values: d.series.map((pt) => pt.cards[c.gpu] || 0), colour: c.phase === "idle" ? "var(--peri)" : "var(--orchid)"}]);
-    const run = (c.slots || []).filter((x) => x.phase !== "idle");
-    if (run.length > 1) el.querySelector(".card-what").textContent = run.map((x) => x.phase === "writing" ? `${x.conv} writing ${fmt(x.rate)} tok/s`
-      : `${x.conv} reading${x.read_progress ? ` ${fmt(pct(x.read_progress[0], x.read_progress[1]))}%` : ""}`).join(" · ");
-    else el.querySelector(".card-what").textContent = c.conv ? `${c.phase} conversation ${c.conv}` :
-      c.last_conv ? `last: conversation ${c.last_conv}, ${secs(d.now - c.last_end)} ago` : "nothing yet";
-    el.querySelector(".card-ctx").style.width = `${pct(c.context, c.n_ctx)}%`;
-    el.querySelector(".card-ctx-t").textContent = `context ${c.context ? ktok(c.context) : "–"} / ${ktok(c.n_ctx)}${(c.slots || []).length > 1 ? ` · ${run.length} of ${c.slots.length} slots busy` : ""} · parked here ${c.parked_here}`;
-    el.querySelector(".card-hw").textContent = `VRAM ${gb(g.mem_used)} / ${gb(g.mem_total)} GB · ${fmt(g.temp)} °C · ${fmt(g.power)} W`;
+    const run = c.slots.filter((x) => x.phase !== "idle"), many = c.slots.length > 1;
+    const nw = run.filter((x) => x.phase === "writing").length, nr = run.length - nw, free = c.slots.length - run.length;
+    el.querySelector(".card-rate").innerHTML = !run.length ? "idle" :
+      (nw ? `<span class="w">${fmt(c.rate)}</span> <span class="unit">tok/s writing</span> ` : "") +
+      (nr ? `<span class="r">${c.read_rate ? fmt(c.read_rate) : "–"}</span> <span class="unit">${nw ? "" : "tok/s "}reading</span>` : "");
+    el.querySelector(".card-what").textContent = many ? [nw ? `${nw} writing` : "", nr ? `${nr} reading` : "", free ? `${free} free` : "",
+      BALANCE_NAME[d.server.balance], ORDER_NAME[d.server.prompt_order]].filter(Boolean).join(" · ")
+      : run.length ? `${c.phase} conversation ${c.conv}` : c.last_conv ? `last: conversation ${c.last_conv}, ${secs(d.now - c.last_end)} ago` : "nothing yet";
+    c.slots.forEach((x, i) => renderSlot(el.querySelector(`[data-slot="${i}"]`), x, c, d));
+    el.querySelector(".card-hw").textContent = `VRAM ${gb(g.mem_used)} / ${gb(g.mem_total)} GB · ${fmt(g.temp)} °C · ${fmt(g.power)} W · parked here ${c.parked_here}`;
     if (change && change.state === "removing") el.querySelector(".card-what").innerHTML = `<span class="r">taking the model off: its conversations move to the other cards…</span>`;
   }
 }
@@ -416,7 +461,7 @@ function renderPop() {
     body.innerHTML = cards.map((c) => {
       const g = c.hw || {};
       return `<div class="box" style="margin-bottom:10px"><h3>Card ${c.gpu} · ${esc(g.name || "")}</h3>
-        <dl class="kv"><dt>Now</dt><dd>${c.phase === "writing" ? `<span class="w">writing ${fmt(c.rate)} tok/s</span>` : esc(c.phase)}${c.conv ? `, conversation ${esc(c.conv)}` : ""}</dd>
+        <dl class="kv"><dt>Now</dt><dd>${c.rate ? `<span class="w">writing ${fmt(c.rate)} tok/s</span>` : ""}${c.rate && c.read_rate ? ", " : ""}${c.read_rate ? `<span class="r">reading ${fmt(c.read_rate)} tok/s</span>` : ""}${c.rate || c.read_rate ? "" : esc(c.phase)}${c.slots.length < 2 && c.conv ? `, conversation ${esc(c.conv)}` : ""}</dd>
         ${(c.slots || []).length > 1 ? c.slots.map((x, i) => `<dt>Slot ${i + 1}</dt><dd>${x.phase === "idle" ? "idle" : `conversation ${esc(x.conv)}, ${x.phase === "writing" ? `<span class="w">writing ${fmt(x.rate)} tok/s</span>` : `<span class="r">reading${x.read_progress ? ` ${fmt(pct(x.read_progress[0], x.read_progress[1]))}%` : ""}</span>`}, ${ktok(x.context)} of ${ktok(c.n_ctx)}`}</dd>`).join("")
           : `<dt>Context</dt><dd>${c.context ? ktok(c.context) : "–"} of ${ktok(c.n_ctx)}</dd>`}
         <dt>Requests served</dt><dd>${fmt(c.served)}; parked here ${fmt(c.parked_here)}</dd>

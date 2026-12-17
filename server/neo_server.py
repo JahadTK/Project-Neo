@@ -1861,7 +1861,11 @@ def main(gpus=None):
         except (EngineError, OSError) as e:
             got[i] = e
     # one card after another: the engine loads one model at a time (api.cpp), and the log stays readable
+    if gpus:  # the web page shows them as loading, not as free cards to load the model on
+        CARDS.update({g: {"state": "loading", "since": time.time()} for g in cards})
     for i in range(len(cards)):
+        if gpus:
+            CARDS[cards[i]]["since"] = time.time()  # its turn now
         loader = threading.Thread(target=load, args=(i,), daemon=True)
         loader.start()
         while loader.is_alive():

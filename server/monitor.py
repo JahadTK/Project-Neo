@@ -64,9 +64,12 @@ def short(key):
     return hashlib.sha1((key or "").encode()).hexdigest()[:4]
 
 
+FEW = 512  # prompt tokens: the speed of a shorter read says nothing about the card (it is all start-up)
+
+
 class Req:
     __slots__ = ("id", "conv", "card", "gpu", "t_queued", "t_start", "t_read", "t_end", "n_prompt", "computed", "n_gen",
-                 "encode_ms", "images", "images_encoded", "finish", "error", "drafted", "accepted", "phase", "slot")
+                 "encode_ms", "images", "images_encoded", "finish", "error", "drafted", "accepted", "phase", "slot", "seen")
 
     def __init__(self, rid, conv, n_prompt, images):
         self.id, self.conv, self.n_prompt, self.images = rid, conv, n_prompt, images
@@ -79,6 +82,7 @@ class Req:
         self.images_encoded = 0
         self.finish = self.error = None
         self.phase = "queued"
+        self.seen = None  # while the prompt is read: [tokens at the start, tokens last reported, when]
 
     # called by neo_server.generate
     def reading(self, worker):
@@ -102,6 +106,23 @@ class Req:
             self.drafted, self.accepted = t.get("draft_n", 0), t.get("draft_n_accepted", 0)
         if error:
             self.error = str(error)[:200]
+
+    def progress(self, v):
+        """v: (tokens read so far, all of them), as the engine says now. It moves on at the end of each part of the prompt."""
+        if v is None or self.phase != "reading" or v[1] != self.n_prompt:
+            return
+        if self.seen is None:
+            self.seen = [v[0] if v[0] < v[1] else 0, v[0], self.t_start]
+        elif v[0] > self.seen[1]:
+            self.seen[1:] = v[0], time.time()
+
+    def read_rate(self):
+        """Prompt reading speed, image encoding left out once it is known; None until the first part is read, or when too little
+        was read to tell."""
+        if self.t_read is None:
+            a = self.seen
+            return (a[1] - a[0]) / max(a[2] - self.t_start, 1e-3) if a and a[1] > a[0] else None
+        return self.computed / max(self.t_read - self.t_start - self.encode_ms / 1e3, 1e-3) if self.computed >= FEW else None
 
     def rate(self):
         """Writing speed: tokens after the first over the time writing (the same rule as timings)."""
@@ -134,6 +155,7 @@ class Monitor:
         self.segments = collections.deque(maxlen=20000)  # (conv, gpu, kind, t0, t1) for the timeline
         self.last_end = {}                               # conv -> (gpu, time its last request ended)
         self.series = collections.deque(maxlen=SERIES_S)
+        self.slot_last = {}                              # (gpu, slot) -> what it did last: speeds, conversation, when
         self.tel = None
         self.last = {}
         self.restarting = None
@@ -173,6 +195,9 @@ class Monitor:
                 t["read_s"] += max(r.t_read - r.t_start - r.encode_ms / 1e3, 0.0)
                 t["write_s"] += max((r.t_end or r.t_read) - r.t_read, 0.0)
             if r.t_start and r.gpu is not None:
+                was = self.slot_last.get((r.gpu, r.slot), {})
+                self.slot_last[(r.gpu, r.slot)] = {"write": r.rate() or was.get("write"), "read": r.read_rate() or was.get("read"),
+                                                   "conv": r.conv, "end": r.t_end, "context": r.n_prompt + r.n_gen}
                 if r.images_encoded and r.encode_ms:
                     enc_end = r.t_start + r.encode_ms / 1e3
                     self.segments.append((r.conv, r.gpu, "encode", r.t_start, min(enc_end, r.t_read or r.t_end)))
@@ -204,14 +229,22 @@ class Monitor:
         h = self.tel.sample() if self.tel else {}
         with self.lock:
             live = list(self.live.values())
-        cards = {}
+        engines = {(phys(w.gpu), getattr(w, "slot", 0)): w.engine for w in (self.s.POOL.workers if self.s.POOL else [])}
+        cards, slots = {}, {}
         for r in live:
-            if r.phase == "writing" and r.gpu is not None:
+            if r.gpu is None:
+                continue
+            if r.phase == "writing":
                 cards[r.gpu] = (cards.get(r.gpu) or 0) + (r.rate() or 0)
+                slots[f"{r.gpu}.{r.slot}"] = [r.rate() or 0, 0]
+            elif r.phase == "reading":
+                e = engines.get((r.gpu, r.slot))
+                r.progress(e.progress() if e is not None else None)
+                slots[f"{r.gpu}.{r.slot}"] = [0, r.read_rate() or 0]
         mine = {phys(w.gpu) for w in (self.s.POOL.workers if self.s.POOL else [])}
         gw = {g["index"]: g.get("power") for g in h.get("gpus") or [] if g.get("power") is not None}
         point = {"t": time.time(), "cpu": h.get("cpu"), "ram": h.get("ram_used"), "write": sum(cards.values()),
-                 "cards": cards, "gpus": {g["index"]: g.get("util") for g in h.get("gpus") or []},
+                 "cards": cards, "slots": slots, "gpus": {g["index"]: g.get("util") for g in h.get("gpus") or []},
                  # watts: every card, Neo's cards, the processor package (None when its energy counter is not readable)
                  "power": {"cards": sum(gw.values()), "neo": sum(v for i, v in gw.items() if i in mine), "cpu": h.get("cpu_power"),
                            "each": gw},
@@ -256,6 +289,7 @@ class Monitor:
             done = list(self.reqs)
             segs = [x for x in self.segments if x[4] >= now - window]
             last_end = dict(self.last_end)
+            slot_last = dict(self.slot_last)
             series = [p for p in self.series if p["t"] >= now - graph_s]
         pool = s.POOL
         ready = s.ready() if hasattr(s, "ready") else True
@@ -283,8 +317,17 @@ class Monitor:
                 stored = e.stored()
             slots = []
             for w in ws:
-                run = next((r for r in live if r.gpu == g and r.slot == getattr(w, "slot", 0) and r.phase in ("reading", "writing")), None)
+                n = getattr(w, "slot", 0)
+                run = next((r for r in live if r.gpu == g and r.slot == n and r.phase in ("reading", "writing")), None)
+                was = slot_last.get((g, n)) or {}
+                if run and run.phase == "reading" and w.engine is not None:
+                    run.progress(w.engine.progress())
                 slots.append({
+                    "slot": n, "written": run.n_gen if run else None,
+                    "read_rate": run.read_rate() if run and run.phase == "reading" else None,
+                    # the speeds known last, for what it does not do now
+                    "last_write": was.get("write"), "last_read": (run.read_rate() if run and run.phase == "writing" else None) or was.get("read"),
+                    "last_conv": was.get("conv"), "last_end": was.get("end"), "last_context": was.get("context"),
                     "phase": run.phase if run else "idle", "conv": run.conv if run else None,
                     "context": (run.n_prompt + run.n_gen) if run else None,
                     "rate": run.rate() if run and run.phase == "writing" else None,
@@ -299,6 +342,7 @@ class Monitor:
                 "phase": top["phase"], "conv": top["conv"],
                 "context": top["context"], "n_ctx": e.n_ctx if e is not None else None,
                 "rate": sum(rates) if rates else None,
+                "read_rate": sum(x["read_rate"] or 0 for x in slots) or None,
                 "read_progress": top["read_progress"],
                 "parked_here": park.get("parked", 0) if park else 0,
                 "last_conv": last.conv if last else None, "last_end": last.t_end if last else None,
@@ -333,7 +377,7 @@ class Monitor:
             "cards": cards,
             "system": self.system(h, stored),
             "series": [{"t": p["t"], "cpu": p["cpu"], "ram": p["ram"], "write": p["write"],
-                        "cards": p["cards"], "disks": p["disks"], "power": p.get("power")} for p in series],
+                        "cards": p["cards"], "slots": p["slots"], "gpus": p["gpus"], "disks": p["disks"], "power": p.get("power")} for p in series],
             "energy": self.energy(),
             "requests": [r.row() for r in reversed(live)] + [r.row() for r in reversed(done)][:max(0, nreq - len(live))],
             "requests_kept": len(done),
@@ -355,7 +399,8 @@ class Monitor:
         variant = (c or {}).get("variant") or ("swift" if "Swift" in model else "ista")
         return {"version": version, "variant": variant, "model": model,
                 "context": s.POOL.workers[0].engine.n_ctx if s.POOL and s.POOL.workers and s.POOL.workers[0].engine else None,
-                "gpus": sorted({phys(w.gpu) for w in s.POOL.workers}) if s.POOL else [], "slots": getattr(a, "slots", 1), "images": getattr(s, "VISION", None) is not None,
+                "gpus": sorted({phys(w.gpu) for w in s.POOL.workers}) if s.POOL else [], "slots": getattr(a, "slots", 1),
+                "balance": getattr(a, "balance", None), "prompt_order": getattr(a, "prompt_order", None), "images": getattr(s, "VISION", None) is not None,
                 "host": getattr(a, "host", None), "port": getattr(a, "port", None), "key": bool(getattr(a, "api_key", None)),
                 "managed": self.managed(), "hardware": self.hardware_ok()}
 

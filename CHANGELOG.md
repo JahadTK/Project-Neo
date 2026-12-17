@@ -1,5 +1,19 @@
 # Changes
 
+## 0.10.1 (2026-12-16)
+
+- **The web page shows every conversation of a card.** A card's box is divided into one tile for each conversation slot, like the
+  cores of a processor: writing and reading speed (what the slot does not do now is dimmed and as it was last), a graph, how full
+  the context is or how far the prompt is read, and the time it still needs. The box has the same size with one to four slots.
+- Up to four cards stand in one row, more in rows of three or four; a first row with fewer cards is stretched to the full width.
+- Cards that Neo does not use have a box of the same size, with their load, power, memory and clock. While the server starts, the
+  cards it loads say so; until now they were shown as free, with a button to load the model.
+- The page counts conversations, not cards: "3 writing, 1 reading". Until now a card that served several counted once. The
+  card's line adds the reading speed, and with several slots the `balance` and `prompt_order` in use.
+- `bench/charts/v0100_charts.py` draws two charts for the wiki: one to four conversations writing on one card, and reading and
+  writing at the same time at each `balance`, now measured for every mix of two, three and four.
+- The engine is the one of 0.10.0; conversations stored by it are continued.
+
 ## 0.10.0 (2026-12-16)
 
 - **Several conversations at once on one card** (`./neo config slots 2`, up to 4; off by default: with `slots = 1` nothing

@@ -2,7 +2,7 @@
 # .github/ci/run.sh STEP: the tests that need no card, as GitHub runs them (.github/workflows/tests.yml); also by hand, from
 # the top of a clone:
 #   python     the server's packages as ./neo setup installs them (pinned pip, hashed requirements), then the tests of
-#              setup, the pool, tool calls, images (offline), the Anthropic and Responses APIs, the update check, how the server
+#              setup, the pool, tool calls, images (offline), the Anthropic and Responses APIs, the update check, the web page's figures, how the server
 #              ends and the NEO_* names
 #   pin        setup/engine.json belongs to this source (the release file was made from this very code)
 #   constrain  the CPU-only constraint library (engine, NEO_CPU_ONLY) and test_constrain.py on the real tokenizer
@@ -50,6 +50,7 @@ python)
   run responses "$VPY" -B server/tests/test_responses.py
   run updates "$VPY" -B server/tests/test_updates.py
   run stop "$VPY" -B server/tests/test_stop.py
+  run monitor "$VPY" -B server/tests/test_monitor.py
   run http "$VPY" -B server/tests/test_http.py
   run env_names "$VPY" -B server/tests/test_env_names.py
   ;;
