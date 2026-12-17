@@ -55,7 +55,7 @@ details = [["Processor", "Intel i9-7900X, 10 cores, AVX-512"],
 
 spec = {"theme": "stripes", "title": "Reading an image",
         "subtitle": "Project Neo's image encoder on the processor: seconds per picture, by its size",
-        "sections": [{"name": "Encode time", "unit": "seconds", "better": "lower",
+        "sections": [{"name": "Encode time", "unit": "seconds", "suffix": " s", "better": "lower",
                       "rows": [{"label": im, "sub": f"{tok} tokens, {how}",
                                 "values": [["a", a5], ["b", a2]]} for im, how, tok, a5, a2 in ENCODE]}],
         "legend": {"a": "AVX-512 kernels", "b": "AVX2 kernels"},

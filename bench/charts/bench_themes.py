@@ -63,22 +63,30 @@ def measure(spec):
 
 
 # ---------------------------------------------------------------- shared layout
+def row_h(r, th):
+    n = len(r["values"])
+    return max(th["bar_h"] * n + th["bar_gap"] * (n - 1), th.get("label_h", 0) if r.get("sub") else 0)
+
+
+SUFFIX = ""  # after every value of the section being drawn: its "suffix", a short unit such as " ms"
+
+
 def layout(spec, d, th, W):
     """Draw sections as horizontal bars; returns the y after the last row."""
+    global SUFFIX
     y = th["top"]
     x_label, x_bar, x_end = th["x_label"], th["x_bar"], W - th["right"]
     for sec in spec["sections"]:
         if th.get("card"):                       # optional box behind the whole section, drawn first
-            rows_h = sum(th["bar_h"] * len(r["values"]) + th["bar_gap"] * (len(r["values"]) - 1) + th["row_gap"]
-                         for r in sec["rows"]) - th["row_gap"]
+            rows_h = sum(row_h(r, th) + th["row_gap"] for r in sec["rows"]) - th["row_gap"]
             pad = th.get("card_pad", 24)
             th["card"](d, y, y + 2 * pad + th["section_h"] + rows_h)
             y += pad
+        SUFFIX = sec.get("suffix", "")
         y = th["section"](d, sec, y)
         scale = max((v for r in sec["rows"] for _, v in r["values"] if v is not None), default=1) * 1.08
         for r in sec["rows"]:
-            n = len(r["values"])
-            h = th["bar_h"] * n + th["bar_gap"] * (n - 1)
+            h = row_h(r, th)
             th["row_label"](d, r, x_label, y, h)
             for i, (name, v) in enumerate(r["values"]):
                 yy = y + i * (th["bar_h"] + th["bar_gap"])
@@ -194,7 +202,7 @@ def theme_graphpaper(spec):
         col = series_cols[min(i, 3)]
         d.rectangle(box, fill=col)
         d.line((x1, y0 - 4, x1, y1 + 4), fill=ink, width=2)   # a tick at the value, as plotted by hand
-        d.text((x1 + 10, y0 - 1), fmt(v), font=F("consolab.ttf" if i == 0 else mono, 21), fill=ink)
+        d.text((x1 + 10, y0 - 1), fmt(v) + SUFFIX, font=F("consolab.ttf" if i == 0 else mono, 21), fill=ink)
 
     # every section sits on a rounded card: the darker ground inside, the lighter stripe colour as its border
     card_x0, card_x1, card_r = 70, W - 36, 18
@@ -204,7 +212,7 @@ def theme_graphpaper(spec):
         d.rounded_rectangle((card_x0, y0, card_x1, y1), radius=card_r, fill=stripe_a, outline=card_border, width=3)
 
     th = dict(top=160, x_label=100, x_bar=470, right=60, bar_h=24, bar_gap=6, row_gap=20, section_gap=22,
-              section=section, row_label=row_label, bar=bar, card=card, card_pad=24, section_h=72)
+              section=section, row_label=row_label, bar=bar, card=card, card_pad=24, section_h=72, label_h=50)
     y = layout(spec, d, th, W)
     x = 100
     for i, (k, lab) in enumerate(spec.get("legend", {}).items()):

@@ -43,7 +43,7 @@ speed alone; the card as a whole does about 20% more. It suits several people on
 
 **Long conversations, and several of them.** The context can be 64K, 128K, 256K, 512K, 768K or 1M tokens (the model's own
 limit); older parts of the conversation stay in system memory. A conversation that is set aside for another one is continued later without reading
-it again (105K tokens: about half a second instead of two minutes), and can be stored on the drive to survive a restart.
+it again (105K tokens: about half a second instead of about 100 seconds), and can be stored on the drive to survive a restart.
 [Long conversations](https://github.com/JahadTK/Project-Neo/wiki/Long-Conversations)
 
 **Memory.** 8 GB of system memory is enough, for one card or several: the 41 GB n-gram table is kept in memory if it fits
@@ -158,6 +158,7 @@ it fails, the installed version stays and is started again. Models and settings 
 back to the version before. Project Neo never looks for updates by itself; "Check for updates" on the web page's Advanced tab
 asks GitHub when you click it, and shows the release notes and the command if there is a newer version.
 
+- **To 0.10.1:** nothing to do. Conversations stored by 0.10.0 are continued.
 - **To 0.10.0:** conversations stored by 0.9.0 are continued. Rename any switch you set by hand under an old `SOLO_*` name to
   `NEO_*`; the old names are no longer read. A program that uses the Messages API and wants the model to reason must now ask for
   it (`"thinking": {"type": "adaptive"}`).
@@ -227,7 +228,7 @@ behind it: [Numerics](https://github.com/JahadTK/Project-Neo/wiki/Numerics).
 - [ISTA-DASLab](https://huggingface.co/ISTA-DASLab): the GSQ-RCO quantization, the IQ3_XXS file and the image projector.
 - [UkisAI](https://huggingface.co/ukisai): Swift Qwen4-35B-A3B and its GSQ-RCO IQ3_XXS file.
 - [Qwen](https://huggingface.co/Qwen): the Qwen4-35B-A3B model.
-- [Megla123/Scream-P100](https://github.com/Megla123/Scream-P100): `bench.py`, used for every speed number here, and
+- [Megla123/Scream-P100](https://github.com/Megla123/Scream-P100): `bench.py`, used for the `bench.py` row above, and
   the q4e engine in the 2-card comparison.
 - The r/P100Users community, for the name.
 
