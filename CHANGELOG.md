@@ -1,5 +1,31 @@
 # Changes
 
+## 0.10.2 (2026-12-17)
+
+- **Writing is about 18% faster at the model's own sampling settings** (temperature 1.0, top-p 0.95, top-k 20, Neo's
+  defaults): 97.9 to 115.5 tokens/s with reasoning off, 89.9 to 105.6 with reasoning on, on one card, the mean of three runs.
+  Every kind of text gains: prose 79 to 93, chat 87 to 106, other languages 78 to 95, code 109 to 129, JSON 98 to 120. Greedy
+  answers (temperature 0) gain about 5.5%, and two or four conversations on a card about 9% together. On three cards, three
+  conversations write 307 tokens/s together at the model's sampling settings (262 with 0.10.1) and 342 greedy (323). Two
+  changes, about equal:
+  - **sampling with top-k or top-p** looked for its cut over the whole 248K-token row many times in each step, about 3 ms of a
+    15 to 20 ms step. It now looks over a short list of the tokens near the top and finds the same cut, so the tokens drawn are
+    the same, to the last bit;
+  - **drafting.** A guess from earlier text of the conversation is used only from 10 matching tokens on (it was 3: on short
+    matches it was right half as often as the model's own MTP drafts), and each MTP draft goes into the window only while its
+    chance of being accepted pays for the extra column. Of the drafted tokens 81% are now accepted, against 71%.
+- **A greedy or seeded answer can differ from 0.10.1's in places.** Every token is still the model's own choice, and the
+  window's length never depends on a random draw. But other tokens are now checked together in a draft window, and windows
+  add up their sums in another order, partly in half precision, so at a near tie another word can come out. Of 28 test
+  answers, 24 differ somewhere; 0.10.1 itself differs in 23 of them from its own answers with drafting off. With 0.10.1's
+  windows all 28 are the same as before. Both versions get all 30 of the known-answer tasks right, and 1,800 sampled answers
+  of each are alike as a whole.
+- The one loss: a long code edit at temperature 0 is 1.5% slower.
+- `NEO_DRAFT_ODDS=0 NEO_DRAFT_MATCH=3` gives 0.10.1's drafting back.
+- The help for `draft_lookup` said it drafts from the n-gram table; it drafts from earlier text of the same conversation.
+- `bench/draft_kinds.py` measures writing speed by kind of text and sampling settings; `bench/draft_sim.py` replays drafting
+  choices on recorded steps.
+
 ## 0.10.1 (2026-12-16)
 
 - **The web page shows every conversation of a card.** A card's box is divided into one tile for each conversation slot, like the

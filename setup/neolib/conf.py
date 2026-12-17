@@ -35,7 +35,7 @@ KEYS = {  # name: (default, what)
     "reasoning": ("xhigh", "Default reasoning effort: off, low, high or xhigh. A request can choose its own."),
     # drafting, the loop guard, prompt reading, images and the server (0.6.0: also on the web page's Advanced tab)
     "draft_mtp": ("on", "Drafting with the model's own MTP head: on or off. Only the speed changes."),
-    "draft_lookup": ("on", "Drafting from the n-gram table: on or off. Only the speed changes."),
+    "draft_lookup": ("on", "Drafting from earlier text of the same conversation: on or off. Only the speed changes."),
     "loop_guard": ("nudge", "When the model starts repeating itself: off, report, nudge, end_reasoning or stop."),
     "loop_escalate": ("8192", "With nudge: tokens a loop may go on after the nudge before the reasoning is ended; 0: never."),
     "batch": ("auto", "Prompt tokens read per step: auto, 2048, 1024 or 512. Smaller leaves more VRAM for context, and reads more slowly."),

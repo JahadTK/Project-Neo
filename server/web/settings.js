@@ -68,7 +68,7 @@ const TIP = {
   port: "The port the server and this page use.",
   service: "Starts the server whenever the computer starts.",
   draft_mtp: "Guesses the next tokens with the model's own extra head, so several can be written in one step. Only the speed changes.",
-  draft_lookup: "Guesses the next tokens from the n-gram table. Only the speed changes.",
+  draft_lookup: "Guesses the next tokens from earlier text of the same conversation. Only the speed changes.",
   loop_guard: "What happens when the model starts repeating itself: nothing, a note in the response, a nudge out of it, ending the reasoning, or stopping the answer.",
   loop_escalate: "With nudge: if the loop goes on this many tokens after the nudge, the reasoning is ended. 0: never.",
   batch: "How many prompt tokens are read in one step. Smaller leaves more VRAM for context but reads prompts more slowly.",

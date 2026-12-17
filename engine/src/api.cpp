@@ -286,7 +286,9 @@ void* neo_open_slots(const char* path, int ctx, int batch, int mtp, int lookup, 
         GenOptions go;
         go.mtp = mtp != 0;
         go.lookup = lookup != 0;
-        go.mtp_max = env_int("NEO_MTP_MAX", 3);
+        go.mtp_odds = env_int("NEO_DRAFT_ODDS", 1) != 0;  // NEO_DRAFT_ODDS=0 NEO_DRAFT_MATCH=3: the drafting of 0.10
+        go.mtp_max = std::min(5, env_int("NEO_MTP_MAX", go.mtp_odds ? 5 : 3));
+        go.lookup_min = env_int("NEO_DRAFT_MATCH", go.lookup_min);
         if (const char* v = getenv("NEO_MTP_GATE")) go.mtp_gate = (float)atof(v);
         c->path = path;
         c->mo = mo;

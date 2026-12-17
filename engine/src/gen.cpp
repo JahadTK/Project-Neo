@@ -443,6 +443,40 @@ void Generator::reset() {
     if (opt_.mtp && m_.opt.load_mtp) m_.mtp_reset();
 }
 
+// NEO_DRAFT_TRACE=file (test): a line per prompt and step, for bench/draft_sim.py. With NEO_DRAFT_CHAINS=n (5 at most) nothing is
+// drafted; instead each step records what the MTP block would propose n tokens ahead, each with its probability.
+static FILE* trace() {
+    static FILE* f = [] {
+        FILE* g = getenv("NEO_DRAFT_TRACE") ? fopen(getenv("NEO_DRAFT_TRACE"), "a") : nullptr;
+        if (g) setvbuf(g, nullptr, _IOLBF, 1 << 16);
+        return g;
+    }();
+    return f;
+}
+static const int g_chains = std::min(5, env_int("NEO_DRAFT_CHAINS", 0));
+
+void Generator::trace_prompt() {
+    FILE* f = trace();
+    if (!f) return;
+    fprintf(f, "P %g %g %d", sp_.temp, sp_.top_p, sp_.top_k);
+    for (int t : seq_) fprintf(f, " %d", t);
+    fprintf(f, "\n");
+    fflush(f);
+}
+
+void Generator::trace_chains() {
+    const int pos = (int)seq_.size();
+    fprintf(trace(), "S %d %d", pos, last_);
+    int prev = last_;
+    for (int k = 0; k < g_chains; ++k) {
+        m_.mtp_draft(prev, pos + k, k);
+        float p;
+        m_.sample(1, SampleParams(), 0, &prev, &p);
+        fprintf(trace(), " %d %.4f", prev, p);
+    }
+    fprintf(trace(), "\n");
+}
+
 void Generator::index_upto(int n) {
     // the sequence for lookup is seq_ followed by last_; index 3-grams ending at positions [indexed_, n)
     for (int i = std::max(indexed_, 2); i < n; ++i) idx3_[h3(seq_[i - 2], seq_[i - 1], seq_[i])].push_back(i);
@@ -471,7 +505,8 @@ int Generator::lookup_draft(int ctx_last, int maxlen, std::vector<int>& d) {
             best = e;
         }
     }
-    if (best < 0 || best_m < std::max(3, opt_.lookup_min)) return 0;
+    const bool mtp = opt_.mtp && m_.opt.load_mtp;
+    if (best < 0 || best_m < std::max(3, mtp ? opt_.lookup_min : 3)) return 0;
     // longer matches earn longer drafts
     const int len = std::min({maxlen, n - 1 - best, 2 * best_m});
     for (int i = 1; i <= len && seq_[best + i] < m_.hp.n_vocab; ++i) d.push_back(seq_[best + i]);  // never an image token
@@ -955,6 +990,11 @@ int Generator::prefill(const std::vector<int>& prompt, const SampleParams& sp, u
     }
     seq_.assign(prompt.begin(), prompt.end());
     gen0_ = (int)prompt.size();
+    if (trace()) trace_prompt();
+    if (opt_.mtp_odds) {  // each answer starts from the same: a request sent again is drafted the same way, whatever ran before it
+        recent_ = .75, gain_ms_ = 160, gain_n_ = 20;
+        acc_s_[1] = 9, acc_t_[1] = 10;
+    }
     loop_ = LoopState();
     loop_nudged = loop_obs = 0;
     loop_secs = 0;
@@ -1029,6 +1069,38 @@ int Generator::step(std::vector<int>& out) {
     return step_finish(out);
 }
 
+// The MTP block's drafts: a token goes into the window while its chance of being accepted, times what a token is worth now, pays for
+// its column, counting what drafting on may bring
+void Generator::draft_chain(std::vector<int>& d) {
+    const int pos = (int)seq_.size();
+    const double worth = gain_ms_ / gain_n_;  // ms per token, lately
+    const SampleParams greedy;
+    double cum = 1;
+    int prev = last_;
+    for (int k = 0; k < opt_.mtp_max; ++k) {
+        m_.mtp_draft(prev, pos + k, k);
+        int t;
+        float p;
+        m_.sample(1, greedy, 0, &t, &p);
+        // its chance, fitted on traces (bench/draft_sim.py): the block's own probability says too much
+        const double z = -.861 + .588 * std::min(9.0, std::log(p / (1 - p + 1e-5))) - (k == 0 ? 0 : k == 1 ? .361 : .618) +
+                         .337 * std::log(recent_ / (1 - recent_));
+        const double a = 1 / (1 + std::exp(-z));
+        cum *= a;
+        double ahead = 0, v = 0, q = cum;
+        for (int i = k + 1; i < opt_.mtp_max; ++i) {
+            q *= a > .9 ? .88 : .6;  // how often the next one is accepted after a sure, a doubtful one
+            v += q * worth - MTP_MS;
+            ahead = std::max(ahead, v - (cost_[i + 2] - cost_[k + 2]));
+        }
+        // several conversations on the card: a lone token cannot share a step with the others, so one draft always goes
+        if ((k > 0 || !gate) && cum * worth + ahead < cost_[k + 2] - cost_[k + 1]) break;
+        d.push_back(t);
+        prev = t;
+        if (ahead <= 0) break;
+    }
+}
+
 Seg Generator::step_seg() const { return {slot, plan_.in.data(), (int)plan_.in.size(), (int)seq_.size()}; }
 
 // the window of the next step: the last token and its drafts
@@ -1038,6 +1110,9 @@ void Generator::step_plan() {
     const int maxT = 16;
     std::vector<int> d;
     bool from_lookup = false;
+    const bool draft = this->draft && !g_chains;
+    if (trace() && g_chains) trace_chains();
+    const double tp = now_s();
     if (draft && opt_.lookup && lookup_draft(last_, std::min(opt_.lookup_max, maxT - 1), d) > 0) {
         const int K = best_len((int)d.size(), acc_s_[1] / std::max(acc_t_[1], 1e-9));
         d.resize(K);
@@ -1045,7 +1120,8 @@ void Generator::step_plan() {
     }
     lap(0);
     if (draft && d.empty() && opt_.mtp && m_.opt.load_mtp) {
-        const int kmax = std::min(opt_.mtp_max, std::max(1, best_len(opt_.mtp_max, acc_s_[0] / std::max(acc_t_[0], 1e-9))));
+        if (opt_.mtp_odds) draft_chain(d);
+        const int kmax = opt_.mtp_odds ? 0 : std::min(opt_.mtp_max, std::max(1, best_len(opt_.mtp_max, acc_s_[0] / std::max(acc_t_[0], 1e-9))));
         SampleParams greedy;
         int prev = last_;
         for (int k = 0; k < kmax; ++k) {
@@ -1081,6 +1157,7 @@ void Generator::step_plan() {
     in[0] = last_;
     for (int k = 0; k < K; ++k) in[1 + k] = d[k];
     plan_.from_lookup = from_lookup;
+    plan_.draft_ms = (now_s() - tp) * 1e3;
     // loop guard: the state after each row's input token, and that row's penalty (if any)
     RowPen& pen = plan_.pen;
     bool& any_pen = plan_.any_pen;
@@ -1165,6 +1242,9 @@ int Generator::step_finish(std::vector<int>& out) {
     }
     lp_out.clear();
     if (logprobs_k >= 0) lp_out.assign(lpr, lpr + n);
+    if (K > 0 && !from_lookup) recent_ = std::min(.97, std::max(.2, recent_ * .95 + .05 * (accepted > 0)));
+    gain_ms_ = gain_ms_ * .98 + cost_[1 + K] + (from_lookup ? 0 : MTP_MS * K);
+    gain_n_ = gain_n_ * .98 + n;
     stats.steps++;
     stats.drafted += K;
     stats.accepted += accepted;
@@ -1180,6 +1260,7 @@ int Generator::step_finish(std::vector<int>& out) {
         }
     }
     active_at_ = now_s();
+    if (trace() && !g_chains) fprintf(trace(), "T %d %d %d %d %.3f %.3f\n", pos, K, accepted, (int)from_lookup, plan_.draft_ms, (active_at_ - plan_.t0) * 1e3);
     return n;
 }
 

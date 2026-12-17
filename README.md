@@ -27,8 +27,9 @@ The [wiki](https://github.com/JahadTK/Project-Neo/wiki) has the long-form docume
 ## What it can do
 
 **Several cards, one port.** Each card keeps a complete copy of the model, so a request runs at full single-card speed
-and the cards add up: three conversations at once decode at 108.6 tokens/s each on three cards, 325.0 tokens/s summed,
-against 108.4 on one (300-token answers, prompt reading left out of both). There is no limit in the server; use as many
+and the cards add up: three conversations at once decode at 114.4 tokens/s each on three cards, 341.9 tokens/s summed,
+against 113.9 on one (greedy 300-token answers, prompt reading left out of both; at the model's own sampling settings 102.6
+each and 306.8 summed). There is no limit in the server; use as many
 cards as the computer has. A conversation parked on a card that is busy is handed to a free card in milliseconds and
 continues there with the same answer and nothing read again. Agents that share a system prompt and tools no longer wait for each
 other while a card is free (0.10.0). Cards can be added and taken off while the server runs.
@@ -158,6 +159,7 @@ it fails, the installed version stays and is started again. Models and settings 
 back to the version before. Project Neo never looks for updates by itself; "Check for updates" on the web page's Advanced tab
 asks GitHub when you click it, and shows the release notes and the command if there is a newer version.
 
+- **To 0.10.2:** nothing to do. Conversations stored by 0.10.0 and 0.10.1 are continued.
 - **To 0.10.1:** nothing to do. Conversations stored by 0.10.0 are continued.
 - **To 0.10.0:** conversations stored by 0.9.0 are continued. Rename any switch you set by hand under an old `SOLO_*` name to
   `NEO_*`; the old names are no longer read. A program that uses the Messages API and wants the model to reason must now ask for
@@ -178,30 +180,35 @@ asks GitHub when you click it, and shows the release notes and the command if th
 
 ## Results
 
-Tesla P100-PCIE-16GB cards at stock clocks (1328 MHz, 175 W limit), tokens per second, 64K context, from four runs each
-(one card, 0.8.0 and 0.9.0 alternating), two (several cards, writing) or three (several cards, reading).
+Tesla P100-PCIE-16GB cards at stock clocks (1328 MHz, 175 W limit), tokens per second, 64K context. One card: three runs
+each, 0.10.1 and 0.10.2 alternating, a fresh server per run; texts by kind are held-out prompts (`bench/draft_kinds.py`).
+Several cards: two runs each. "The model's sampling" is temperature 1.0, top-p 0.95, top-k 20, Neo's default.
 
-| test, one card | 0.8.0 | 0.9.0 | change |
+| writing, one card | 0.10.1 | 0.10.2 | change |
 | --- | ---: | ---: | ---: |
-| prompt reading, 4K / 15K / 64K tokens | 897 / 896 / 894 | 1033 / 1046 / 1052 | +15 / +17 / +18% |
-| decode, fresh text (`bench.py`) | 109.2 | 109.2 | unchanged |
-| decode after a 16.9K-token prompt | 110.0 | 109.8 | within noise |
-| drafting tasks, at the start of the context / at ~15K tokens | 119.6 / 104.9 | 119.7 / 104.8 | within noise |
-| a code edit at temperature 1.0 (long drafts) / greedy | 182.6 / 200.9 | 182.9 / 201.1 | within noise |
+| mixed texts, the model's sampling, reasoning off | 97.9 | 115.5 | +18% |
+| the same with reasoning on (default effort) | 89.9 | 105.6 | +17% |
+| mixed texts, greedy | 116.9 | 123.4 | +5.6% |
+| fresh text (`bench.py`), greedy | 108.8 | 115.2 | +5.7% |
+| a code edit at temperature 1.0 / greedy | 183.3 / 201.6 | 189.7 / 198.5 | +3.5 / -1.5% |
+| two / four conversations on one card (`slots`), all together | 113.9 / 122.9 | 124.3 / 134.1 | +9% |
 
-Several cards, one conversation or one prompt per card at once (`bench/cards.py`), 0.9.0: the rate of each / the sum of the
+Prompt reading is as in 0.9.0: 1033 / 1046 / 1052 tokens per second at 4K / 15K / 64K tokens (0.8.0: 897 / 896 / 894).
+
+Several cards, one conversation or one prompt per card at once (`bench/cards.py`): the rate of each / the sum of the
 rates. Writing and reading are measured apart: neither is in the other's figures.
 
 | | 1 card | 2 cards | 3 cards |
 | --- | --- | --- | --- |
-| writing, fresh text, 300 tokens | 108.4 / 108.2 | 108.6 / 216.9 | 108.6 / 325.0 (3.00x) |
-| writing a long answer, 2,048 tokens | 99.0 / 99.0 | 98.6 / 197.2 | 99.0 / 297.0 |
-| reading a fresh 60K-token prompt | 1051 / 1051 | 1050 / 2099 | 1045 / 3135 (2.98x) |
+| writing, fresh text, 300 tokens, greedy | 113.9 / 113.8 | 113.9 / 227.5 | 114.4 / 341.9 (3.00x) |
+| the same at the model's sampling | 101.9 / 101.8 | 102.5 / 204.4 | 102.6 / 306.8 (3.01x) |
+| writing a long answer, 2,048 tokens, greedy | 102.1 / 102.0 | 102.3 / 204.8 | 101.8 / 305.4 |
+| reading a fresh 60K-token prompt (0.9.0) | 1051 / 1051 | 1050 / 2099 | 1045 / 3135 (2.98x) |
 
 ![Writing and prompt reading on one, two and three cards: the rate of each conversation or prompt, and the sum](docs/images/neo-unity-scaling.png)
 
 Several conversations on one card (`slots`, 0.10.0; development builds), all together, 64K context, short prompts / at 14K to 18K tokens
-of context. 0.10.0 changes nothing for one conversation at a time, so the tables above were not taken again.
+of context; measured with 0.10.0, before 0.10.2's faster drafting.
 
 | conversations writing at once | 1 | 2 | 3 | 4 |
 | --- | ---: | ---: | ---: | ---: |
@@ -213,8 +220,9 @@ fast as before. Prompts are read at about the same speed whatever their length u
 about 57 seconds instead of 67.
 
 Drafted tokens are accepted only when they match the model's own choice, but draft windows add up their floating-point
-sums in a different order from single-token decoding, partly in half precision, so greedy text can occasionally differ
-from a run without drafting.
+sums in a different order from single-token decoding, partly in half precision, so greedy text often differs in places
+from a run without drafting, where two tokens are nearly tied
+([Numerics](https://github.com/JahadTK/Project-Neo/wiki/Numerics#drafting-and-exactness)).
 
 The comparison with llama.cpp and with 2-card engines, perplexity, Swift against ISTA, and how each figure was measured:
 [Performance](https://github.com/JahadTK/Project-Neo/wiki/Performance). What precision is used where, and the gates

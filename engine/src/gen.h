@@ -21,11 +21,12 @@ class CardGate;          // gate.h
 
 struct GenOptions {
     bool mtp = true;          // draft with the MTP block
-    int mtp_max = 3;          // MTP chain length
+    int mtp_max = 5;          // MTP chain length; 5 at most: the index ring holds 8 rows, the open block of 4 among them
     float mtp_gate = 0.7f;    // continue the chain while the draft's top probability is at least this
     bool lookup = true;       // draft by matching the recent tokens against the sequence so far
     int lookup_max = 15;      // longest lookup draft
-    int lookup_min = 2;       // shortest context match that counts
+    int lookup_min = 10;      // shortest context match that counts while the MTP block drafts too (3 without it)
+    bool mtp_odds = true;     // the window's length by each draft's chance and worth (draft_chain); false: mtp_gate
 };
 
 // Loop guard (Project Neo). mode 0: nothing runs (the plain engine, byte-identical); 1: detect only; 2: detect and
@@ -254,13 +255,18 @@ private:
     int indexed_ = 0;
     int lookup_draft(int ctx_last, int maxlen, std::vector<int>& d);
     int best_len(int avail, double a) const;
+    void draft_chain(std::vector<int>& d);
+    static constexpr double MTP_MS = 0.9;                    // one step of the MTP block
+    double gain_ms_ = 160, gain_n_ = 20, recent_ = 0.75;     // decayed: time and tokens of the last steps; first drafts accepted
     struct Plan {
         std::vector<int> in;
         bool from_lookup = false, any_pen = false;
         LoopState snap[17];
         RowPen pen;
-        double t0 = 0;
+        double t0 = 0, draft_ms = 0;
     } plan_;
+    void trace_prompt();  // NEO_DRAFT_TRACE (gen.cpp)
+    void trace_chains();
 public:
     void calibrate();
     void costs_from(const Generator& g) { std::copy(std::begin(g.cost_), std::end(g.cost_), std::begin(cost_)); }

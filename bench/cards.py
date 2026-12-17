@@ -17,7 +17,7 @@ last first token to the first last token: every conversation is decoding in it, 
 counted from the streamed text with the model's tokenizer (--model; without it, each request's decode rate times the
 window). Prompt time is never in either number. Wall time per round is reported separately, labelled as such.
 
-Cases (greedy, so all N write the same text and the same number of tokens):
+Cases (greedy, so all N write the same text and the same number of tokens; with --defaults they sample, and differ):
   fresh  the 12 'fresh' prompts of upstream Scream-P100's bench/bench.py (--bench-py), 300 tokens each, reasoning low as
          bench.py has it, one round per prompt: the same test as the one-card figures in the README
   long   one long answer (an essay of about 2,000 words), reasoning off, up to 2,048 tokens, --rounds times
@@ -48,8 +48,11 @@ def fresh_prompts(path):
     return list(m.FRESH)
 
 
+SAMPLING = {"temperature": 0.0}  # --defaults: none, so the server's own (the model's: temperature 1.0, top-p 0.95, top-k 20)
+
+
 def one(url, prompt, max_tokens, effort, cid, out, go):
-    body = {"model": "x", "messages": [{"role": "user", "content": prompt}], "max_tokens": max_tokens, "temperature": 0.0,
+    body = {"model": "x", "messages": [{"role": "user", "content": prompt}], "max_tokens": max_tokens, **SAMPLING,
             "reasoning_effort": effort, "stream": True, "loop_guard": "off"}
     req = urllib.request.Request(url.rstrip("/") + "/v1/chat/completions", data=json.dumps(body).encode(), method="POST",
                                  headers={"Content-Type": "application/json", "X-Conversation-Id": cid})
@@ -168,7 +171,10 @@ def main():
     ap.add_argument("--bench-py")
     ap.add_argument("--model", help="the GGUF, for its tokenizer (needs the server's Python packages)")
     ap.add_argument("--rounds", type=int, default=3)
+    ap.add_argument("--defaults", action="store_true", help="sample with the server's defaults instead of greedy (the texts then differ)")
     a = ap.parse_args()
+    if a.defaults:
+        SAMPLING.clear()
     if a.case == "read":
         return read_case(a)
     tok = None
@@ -189,7 +195,7 @@ def main():
     win = sum(r["window_s"] for r in rounds)
     tin = sum(r["tokens_in_window"] or 0 for r in rounds)
     summary = {
-        "cards": a.n, "case": a.case,
+        "cards": a.n, "case": a.case, "sampling": "defaults" if a.defaults else "greedy",
         "decode_per_request": gen / dms if dms else None,  # all generated tokens over all decode time, per request
         "decode_min": min(dec), "decode_max": max(dec),
         "sum_decode": tin / win if tok else sum(r["sum_decode"] * r["window_s"] for r in rounds) / win,

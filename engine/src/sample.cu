@@ -145,6 +145,72 @@ __device__ void bargmax(float v, int i, float* bv, int* bi) {
     __syncthreads();
 }
 
+// k_sample's cut on the logit: keep l >= the result. The bisections look at whole rows 80 times; nearly all tokens are far below any
+// cut, so each thread first lists its tokens within 12 temperatures of the top and bisects over those. The sums add the same terms
+// in the same order and what they leave out could only confirm a lower bound, so the result has the same bits. When the cut may
+// lie lower, or a list is full, the whole row is used.
+constexpr int SHORT = 16;
+__device__ float cut_row(const float* __restrict__ l, int V, const SampleParams& sp, float lmax) {
+    const float it = 1.0f / sp.temp;
+    const bool topk = sp.top_k > 0 && sp.top_k < V, topp = sp.top_p < 1.f;
+    float s[SHORT];
+    int n = 0;
+    const float floor_ = lmax - 12.f * sp.temp;
+    if (topk || topp)
+        for (int i = threadIdx.x; i < V; i += NT)
+            if (l[i] >= floor_) {
+                if (n < SHORT) s[n] = l[i];
+                ++n;
+            }
+    bool fits = bred_count(n > SHORT) == 0;
+    float thr = -FLT_MAX;
+    if (topk) {  // the k-th largest logit by bisection over the value range
+        float mn = FLT_MAX;
+        for (int i = threadIdx.x; i < V; i += NT) mn = fminf(mn, l[i]);
+        float lo = -bred(-mn, true), hi = lmax;
+        const bool quick = fits && bred_count(n) >= sp.top_k;
+        for (int itn = 0; itn < 40; ++itn) {
+            const float mid = 0.5f * (lo + hi);
+            int c = 0;
+            if (quick) {
+                if (mid < floor_) {
+                    lo = mid;
+                    continue;
+                }
+                for (int i = 0; i < n; ++i) c += s[i] >= mid;
+            } else
+                for (int i = threadIdx.x; i < V; i += NT) c += l[i] >= mid;
+            c = bred_count(c);
+            if (c >= sp.top_k) lo = mid;
+            else hi = mid;
+        }
+        thr = lo;
+    }
+    if (sp.min_p > 0.f) thr = fmaxf(thr, lmax + sp.temp * logf(sp.min_p));
+    if (topp) {  // smallest set of top tokens with mass >= top_p: bisect the logit cut c so mass(l >= c) >= top_p
+        auto mass = [&](float c, bool list) {
+            float m = 0.f;
+            if (list) {
+                for (int i = 0; i < n; ++i)
+                    if (s[i] >= c && s[i] >= thr) m += expf((s[i] - lmax) * it);
+            } else
+                for (int i = threadIdx.x; i < V; i += NT)
+                    if (l[i] >= c && l[i] >= thr) m += expf((l[i] - lmax) * it);
+            return bred(m, false);
+        };
+        const float z = mass(-FLT_MAX, fits && thr >= floor_);
+        const bool quick = fits && mass(floor_, true) >= sp.top_p * z;
+        float lo = thr == -FLT_MAX ? lmax - 80.f * sp.temp : thr, hi = lmax;
+        for (int itn = 0; itn < 40; ++itn) {
+            const float mid = 0.5f * (lo + hi);
+            if ((quick && mid < floor_) || mass(mid, quick) >= sp.top_p * z) lo = mid;
+            else hi = mid;
+        }
+        thr = fmaxf(thr, lo);
+    }
+    return thr;
+}
+
 __global__ void __launch_bounds__(NT) k_sample(const float* __restrict__ logits, int V, SampleParams sp, uint64_t seed,
                                                int* __restrict__ out_tok, float* __restrict__ out_p) {
     const int r = blockIdx.x;
@@ -173,43 +239,7 @@ __global__ void __launch_bounds__(NT) k_sample(const float* __restrict__ logits,
         return;
     }
     const float it = 1.0f / sp.temp;
-    // threshold on the logit: keep l >= thr
-    float thr = -FLT_MAX;
-    if (sp.top_k > 0 && sp.top_k < V) {
-        // the k-th largest logit by bisection over the value range
-        float lo = -FLT_MAX, hi = lmax;
-        float mn = FLT_MAX;
-        for (int i = threadIdx.x; i < V; i += NT) mn = fminf(mn, l[i]);
-        lo = -bred(-mn, true);
-        for (int itn = 0; itn < 40; ++itn) {
-            const float mid = 0.5f * (lo + hi);
-            int c = 0;
-            for (int i = threadIdx.x; i < V; i += NT) c += l[i] >= mid;
-            c = bred_count(c);
-            if (c >= sp.top_k) lo = mid;
-            else hi = mid;
-        }
-        thr = lo;
-    }
-    if (sp.min_p > 0.f) thr = fmaxf(thr, lmax + sp.temp * logf(sp.min_p));
-    if (sp.top_p < 1.f) {
-        // smallest set of top tokens with mass >= top_p: bisect the logit cut c so mass(l >= c) >= top_p
-        float z = 0.f;
-        for (int i = threadIdx.x; i < V; i += NT)
-            if (l[i] >= thr) z += expf((l[i] - lmax) * it);
-        z = bred(z, false);
-        float lo = thr == -FLT_MAX ? lmax - 80.f * sp.temp : thr, hi = lmax;
-        for (int itn = 0; itn < 40; ++itn) {
-            const float mid = 0.5f * (lo + hi);
-            float m = 0.f;
-            for (int i = threadIdx.x; i < V; i += NT)
-                if (l[i] >= mid && l[i] >= thr) m += expf((l[i] - lmax) * it);
-            m = bred(m, false);
-            if (m >= sp.top_p * z) lo = mid;
-            else hi = mid;
-        }
-        thr = fmaxf(thr, lo);
-    }
+    const float thr = cut_row(l, V, sp, lmax);
     // Gumbel-max over the kept tokens, in fp64 from 52 random bits: u = (k + 0.5) / 2^52 lies in [2^-53, 1 - 2^-53],
     // never 0 or 1, so the noise -log(-log u) is finite and reaches 36.7 (a token 36 nats below the top keeps its
     // chance). Fixed 2026-12-09: the old fp32 draw from 24 bits rounded the top u to 1.0 (+inf noise: a uniformly
