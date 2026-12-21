@@ -14,9 +14,11 @@ let settings = null, original = {}, edits = {}, restartWatch = null;
 
 window.openTab = (name) => { if (name === "advanced") loadAdvanced(); if (name === "hardware") loadHardware(); };
 window.onStats = (d) => {
-  if (restartWatch && d.ready && !d.restarting && d.up < (Date.now() / 1000 - restartWatch)) {
+  // back: a new process that serves, or one started with no model (load_at_start = off), which never becomes ready by itself
+  if (restartWatch && (d.ready || d.empty) && !d.restarting && d.up < (Date.now() / 1000 - restartWatch)) {
     restartWatch = null;
-    $("banner").innerHTML = `<div class="banner">The server is back: ${esc(d.server.variant === "swift" ? "Swift" : "ISTA")}, ${ktok(d.server.context)} context, cards ${esc(d.server.gpus.join(", "))}.</div>`;
+    $("banner").innerHTML = `<div class="banner">The server is back: ${esc(d.server.variant === "swift" ? "Swift" : "ISTA")}, ${ktok(d.server.context)} context, ` +
+      (d.empty ? "no model loaded (Load it on the Monitor).</div>" : `cards ${esc(d.server.gpus.join(", "))}.</div>`);
     setTimeout(() => { $("banner").innerHTML = ""; }, 8000);
     if (tab === "advanced") loadAdvanced();
   } else if (d.restarting) {
@@ -36,10 +38,13 @@ const OPTS = {
   prompt_order: [["shortest", "shortest first"], ["turns", "take turns"], ["order", "in order"]],
   batch: [["auto", "automatic"], ["2048", "2,048 tokens"], ["1024", "1,024 tokens"], ["512", "512 tokens"]],
 };
-const SWITCHES = new Set(["images", "service", "draft_mtp", "draft_lookup", "ngram_warm", "image_fetch"]);
+// the most context each slot count fits (conf.SLOT_CONTEXT), offered between the sizes above, and a size of one's own
+const SLOT_MAX = [["191488", "187K (the most with 4 slots)"], ["289792", "283K (the most with 3 slots)"], ["478208", "467K (the most with 2 slots)"]];
+OPTS.context = [...OPTS.context, ...SLOT_MAX].sort((a, b) => +a[0] - +b[0]).concat([["custom", "custom…"]]);
+const SWITCHES = new Set(["images", "service", "load_at_start", "draft_mtp", "draft_lookup", "ngram_warm", "image_fetch"]);
 const NUMBERS = new Set(["port", "loop_escalate", "stop_grace", "image_max_mb", "image_cache_mb", "image_max_tokens", "responses_mb"]);
 const WIDE = new Set(["conversations_folder", "alias", "model", "ngram_file", "projector_file", "extra_args"]);
-const LABEL = {variant: "Model file", gpus: "Cards", context: "Context", ngram: "N-gram table", images: "Images", reasoning: "Default reasoning",
+const LABEL = {variant: "Model file", gpus: "Cards", load_at_start: "Load the model at start", context: "Context", ngram: "N-gram table", images: "Images", reasoning: "Default reasoning",
                slots: "At once on each card", balance: "When one reads and others write", prompt_order: "When several prompts wait",
                conversations_ram: "Parked in memory", conversations_disk: "Parked on the drive", conversations_folder: "Folder on the drive",
                responses_mb: "Kept for apps to continue",
@@ -49,19 +54,20 @@ const LABEL = {variant: "Model file", gpus: "Cards", context: "Context", ngram: 
                image_fetch: "Fetch images from addresses", image_max_mb: "Largest image file", image_cache_mb: "Memory for recent images",
                image_max_tokens: "Most tokens per image", image_threads: "Threads for images",
                model: "Where the model is", ngram_file: "Where the n-gram table is", projector_file: "Where the image projector is", extra_args: "Extra server options"};
-const UNIT = {loop_escalate: "tokens", stop_grace: "s", image_max_mb: "MB", image_cache_mb: "MB", image_max_tokens: "tokens", responses_mb: "MB"};
+const UNIT = {loop_escalate: "tokens", stop_grace: "s", image_max_mb: "MB", image_cache_mb: "MB", image_max_tokens: "tokens", responses_mb: "MB", conversations_ram: "GB", conversations_disk: "GB"};
 const TIP = {
   variant: "Which model file the engine runs: ISTA, the original, or Swift, UkisAI's fine-tune that reasons for fewer tokens. Swift is downloaded (15.5 GB) the first time.",
   gpus: "Which cards serve requests. Each card holds the whole model, so the cards add up. A card is added or taken off while the others keep serving.",
-  context: "The longest conversation, in tokens. A longer context uses more memory, not more time.",
+  load_at_start: "On: the model loads on the cards when the server starts. Off: the server starts with no model, answers requests with an error, and leaves the cards free until you press Load on a card here or run ./neo load (./neo unload takes it off again). Takes effect at the next start.",
+  context: "The longest conversation, in tokens. A longer context uses more memory, not more time. Custom takes any size in K up to 1024K; with several slots, each slot has the whole context, so the list shows the most that fits with 2, 3 and 4.",
   ngram: "Where the 41 GB n-gram table is read from. In memory is fastest; from the drive saves the memory. Answers are the same.",
   images: "Lets requests include PNG, JPEG and WebP pictures. The first time, the 0.9 GB image projector is downloaded.",
   reasoning: "How much the model reasons before answering, when a request doesn't say.",
   slots: "How many conversations a card serves at the same time. With more than one nobody waits for a free card, but each conversation is slower while others run. Each has the whole context, so a long context may not fit several times.",
   balance: "With several at once: how much of the card's time the writing conversations keep while another one's prompt is read.",
   prompt_order: "With several at once. Take turns: a part of each in turn, so every prompt moves on and all finish late. Shortest first: the prompt with the least left goes next, so a short question waits a few seconds and a long one waits for it. In order: one after the other, so a later prompt waits for all the earlier ones. Answers being written go on in every case, and no answer changes.",
-  conversations_ram: "Memory for conversations set aside between turns. Automatic uses half of what is free; 0 turns it off.",
-  conversations_disk: "Drive space for conversations that no longer fit in memory. These also survive a restart. 0 is off.",
+  conversations_ram: "Memory for conversations set aside between turns, in GB. Automatic (auto) uses half of what is free; 0 turns it off.",
+  conversations_disk: "Drive space, in GB, for conversations that no longer fit in memory. These also survive a restart. 0 is off.",
   conversations_folder: "Where conversations on the drive are kept. An SSD is best.",
   responses_mb: "Apps that use OpenAI's Responses API can continue a conversation by naming the last response instead of sending everything again. Those responses are kept in this much memory, the oldest given up first, and never on the drive. 0 keeps none.",
   host: "Off: only this computer can use the server. On: every device on your network can, at this computer's address.",
@@ -86,7 +92,7 @@ const TIP = {
   extra_args: "Options passed as they are to the server (see server/neo_server.py --help). For testing; most people leave it empty.",
   api_key: "A password that apps and this page must give. Changing it takes effect at once.",
 };
-const GROUPS = [["Model and engine", ["variant", "gpus", "context", "ngram", "images", "reasoning"]],
+const GROUPS = [["Model and engine", ["variant", "gpus", "load_at_start", "context", "ngram", "images", "reasoning"]],
                 ["Conversations", ["slots", "balance", "prompt_order", "conversations_ram", "conversations_disk", "conversations_folder", "responses_mb"]],
                 ["Access", ["host", "port", "api_key", "service"]]];
 const MORE = [["Drafting and loops", ["draft_mtp", "draft_lookup", "loop_guard", "loop_escalate"]],
@@ -151,7 +157,13 @@ async function checkUpdates() {
 function row(k) {
   const v = settings.values[k], live = settings.live.includes(k);
   let ctl;
-  if (OPTS[k]) ctl = `<select id="set-${k}">${OPTS[k].map(([val, t]) => `<option value="${val}"${val === String(v) ? " selected" : ""}>${esc(t)}</option>`).join("")}</select>`;
+  if (k === "context") {  // a size from the list, or one's own in K (./neo config checks it, and that it fits with the slots)
+    const mine = !OPTS.context.some(([val]) => val === String(v));
+    ctl = `<span style="display:flex;gap:8px;align-items:center"><select id="set-context">${OPTS.context.map(([val, t]) =>
+      `<option value="${val}"${(mine ? val === "custom" : val === String(v)) ? " selected" : ""}>${esc(t)}</option>`).join("")}</select>` +
+      `<span id="set-context-own" ${mine ? "" : "hidden"}><input type="number" id="set-context-k" min="1" max="1024" step="1" ` +
+      `value="${mine ? Math.round(+v / 1024) : ""}" style="width:90px;min-width:0" aria-label="Context in K"> K</span></span>`;
+  } else if (OPTS[k]) ctl = `<select id="set-${k}">${OPTS[k].map(([val, t]) => `<option value="${val}"${val === String(v) ? " selected" : ""}>${esc(t)}</option>`).join("")}</select>`;
   else if (SWITCHES.has(k)) ctl = sw(`set-${k}`, v === "on", LABEL[k]);
   else if (k === "host") ctl = sw(`set-${k}`, !["127.0.0.1", "localhost", "::1"].includes(v), LABEL[k]);
   else if (k === "gpus") {
@@ -177,6 +189,10 @@ function value(k) {
   if (SWITCHES.has(k)) return isOn(`set-${k}`) ? "on" : "off";
   if (k === "host") return isOn("set-host") ? "0.0.0.0" : "127.0.0.1";
   if (k === "gpus") return [...$("set-gpus").querySelectorAll("input:checked")].map((x) => x.value).join(",");
+  if (k === "context" && $("set-context").value === "custom") {
+    const n = parseInt($("set-context-k").value, 10);
+    return n > 0 ? String(n * 1024) : String(original.context);  // nothing typed yet: no change
+  }
   return $(`set-${k}`).value.trim();
 }
 
@@ -193,6 +209,14 @@ function bind(k) {
   };
   el.addEventListener("change", on);
   el.addEventListener("input", on);
+  if (k === "context") {
+    el.addEventListener("change", () => {
+      const own = el.value === "custom";
+      $("set-context-own").hidden = !own;
+      if (own) { const box = $("set-context-k"); if (!box.value) box.value = Math.round(+original.context / 1024); box.focus(); on(); }
+    });
+    $("set-context-k").addEventListener("input", on);
+  }
 }
 
 function needsRestart() { return Object.keys(edits).some((k) => !settings.live.includes(k)); }
@@ -223,7 +247,8 @@ let applyTitle = null;
 
 async function apply() {
   if (edits.gpus === "") return;
-  if ("gpus" in edits && settings.live.includes("gpus")) {  // cards change while the server runs, one at a time
+  if ("gpus" in edits && settings.live.includes("gpus") && !settings.empty) {  // cards change while the server runs, one at a time;
+    // with no model loaded the setting is only saved: it is what ./neo load loads
     const was = String(original.gpus).split(",").map(Number), want = edits.gpus.split(",").map(Number);
     try {
       for (const g of want.filter((x) => !was.includes(x))) await api("/neo/cards", {action: "load", gpu: g});

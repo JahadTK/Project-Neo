@@ -637,12 +637,21 @@ def new_id(kind="msg_"):
     return kind + uuid.uuid4().hex[:24]
 
 
-def models(alias, room=None):
+def capabilities(vision):
+    """What the Messages API here can do, in the Models API's shape: supported true or false at every leaf."""
+    yes, no = {"supported": True}, {"supported": False}
+    return {"image_input": {"supported": bool(vision)}, "pdf_input": no, "citations": no, "code_execution": no, "batch": no,
+            "structured_outputs": yes, "tool_use": yes,
+            "thinking": {"supported": True, "types": {"enabled": yes, "adaptive": yes}},
+            "effort": {"supported": True, **{e: yes for e in EFFORTS}}}
+
+
+def models(alias, room=None, vision=False):
     """GET /v1/models in Anthropic's shape. room: the longest prompt, in tokens."""
     m = {"type": "model", "id": alias, "display_name": alias, "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(0)),
-         "lifecycle": "active", "max_input_tokens": room, "max_tokens": room}
+         "lifecycle": "active", "max_input_tokens": room, "max_tokens": room, "capabilities": capabilities(vision)}
     return {"data": [m], "has_more": False, "first_id": alias, "last_id": alias}
 
 
-def model(alias, room=None):
-    return models(alias, room)["data"][0]
+def model(alias, room=None, vision=False):
+    return models(alias, room, vision)["data"][0]

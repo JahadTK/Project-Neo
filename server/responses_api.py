@@ -797,7 +797,8 @@ def fail(h, status, msg, code=None, param=None):
 
 def loaded(S):
     if not S.ready():
-        raise ApiError("The model is still loading; try again in a moment.", code="model_loading", status=503)
+        msg, code = S.not_ready() if hasattr(S, "not_ready") else ("The model is still loading; try again in a moment.", "model_loading")
+        raise ApiError(msg, code=code, status=503)
     if S.POOL.closed:
         raise ApiError("The server is stopping.", code="stopping", status=503)
 

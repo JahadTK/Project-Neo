@@ -136,16 +136,17 @@ class Pool:
                 self.workers.append(w)
             self.cv.notify_all()
 
-    def remove(self, w, timeout=None):
+    def remove(self, w, timeout=None, last=False):
         """Take a card out (w: any of its slots): no new requests go to it, the ones it runs finish, then its conversations
         (the running and the parked ones) move to another card, which they now call home. Returns (moved, tokens). The caller
-        closes the engine afterwards (which stores what could not be moved, if storage is on). Never the last card."""
+        closes the engine afterwards (which stores what could not be moved, if storage is on). Never the last card, unless
+        last (a server started with no card): then nothing is moved, and the pool is empty afterwards."""
         end = None if timeout is None else time.time() + timeout
         with self.cv:
             if w not in self.workers:
                 raise ValueError("that card is not in the pool")
             mine = [x for x in self.workers if x.gpu == w.gpu]
-            if not [x for x in self.workers if x.gpu != w.gpu and not x.leaving]:
+            if not last and not [x for x in self.workers if x.gpu != w.gpu and not x.leaving]:
                 raise ValueError("the last card cannot be taken out")
             for x in mine:
                 x.leaving = True
@@ -161,6 +162,15 @@ class Pool:
             for x in mine:
                 x.busy += 1  # nothing else runs on it from here on
             others = [x for x in self.workers if x.gpu != w.gpu and not x.leaving]
+            if not others:  # the last card (last=True): its conversations stay with it, stored by close if storage is on
+                for k, x in list(self.home.items()):
+                    if x in mine:
+                        del self.home[k]
+                for x in mine:
+                    self.workers.remove(x)
+                self.cv.notify_all()
+                self._note(f"card {w.gpu} taken out: it was the last")
+                return 0, 0
             # the card that is free, else the least busy: imports are safe while it serves (the engine locks its list)
             dst = min(others, key=lambda x: (x.busy, x.index))
             dst.receiving += 1
@@ -217,6 +227,9 @@ class Pool:
                 while True:
                     if self.closed:
                         raise serving.Stopping()
+                    if not self.workers:  # the last card was taken out while this waited (a server started with no card)
+                        raise serving.Stopping("No model is loaded any more, so this request was not served: load it on the web page "
+                                               "or with ./neo load")
                     # Only the first in the line picks, or the first after those that wait for their own card although another is
                     # free: that is what keeps the order the requests arrived in.
                     if next((t for t in self.line if not t.holding or t is me), None) is me:

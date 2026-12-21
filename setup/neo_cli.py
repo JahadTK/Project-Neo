@@ -21,6 +21,8 @@ HELP = """Project Neo: Qwen4-35B-A3B on one Tesla P100.
   ./neo stop               stop it
   ./neo restart            stop and start
   ./neo status             is it running, where, and what is free on the card; the web page is at the same address
+  ./neo load [CARDS]       load the model in the running server (default: the gpus setting); for load_at_start = off
+  ./neo unload             take the model off every card; the server goes on with none (load_at_start = off only)
   ./neo test               a quick test of the running server
   ./neo chat               a small chat in the terminal
   ./neo logs [-f]          the server's log
@@ -413,16 +415,28 @@ def paths():
 def try_version():
     """Used by update: start this version's server, test it, stop it."""
     try:
-        proc.start(service=False)
+        proc.start(service=False, load=True)  # with load_at_start = off too: the test needs the model
         return 0 if proc.quick_test() else 1
     finally:
         proc.stop()
 
 
+def restart(a):
+    """Stops the server and starts it again, but first checks that the settings can start (files, engine, images), so a
+    setting that cannot start never leaves nothing running. --check: only the check."""
+    proc.need(conf.load())
+    if a.check:
+        ui.say("The settings can start.")
+        return 0
+    proc.stop()
+    proc.start(a.foreground)
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(prog="./neo", add_help=False)
     sub = ap.add_subparsers(dest="cmd")
-    p = {n: sub.add_parser(n, prog=f"./neo {n}") for n in ("setup", "start", "stop", "restart", "status", "test", "chat", "logs", "doctor",
+    p = {n: sub.add_parser(n, prog=f"./neo {n}") for n in ("setup", "start", "stop", "restart", "status", "load", "unload", "test", "chat", "logs", "doctor",
                                                          "config", "update", "service", "hardware", "uninstall", "help", "_prepare", "_try", "_paths")}
     s = p["setup"]
     s.add_argument("--variant", metavar="ista|swift", choices=list(models.VARIANTS),
@@ -451,6 +465,8 @@ def main():
         p[n].add_argument("-y", "--yes", action="store_true", help="ask nothing; take the options given and the suggestions")
     for n in ("start", "restart"):
         p[n].add_argument("--foreground", action="store_true", help="stay in the foreground")
+    p["restart"].add_argument("--check", action="store_true", help="only check that the settings can start, and stop nothing")
+    p["load"].add_argument("cards", nargs="?", metavar="CARDS", help="which cards, as 0 or 0,1 (default: the gpus setting)")
     p["logs"].add_argument("-f", dest="follow", action="store_true", help="follow the log")
     p["logs"].add_argument("-n", type=int, default=60, help="lines (default 60)")
     p["config"].add_argument("name", nargs="?")
@@ -471,7 +487,8 @@ def main():
     a = ap.parse_args()
     ui.ASSUME_YES = getattr(a, "yes", False) or os.environ.get("NEO_YES") == "1"  # NEO_YES: the web page's changes
     f = {"setup": lambda: setup(a), "start": lambda: proc.start(a.foreground) and 0, "stop": lambda: proc.stop() and 0,
-         "restart": lambda: (proc.stop(), proc.start(a.foreground)) and 0, "status": proc.status,
+         "restart": lambda: restart(a), "status": proc.status,
+         "load": lambda: proc.load(a.cards) and 0, "unload": lambda: proc.unload() and 0,
          "test": lambda: 0 if proc.quick_test() else 1, "chat": chat, "logs": lambda: proc.logs(a.follow, a.n), "doctor": doctor,
          "config": lambda: config(a), "update": update.rollback if getattr(a, "rollback", False) else update.update,
          "service": lambda: proc.service(a.what == "on"),

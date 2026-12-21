@@ -43,7 +43,7 @@ speed alone; the card as a whole does about 20% more. It suits several people on
 [Several conversations](https://github.com/JahadTK/Project-Neo/wiki/Several-Conversations)
 
 **Long conversations, and several of them.** The context can be 64K, 128K, 256K, 512K, 768K or 1M tokens (the model's own
-limit); older parts of the conversation stay in system memory. A conversation that is set aside for another one is continued later without reading
+limit), or any size in between; older parts of the conversation stay in system memory. A conversation that is set aside for another one is continued later without reading
 it again (105K tokens: about half a second instead of about 100 seconds), and can be stored on the drive to survive a restart.
 [Long conversations](https://github.com/JahadTK/Project-Neo/wiki/Long-Conversations)
 
@@ -56,7 +56,7 @@ on the CPU, so every card keeps its VRAM for the text model, and an image is enc
 [Images](https://github.com/JahadTK/Project-Neo/wiki/Images)
 
 **A web page.** The server's own address in a browser shows live speed, cards, memory, drives and power, the recent
-requests and a timeline, and the settings; with a small helper you install, also power limits, clocks and fan curves.
+requests and a timeline, and the settings, and loads the model on a card or takes it off; with a small helper you install, also power limits, clocks and fan curves.
 [Web page](https://github.com/JahadTK/Project-Neo/wiki/Web-Page)
 
 **APIs.** OpenAI's chat completions, completions and Responses API (which Codex CLI uses) at `http://127.0.0.1:8094/v1`, and
@@ -67,7 +67,8 @@ Anthropic's Messages API (which Claude Code uses) at the same address (`base_url
   whose arguments follow their schema. For JSON the schema is also shown to the model in one line at the end of the
   system message; `"instruct": false` in `response_format` leaves it out;
 - **log-probabilities:** `logprobs` and `top_logprobs` (0 to 20), computed on the card from the row that chose the token;
-- **`GET /metrics`:** the web page's figures in the Prometheus text format.
+- **`GET /metrics`:** the web page's figures in the Prometheus text format;
+- **`GET /v1/models`** says what the model can do (context, reasoning levels, tools, images), for programs that ask.
 
 [API](https://github.com/JahadTK/Project-Neo/wiki/API)
 
@@ -130,7 +131,7 @@ of downloading it. Every push runs the tests that need no card on GitHub (`.gith
 | --- | --- |
 | `./neo start` | starts the server in the background and returns when it answers |
 | `./neo stop` | stops it; an answer in progress gets a few seconds to finish |
-| `./neo restart` | both |
+| `./neo restart` | both; it checks first that the settings can start |
 | `./neo status` | is it running, at which address, with which models; one line per card |
 | `./neo test` | a quick test of the running server, with a tool call |
 | `./neo logs` | the server's log (`-f` follows it) |
@@ -140,6 +141,7 @@ of downloading it. Every push runs the tests that need no card on GitHub (`.gith
 | `./neo config variant swift` | the other model file (`ista` or `swift`): found if it is already here, otherwise only its 15.5 GB are downloaded, after asking; the n-gram table stays |
 | `./neo setup` | asks the questions again, for example to change the card or the models folder |
 | `./neo service on` | starts the server automatically (a systemd user service; off by default) |
+| `./neo config load_at_start off` | the server starts with no model and leaves the cards free; `./neo load` (or Load on the web page) loads it, `./neo unload` takes it off again |
 | `http://127.0.0.1:8094/` | the web page: the server's own address in a browser |
 | `sudo ./neo hardware enable` | the web page's Hardware tab: power limits, clocks and fans (`disable`, `status`; off by default) |
 | `./neo uninstall` | removes what setup made; the models only if you say so separately |
@@ -159,6 +161,7 @@ it fails, the installed version stays and is started again. Models and settings 
 back to the version before. Project Neo never looks for updates by itself; "Check for updates" on the web page's Advanced tab
 asks GitHub when you click it, and shows the release notes and the command if there is a newer version.
 
+- **To 0.11.0:** nothing to do. Conversations stored by 0.10.0 to 0.10.2 are continued.
 - **To 0.10.2:** nothing to do. Conversations stored by 0.10.0 and 0.10.1 are continued.
 - **To 0.10.1:** nothing to do. Conversations stored by 0.10.0 are continued.
 - **To 0.10.0:** conversations stored by 0.9.0 are continued. Rename any switch you set by hand under an old `SOLO_*` name to

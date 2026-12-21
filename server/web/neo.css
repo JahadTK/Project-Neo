@@ -165,6 +165,16 @@ tr.req:hover td, tr.req:focus td { background: rgba(196, 118, 208, .07); outline
 /* a card's box: its conversation slots as tiles, like the cores of a processor. The box has one size, however many there are */
 .gpu { display: flex; flex-direction: column; height: 470px; box-sizing: border-box; min-width: 0; }
 .gpu.other .btn { align-self: stretch; }
+.gpu .card-btn { align-self: stretch; margin-top: 8px; }
+.gpu .card-act { display: flex; flex-direction: column; }
+/* the unload question over the card: its padding the card's, so the two answers sit where the card's button is */
+.gpu { position: relative; }
+.card-ask { position: absolute; inset: 0; z-index: 2; display: flex; flex-direction: column; box-sizing: border-box; padding: inherit;
+            border-radius: calc(var(--radius) - 2px); background: rgba(12, 10, 17, .9); backdrop-filter: blur(3px); cursor: default; }
+.card-ask-q { flex: 1; display: flex; flex-direction: column; justify-content: center; text-align: center; gap: 4px; padding: 0 6px; }
+.card-ask-q h3 { margin: 0; justify-content: center; }
+.card-ask-btns { display: flex; gap: 8px; margin-top: 8px; }
+.card-ask-btns .btn { flex: 1; }
 .gpu.other .slot-n b { color: var(--grey); }
 .gpu .unit { margin-right: 8px; }
 .slots { display: grid; gap: 8px; flex: 1; min-height: 0; margin: 8px 0; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) minmax(0, 1fr); }

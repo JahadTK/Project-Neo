@@ -138,7 +138,8 @@ function render(d) {
   const s = d.server;
   const slots = d.cards.flatMap((c) => c.slots);  // conversations, not cards: a card may serve several
   const writing = slots.filter((x) => x.phase === "writing").length, reading = slots.filter((x) => x.phase === "reading").length;
-  const state = !d.ready ? `<span class="dot off"></span>loading the model` :
+  const state = d.empty ? `<span class="dot off"></span>no model loaded: Load it on a card below` :
+    !d.ready ? `<span class="dot off"></span>loading the model` :
     d.restarting ? `<span class="dot read"></span>restarting` :
     writing || reading ? `<span class="dot on"></span>${writing} writing${reading ? ` · ${reading} reading` : ""}${d.queue.length ? ` · ${d.queue.length} queued` : ""}` :
     `<span class="dot"></span>idle`;
@@ -206,7 +207,7 @@ function renderPower(d) {
 // the browser tab: speed in the title, state in the icon
 let lastIcon = "";
 function tabStatus(d, writing, reading) {
-  document.title = !d.ready ? "loading · Project Neo" : writing ? `${fmt(d.totals.writing)} tok/s · Project Neo` : reading ? "reading · Project Neo" : "idle · Project Neo";
+  document.title = d.empty ? "no model · Project Neo" : !d.ready ? "loading · Project Neo" : writing ? `${fmt(d.totals.writing)} tok/s · Project Neo` : reading ? "reading · Project Neo" : "idle · Project Neo";
   const colour = !d.ready || d.restarting ? "rgb(228,88,104)" : writing ? "rgb(196,118,208)" : reading ? "rgb(122,116,200)" : "rgb(160,154,176)";
   if (colour === lastIcon) return;
   lastIcon = colour;
@@ -248,7 +249,8 @@ function renderCards(d) {
   const host = $("cards");
   const others = d.other_cards || [];
   const all = d.cards.map((c) => ({...c, neo: true})).concat(others.map((c) => ({...c, neo: false}))).sort((a, b) => a.gpu - b.gpu);
-  const shape = all.map((c) => `${c.gpu}${c.neo ? `n${c.slots.length}` : c.loadable ? "+" : ""}`).join(",");
+  const unloadable = d.cards.length > 1 || !!d.can_empty;  // (the last card only when the server may run with none, as the popup's button)
+  const shape = all.map((c) => `${c.gpu}${c.neo ? `n${c.slots.length}` : c.loadable ? "+" : ""}`).join(",") + (unloadable ? "u" : "");
   if (host.dataset.shape !== shape) {
     host.dataset.shape = shape;
     host.classList.toggle("compact", all.length > 4);
@@ -258,7 +260,7 @@ function renderCards(d) {
         <div class="slot-h"><span class="slot-dot"></span><span>${c.slots.length > 1 ? i + 1 : "conversation"}</span><span class="slot-c"></span></div>
         <div class="slot-n"><div><b class="w"></b><small></small></div><div><b class="r"></b><small></small></div></div>
         ${svgSpark("slot-g")}<div class="bar"><i></i></div><div class="slot-t"><span></span><span class="wide"></span></div></div>`).join("")}</div>
-      <div class="muted card-hw"></div></div>`
+      <div class="muted card-hw"></div>${unloadable ? `<div class="card-act"><button class="btn card-btn" data-unload="${c.gpu}" data-ask="1">Unload the model</button></div>` : ""}</div>`
       : `<div class="box other gpu" data-gpu="${c.gpu}"><h3 class="card-h">Card ${c.gpu}${c.hw.pcie_width ? ` · x${c.hw.pcie_width}` : ""}</h3>
         <div class="mid muted">${c.loadable ? "free" : c.p100 ? "in use by another program" : "not used by Neo"}</div>
         <div class="muted small">${esc(c.hw.name || "")}${c.p100 ? "" : " · Neo runs on Tesla P100s"}</div>
@@ -269,6 +271,7 @@ function renderCards(d) {
     // up to four in a row, then rows of three or four; a first row with fewer is stretched to the full width (12 grid columns)
     const n = all.length, per = n <= 4 ? n : n <= 6 || n === 9 ? 3 : 4, rest = n % per || per;
     [...host.children].forEach((el, i) => el.style.setProperty("--span", 12 / (i < rest ? rest : per)));
+    if (asking != null) { const g = asking; asking = null; if (unloadable && d.cards.some((c) => c.gpu === g)) openAsk(g); }  // (the tiles were drawn again)
   }
   for (const c of all) {
     const el = host.querySelector(`[data-gpu="${c.gpu}"]`), g = c.hw || {};
@@ -305,7 +308,35 @@ function renderCards(d) {
       : run.length ? `${c.phase} conversation ${c.conv}` : c.last_conv ? `last: conversation ${c.last_conv}, ${secs(d.now - c.last_end)} ago` : "nothing yet";
     c.slots.forEach((x, i) => renderSlot(el.querySelector(`[data-slot="${i}"]`), x, c, d));
     el.querySelector(".card-hw").textContent = `VRAM ${gb(g.mem_used)} / ${gb(g.mem_total)} GB · ${fmt(g.temp)} °C · ${fmt(g.power)} W · parked here ${c.parked_here}`;
+    const ub = el.querySelector(".card-act");
+    if (ub) ub.hidden = !!(change && change.state === "removing");
+    if (asking === c.gpu && change && change.state === "removing") closeAsk();
     if (change && change.state === "removing") el.querySelector(".card-what").innerHTML = `<span class="r">taking the model off: its conversations move to the other cards…</span>`;
+  }
+}
+
+// "Unload the model" asks on the card itself: the question over the card, Unload and Cancel side by side where its button is
+let asking = null;
+function openAsk(gpu) {
+  closeAsk();
+  const el = $("cards").querySelector(`.gpu[data-gpu="${gpu}"]:not(.other)`);
+  if (!el || !last) return;
+  asking = gpu;
+  const rest = last.cards.length > 1;
+  el.classList.add("asking");
+  el.insertAdjacentHTML("beforeend", `<div class="card-ask" role="alertdialog" aria-labelledby="ask-q-${gpu}" aria-describedby="ask-d-${gpu}">
+    <div class="card-ask-q"><h3 id="ask-q-${gpu}">Unload the model from card ${gpu}?</h3>
+      <p class="muted" id="ask-d-${gpu}">An answer being written there is finished first. ${rest ? "Its conversations move to the other cards."
+        : `With no card left, requests get an error until you load the model again. ${last.totals.stored
+          ? "Conversations of 2,048 tokens or more are stored on the drive and continue then." : "Its conversations are not kept: they are read again when they come back."}`}</p></div>
+    <div class="card-ask-btns"><button class="btn danger" data-unload="${gpu}">Unload</button><button class="btn" data-ask-cancel>Cancel</button></div></div>`);
+  el.querySelector("[data-ask-cancel]").focus();
+}
+function closeAsk() {
+  asking = null;
+  for (const el of document.querySelectorAll(".card-ask")) {
+    el.parentElement.classList.remove("asking");
+    el.remove();
   }
 }
 
@@ -321,8 +352,11 @@ function renderRequests(table, rows) {
 }
 
 document.addEventListener("click", (e) => {
+  if (e.target.closest && e.target.closest("[data-ask-cancel]")) return closeAsk();
   const b = e.target.closest && e.target.closest("[data-load],[data-unload]");
   if (!b || !last) return;
+  if (b.dataset.ask) return openAsk(+b.dataset.unload);
+  if (b.closest(".card-ask")) closeAsk();
   if (last.live_cards) {  // the server changes its cards while it runs: no restart
     const load = b.dataset.load != null, gpu = +(load ? b.dataset.load : b.dataset.unload);
     b.disabled = true;
@@ -394,11 +428,12 @@ function closePop() {
 window.openPop = openPop; window.closePop = closePop;
 document.addEventListener("click", (e) => {
   const t = e.target.closest && e.target.closest("[data-pop]");
-  if (t && !e.target.closest(".info")) openPop(t.dataset.pop, t.dataset.gpu != null ? +t.dataset.gpu : null);
+  if (t && !e.target.closest(".info") && !e.target.closest("button") && !e.target.closest(".card-ask")) openPop(t.dataset.pop, t.dataset.gpu != null ? +t.dataset.gpu : null);
   if (e.target.closest && e.target.closest("[data-close]")) closePop();
   if (e.target === $("pop") && popKind !== "dialog") closePop();
 });
 document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && asking != null) return closeAsk();
   if (e.key === "Escape" && !$("pop").hidden) closePop();
   if ((e.key === "Enter" || e.key === " ") && e.target.matches && e.target.matches("[data-pop]")) { e.preventDefault(); openPop(e.target.dataset.pop, e.target.dataset.gpu != null ? +e.target.dataset.gpu : null); }
 });
@@ -473,7 +508,7 @@ function renderPop() {
         <dt>PCIe link</dt><dd>gen ${g.pcie_gen ?? "–"} x${g.pcie_width ?? "–"} (up to gen ${g.pcie_gen_max ?? "–"} x${g.pcie_width_max ?? "–"}) · in ${mbs(g.pcie_rx_mb)}, out ${mbs(g.pcie_tx_mb)}</dd>
         <dt>Held back by</dt><dd>${g.reasons && g.reasons.length ? esc(g.reasons.join(", ")) : "nothing"}</dd></dl>
         ${graphBlock("Writing speed", [{name: "tok/s", values: d.series.map((q) => q.cards[c.gpu] || 0), colour: "var(--orchid)"}], "")}
-        ${d.cards.length > 1 ? `<button class="btn" data-unload="${c.gpu}">Take the model off this card</button>` : ""}</div>`;
+        ${d.cards.length > 1 || d.can_empty ? `<button class="btn" data-unload="${c.gpu}">Take the model off this card</button>` : ""}</div>`;
     }).join("");
   } else if (popKind === "power") {
     const p = (d.series.length && d.series[d.series.length - 1].power) || {each: {}}, e = d.energy;
@@ -510,5 +545,6 @@ function renderPop() {
 // ---------------------------------------------------------------- start
 const fromHash = () => { const h = location.hash.slice(1); showTab(["hardware", "advanced"].includes(h) ? h : "monitor"); };
 window.addEventListener("hashchange", fromHash);
-if (location.hash.length > 1) setTimeout(fromHash, 0);
+// after every deferred script has run (settings.js draws the Advanced and Hardware tabs), not on a timer that can come first
+if (location.hash.length > 1) document.addEventListener("DOMContentLoaded", fromHash);
 tick();

@@ -194,11 +194,13 @@ def table_place(c, available=None):
 # ---- image input -----------------------------------------------------------------------------------------------------
 
 def projector_places(c, looked=None):
-    """Where the projector may be: the setting, beside the model, beside the n-gram table, and the folders a quick look finds."""
+    """Where the projector may be: the setting, beside the model, beside the n-gram table and in the folder above it (the
+    other variant's, when its table is shared), and the folders a quick look finds."""
     out = [c["projector_file"]] if c.get("projector_file") else []
     if c.get("model"):
         t = files(c).get(NGRAM)
-        out += [os.path.dirname(c["model"])] + ([os.path.dirname(t), os.path.dirname(os.path.realpath(t))] if t else [])
+        real = os.path.dirname(os.path.realpath(t)) if t else None
+        out += [os.path.dirname(c["model"])] + ([os.path.dirname(t), real, os.path.dirname(real)] if t else [])
     out += [e["dir"] for e in looked or []]
     out = [p if p.endswith(".gguf") else os.path.join(p, PROJECTOR) for p in out]
     return list(dict.fromkeys(out))

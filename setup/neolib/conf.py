@@ -21,7 +21,8 @@ KEYS = {  # name: (default, what)
     "images": ("off", "Image input: on (PNG, JPEG and WebP in chat messages; the 0.9 GB image projector, about 2 GB of memory) or off. Text answers are the same either way."),
     "projector_file": ("", "The image projector's file, if it is not next to the model."),
     "gpus": ("0", "Which cards, by the numbers nvidia-smi shows: one (0) or as many as the computer has (0,1,2,...). They share one port and one model."),
-    "context": ("65536", "Context in tokens: 64K (65536), 128K, 256K, 512K, 768K or 1M (1048576). What does not fit on the card stays in memory."),
+    "load_at_start": ("on", "on: the model loads on the cards when the server starts. off: the server starts with no model (nothing on the cards) and answers requests with an error until ./neo load or the web page loads it; ./neo unload takes it off again. For a service that starts at boot and loads only when asked."),
+    "context": ("65536", "Context in tokens: 64K (65536), 128K, 256K, 512K, 768K or 1M (1048576), or any size in K up to 1M, for example 467K. What does not fit on the card stays in memory."),
     "slots": ("1", "Conversations at once on each card: 1 (the others wait their turn) to 4. Each has the whole context; they share the card's speed and memory."),
     "balance": ("balanced", "With several slots, when one reads a prompt while others write, who goes first: writing, balanced or reading."),
     "prompt_order": ("shortest", "With several slots, when several prompts wait to be read: shortest (the least left first), turns (a part of each in turn) or order (one after the other)."),
@@ -154,7 +155,7 @@ def check(k, v):
         v = {"yes": "on", "true": "on", "1": "on", "no": "off", "false": "off", "0": "off"}.get(v.lower(), v.lower())
         if v not in ("on", "off"):
             raise ValueError("images is on or off")
-    elif k in ("draft_mtp", "draft_lookup", "ngram_warm", "image_fetch"):
+    elif k in ("draft_mtp", "draft_lookup", "ngram_warm", "image_fetch", "load_at_start"):
         v = {"yes": "on", "true": "on", "1": "on", "no": "off", "false": "off", "0": "off"}.get(v.lower(), v.lower())
         if v not in ("on", "off"):
             raise ValueError(f"{k} is on or off")

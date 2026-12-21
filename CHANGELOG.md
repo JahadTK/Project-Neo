@@ -1,5 +1,40 @@
 # Changes
 
+## 0.11.0 (2026-12-21)
+
+- **The server can start with no model loaded.** With `./neo config load_at_start off`, `./neo start` and the service start the
+  server with nothing on the cards: it listens on its address, serves the web page, and answers every API with HTTP 503 and
+  "No model is loaded: load it on the web page or with ./neo load" (in OpenAI's error shape, and Anthropic's for `/v1/messages`).
+  `/health` says `"status": "empty"`, `"loaded": false`; `/v1/models` still lists the model's name. Nothing loads by itself: not
+  a request, not a health check, not a visit to the page. So the service can start at boot and keep the cards free until the
+  model is wanted.
+- **`./neo load [CARDS]`** loads the model in the running server, on the cards of the `gpus` setting or the ones given, and waits
+  until they serve. On the web page every free P100 has its Load button in this state. **`./neo unload`** takes the model off every
+  card (an answer in progress is finished first) and frees their memory; the server goes on with none. Only a server started
+  with `load_at_start = off` can be left with no card; one started with the model keeps at least one, as before. With storing on
+  the drive on (`conversations_disk`), conversations of 2,048 tokens or more continue after the next load; without it they are
+  read again.
+- `./neo status` says "no model loaded". With `load_at_start = on`, the default, nothing changes.
+- **An "Unload the model" button on every loaded card of the web page**, where a free card has "Load the model here". Until now
+  it was only in the card's pop-up. It asks on the card itself, with Unload and Cancel in the button's place, and says where the
+  card's conversations go. It is shown when the model may be taken off: with two cards or more, or on a server started with
+  `load_at_start = off`.
+- **The model list says what the model can do.** `GET /v1/models` now has the fields of OpenRouter's list (context length,
+  pictures, supported parameters, reasoning levels), so programs that read them find the reasoning levels, tools and image
+  input by themselves. In Anthropic's shape the model has its `capabilities`. The fields it had are unchanged.
+- **OpenRouter's reasoning switches work** in chat completions: `reasoning: {"effort": ...}`, `{"enabled": false}` and
+  `{"exclude": true}`, and `include_reasoning: false`. Until now they were ignored. `reasoning_effort` goes first.
+- **Any context size on the web page.** The list also has the most that fits with 2, 3 and 4 slots (467K, 283K and 187K), and
+  "custom" takes a size in K. `./neo config context` took such sizes already.
+- **A restart checks the new settings first**, from `./neo restart` and from the web page: files, engine and images. If they
+  cannot start, the running server stays up and the reason is shown; until now the old server was already gone by then.
+  `./neo restart --check` only checks.
+- With images on, the projector is also found beside the other variant's model, when the two share one n-gram table.
+- The server's log no longer fills with the web page's own requests: its figures, log and hardware state, `/metrics` and
+  `/health` are logged only when they fail.
+- Web page: the memory and drive space for parked conversations have their unit (GB); reloading the page stays on the open tab.
+- The engine's code is the one of 0.10.2: the same speed, the same answers, and conversations stored by 0.10.x are continued.
+
 ## 0.10.2 (2026-12-17)
 
 - **Writing is about 18% faster at the model's own sampling settings** (temperature 1.0, top-p 0.95, top-k 20, Neo's

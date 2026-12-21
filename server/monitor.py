@@ -42,12 +42,13 @@ HARDWARE = "http://127.0.0.1:18089"  # neo_hardware.py, the root helper (sudo ./
 LIVE = {"reasoning", "api_key", "alias", "loop_guard", "loop_escalate", "image_fetch", "image_max_mb", "balance", "prompt_order",
         "responses_mb"}
 # settings the page offers (the rest stay with ./neo config)
-OFFERED = ("variant", "gpus", "context", "ngram", "images", "reasoning", "conversations_ram", "conversations_disk",
+OFFERED = ("variant", "gpus", "load_at_start", "context", "ngram", "images", "reasoning", "conversations_ram", "conversations_disk",
            "conversations_folder", "slots", "balance", "prompt_order", "responses_mb", "host", "port", "api_key",
            "draft_mtp", "draft_lookup", "loop_guard", "loop_escalate", "batch", "alias", "stop_grace", "ngram_warm",
            "image_fetch", "image_max_mb", "image_cache_mb", "image_max_tokens", "image_threads",
            "model", "ngram_file", "projector_file", "extra_args")
 LIVE.add("service")  # ./neo service on|off: start with the computer
+LIVE.add("load_at_start")  # read at the next start only: saving it is all, nothing restarts
 
 
 def phys(gpu):
@@ -387,6 +388,9 @@ class Monitor:
             # cards being loaded or taken off while the server runs (the several-card server's cards_state())
             "card_changes": [x for x in (self.s.cards_state() if hasattr(self.s, "cards_state") else []) if x.get("state") != "ready"],
             "live_cards": hasattr(self.s, "add_card"),
+            # no card has the model and none is loading (load_at_start = off): nothing loads until a Load button or ./neo load
+            "empty": bool(self.s.empty()) if hasattr(self.s, "empty") else False,
+            "can_empty": bool(getattr(self.s, "EMPTY_OK", False)),  # the last card can be taken off too
         }
         return out
 
@@ -398,7 +402,7 @@ class Monitor:
         model = os.path.basename(getattr(a, "model", "") or "")
         variant = (c or {}).get("variant") or ("swift" if "Swift" in model else "ista")
         return {"version": version, "variant": variant, "model": model,
-                "context": s.POOL.workers[0].engine.n_ctx if s.POOL and s.POOL.workers and s.POOL.workers[0].engine else None,
+                "context": s.POOL.workers[0].engine.n_ctx if s.POOL and s.POOL.workers and s.POOL.workers[0].engine else getattr(a, "ctx", None),
                 "gpus": sorted({phys(w.gpu) for w in s.POOL.workers}) if s.POOL else [], "slots": getattr(a, "slots", 1),
                 "balance": getattr(a, "balance", None), "prompt_order": getattr(a, "prompt_order", None), "images": getattr(s, "VISION", None) is not None,
                 "host": getattr(a, "host", None), "port": getattr(a, "port", None), "key": bool(getattr(a, "api_key", None)),
@@ -500,7 +504,8 @@ class Monitor:
             pass
         live = sorted(LIVE | ({"gpus"} if hasattr(self.s, "add_card") else set()))
         return {"values": vals, "help": {k: conf.KEYS[k][1] for k in OFFERED}, "live": live, "version": conf.version(),
-                "managed": self.managed(), "cards": cards, "hardware": self.hardware_ok()}
+                "managed": self.managed(), "cards": cards, "hardware": self.hardware_ok(),
+                "empty": bool(self.s.empty()) if hasattr(self.s, "empty") else False}
 
     def change(self, changes):
         """Saves each change through ./neo config (its checks and downloads); live ones also take effect now."""
@@ -574,6 +579,14 @@ class Monitor:
             return 409, {"error": "This server was not started by ./neo, so the page cannot restart it."}
         if self.restarting:
             return 409, {"error": "A restart is already on its way."}
+        # the new settings must be able to start before this server stops: else nothing would be left running
+        try:
+            r = subprocess.run([os.path.join(ROOT, "neo"), "restart", "--check"], cwd=ROOT, capture_output=True, text=True,
+                               timeout=120, stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return 500, {"error": f"The settings could not be checked: {e}"}
+        if r.returncode:
+            return 400, {"error": "Not restarted, because the new settings cannot start:\n" + (r.stdout + r.stderr).strip()[-800:]}
         folder = None
         if keep and attach_gb and hasattr(s, "storage_on"):
             # storage on for this restart and after it: saved like any setting, switched on in this process before it ends

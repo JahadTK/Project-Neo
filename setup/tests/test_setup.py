@@ -559,6 +559,10 @@ class Settings(Base):
             line = next(x for x in f.read().splitlines() if x.strip().startswith("context: ["))
         page = {name: int(v) for v, name in json.loads(line.strip()[len("context: "):].rstrip(","))}
         self.assertEqual(page, conf.CONTEXTS)
+        with open(os.path.join(conf.ROOT, "server", "web", "settings.js"), encoding="utf-8") as f:  # and the most each slot count fits
+            line = next(x for x in f.read().splitlines() if x.startswith("const SLOT_MAX = "))
+        most = {int(v) for v, _ in json.loads(line[len("const SLOT_MAX = "):].rstrip(";"))}
+        self.assertEqual(most, set(conf.SLOT_CONTEXT.values()))
         for name, v in conf.CONTEXTS.items():
             self.assertEqual(conf.check("context", name), str(v))
 
@@ -753,6 +757,121 @@ class Processes(Base):
             self.assertEqual(S.port_free("127.0.0.1", port)[0], False)
             self.assertEqual(S.port_holder(port)[0], os.getpid())
         self.assertTrue(S.port_free("127.0.0.1", port)[0])
+
+
+class FakeNeo(http.server.BaseHTTPRequestHandler):
+    """A running server's answers to ./neo load, unload and status: cards load and come off at once."""
+    cards, can_empty, loads = set(), True, []
+
+    def log_message(self, *a):
+        pass
+
+    def reply(self, code, obj):
+        b = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+    def do_GET(self):
+        k = FakeNeo
+        if self.path == "/health":
+            return self.reply(200, {"status": "ok", "loaded": True, "busy": 0, "waiting": 0}) if k.cards else \
+                self.reply(503, {"status": "empty", "loaded": False})
+        if self.path.startswith("/neo/stats"):
+            return self.reply(200, {"cards": [{"gpu": g} for g in sorted(k.cards)], "card_changes": [], "can_empty": k.can_empty})
+        return self.reply(503, {"error": {"message": "No model is loaded"}})
+
+    def do_POST(self):
+        p = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        k = FakeNeo
+        if p["action"] == "load":
+            k.loads.append(p["gpu"])
+            k.cards.add(p["gpu"])
+        else:
+            k.cards.discard(p["gpu"])
+        self.reply(200, {"ok": True})
+
+
+class LoadAtStart(Base):
+    """load_at_start = off: the server starts with no model; ./neo load and ./neo unload put it on the cards and take it off."""
+
+    def setUp(self):
+        super().setUp()
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeNeo)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        FakeNeo.cards, FakeNeo.can_empty, FakeNeo.loads = set(), True, []
+        c = {k: v[0] for k, v in conf.KEYS.items()}
+        conf.save(dict(c, gpus="0", load_at_start="off"))
+        self.w = {"pid": os.getpid(), "gpu": 0, "gpus": [0], "host": "127.0.0.1", "port": self.srv.server_address[1], "context": 65536,
+                  "table": "drive", "version": conf.version(), "root": conf.ROOT, "time": time.time()}
+        self.p = [mock.patch.object(proc, "workers", lambda: [self.w]), mock.patch.object(proc, "alive", lambda w: True),
+                  mock.patch.object(proc, "card", lambda c: None), mock.patch.object(S, "smi", lambda: ([], ""))]
+        for p in self.p:
+            p.start()
+
+    def tearDown(self):
+        for p in self.p:
+            p.stop()
+        self.srv.shutdown()
+        self.srv.server_close()
+
+    def test_values(self):
+        self.assertEqual(conf.KEYS["load_at_start"][0], "on")
+        for v, want in (("off", "off"), ("no", "off"), ("ON", "on"), ("1", "on")):
+            self.assertEqual(conf.check("load_at_start", v), want)
+        with self.assertRaises(ValueError):
+            conf.check("load_at_start", "later")
+
+    def test_the_server_is_told(self):
+        c = conf.load()
+        with mock.patch.object(engine, "python", lambda: "py"), mock.patch.object(models, "engine_path", lambda c: "m.gguf"):
+            self.assertIn("--no-load", proc.command(c, {"path": "lib.so"})[0])
+            self.assertNotIn("--no-load", proc.command(dict(c, load_at_start="on"), {"path": "lib.so"})[0])
+
+    def test_start_waits_for_the_empty_server(self):
+        r, out = quiet(proc.wait_ready, conf.load(), self.w)
+        self.assertIs(r, True)
+        self.assertIn("no model loaded", out)
+        self.assertIn("./neo load", out)
+
+    def test_status(self):
+        r, out = quiet(proc.status)
+        self.assertIn("state     no model loaded", out)
+        FakeNeo.cards = {0}
+        r, out = quiet(proc.status)
+        self.assertIn("state     ready", out)
+
+    def test_load_and_unload(self):
+        r, out = quiet(proc.load)
+        self.assertIs(r, True, out)
+        self.assertEqual((FakeNeo.cards, FakeNeo.loads), ({0}, [0]))  # the gpus setting
+        r, out = quiet(proc.load, "0,1")
+        self.assertEqual((FakeNeo.cards, FakeNeo.loads), ({0, 1}, [0, 1]))  # card 0 is not loaded twice
+        r, out = quiet(proc.load, "0")
+        self.assertIn("already loaded", out)
+        r, out = quiet(proc.unload)
+        self.assertIs(r, True, out)
+        self.assertEqual(FakeNeo.cards, set())
+        self.assertIn("No model is loaded now", out)
+        r, out = quiet(proc.unload)
+        self.assertIn("No model is loaded; the cards are free", out)
+        r, out = quiet(proc.load, "x")
+        self.assertIsInstance(r, Stop)
+
+    def test_a_server_started_with_the_model_keeps_a_card(self):
+        FakeNeo.cards, FakeNeo.can_empty = {0}, False
+        r, out = quiet(proc.unload)
+        self.assertIsInstance(r, Stop)
+        self.assertIn("load_at_start = on", str(r))
+        self.assertEqual(FakeNeo.cards, {0})
+
+    def test_not_running(self):
+        with mock.patch.object(proc, "workers", lambda: []):
+            for f in (proc.load, proc.unload):
+                r, out = quiet(f)
+                self.assertIsInstance(r, Stop)
+                self.assertIn("./neo start", " ".join(r.todo))
 
 
 class Hardware(Base):

@@ -434,6 +434,7 @@ MON = None    # monitor.Monitor: the web page's figures
 KEEP_CONVERSATIONS = True  # False: a restart from the page drops them
 POOL = None   # pool.Pool: the cards, one worker each; one card is a pool of one
 WORKER = None  # the only worker, for the paths that do not route (a single card)
+EMPTY_OK = False  # started with no card (--no-load): the pool may be empty, and the last card can be taken out
 ENCODE = None  # rendered template text to ids (tool_calls.PromptEncoder)
 MARKS = {}  # the ids of <tool_call> and </tool_call>: how the tool parser sees them
 TOK = None
@@ -748,6 +749,11 @@ def chat_prompt(p):
         effort = ctk.get("reasoning_effort")
     if effort is None and ctk.get("enable_thinking") is False:
         effort = "off"
+    rz = p.get("reasoning") if isinstance(p.get("reasoning"), dict) else {}  # OpenRouter's: {"effort": ...}, {"enabled": false}
+    if effort is None and (rz.get("enabled") is False or rz.get("effort") == "none"):
+        effort = "off"
+    if effort is None and rz.get("effort") is not None:
+        effort = rz["effort"]
     if effort is None:
         effort = ARGS.reasoning_effort
     effort = {"none": "off", "minimal": "low", "medium": "high", "max": "xhigh"}.get(effort, effort)
@@ -809,7 +815,7 @@ def check_fields(p):
     if v is not None and not isinstance(v, str) and not (isinstance(v, list) and all(isinstance(x, str) for x in v)):
         raise RequestError("stop: must be a string or a list of strings")
     for k, kind, what in (("stream_options", dict, "an object"), ("chat_template_kwargs", dict, "an object"), ("reasoning_effort", str, "a string"),
-                          ("stream", (bool, int), "true or false")):
+                          ("stream", (bool, int), "true or false"), ("reasoning", dict, "an object"), ("include_reasoning", bool, "true or false")):
         if p.get(k) is not None and not isinstance(p[k], kind):
             raise RequestError(f"{k}: must be {what}")
     if p.get("n") not in (None, 1):
@@ -978,8 +984,15 @@ class Handler(BaseHTTPRequestHandler):
 
     timeout = 300  # a client that neither sends nor reads for this long is dropped
 
+    # asked again and again without anything happening: /health while neo start waits, the web page's figures, log and
+    # hardware state (several times a second while a page is open), and /metrics for a monitoring tool. Logged when they fail,
+    # except /health, whose 503 only says the model is loading or not loaded.
+    QUIET = ("/health", "/neo/stats", "/neo/log", "/neo/hardware/state", "/metrics")
+
     def log_request(self, code="-", size="-"):
-        if not self.path.startswith("/health"):  # asked every second while neo start waits
+        path = self.path.split("?", 1)[0]
+        ok = isinstance(code, int) and code < 400 or str(code).isdigit() and int(code) < 400
+        if not (self.command == "GET" and (path == "/health" or ok and path in self.QUIET)):  # /health: 503 while loading or empty
             super().log_request(code, size)
 
     def log_message(self, fmt, *a):
@@ -1011,8 +1024,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _fail(self, code, msg, kind="invalid_request_error", what=None, details=None):
         self.log_message("%d: %s", code, msg)
-        if self._anth:  # 503 (loading, stopping) is Anthropic's 529 overloaded_error
-            code = 529 if code == 503 else 413 if what == "too_large" else code
+        if self._anth:  # 503 (loading, stopping) is Anthropic's 529 overloaded_error; no model loaded stays 503, an api_error
+            code = 529 if code == 503 and what != "model_not_loaded" else 413 if what == "too_large" else code
             return self._json(code, anthropic_api.error(code, msg, details))
         return self._json(code, serving.error(msg, kind, what))
 
@@ -1050,22 +1063,20 @@ class Handler(BaseHTTPRequestHandler):
         if (path == "" or path.startswith("/web/")) and monitor.static(self, path):
             return None
         if path == "/health":
-            if not ready():
-                return self._json(503, {"status": "loading", "loaded": False})
+            if not ready():  # empty: started with no card (--no-load), or every card taken out; nothing loads until asked
+                return self._json(503, {"status": "empty" if empty() else "loading", "loaded": False})
             return self._json(200, {"status": "ok", "loaded": True, "busy": POOL.busy, "waiting": POOL.waiting(),
                                     "images": VISION is not None})
         if not self._allowed():
             return None
         if self._anth:  # Anthropic's model list (and one model), for a request with anthropic-version
             if path == "/v1/models":
-                return self._json(200, anthropic_api.models(ARGS.alias, context_room()))
+                return self._json(200, anthropic_api.models(ARGS.alias, context_room(), VISION is not None))
             if path == "/v1/models/" + ARGS.alias:
-                return self._json(200, anthropic_api.model(ARGS.alias, context_room()))
+                return self._json(200, anthropic_api.model(ARGS.alias, context_room(), VISION is not None))
             return self._fail(404, f"There is no model {path[len('/v1/models/'):]}; this server has {ARGS.alias}.")
         if path in ("/v1/models", "/models", "/v1/models/" + ARGS.alias):
-            # the two names under which clients look for the context's length (Qwen Code and others)
-            n = POOL.workers[0].engine.n_ctx if ready() else None
-            m = {"id": ARGS.alias, "object": "model", "created": 0, "owned_by": "project-neo", **({"context_length": n, "max_model_len": n} if n else {})}
+            m = model_card()
             return self._json(200, {"object": "list", "data": [m]} if path.endswith("/models") else m)
         if path.startswith(("/v1/responses", "/responses")):
             return responses_api.serve(sys.modules[__name__], self, path)
@@ -1082,6 +1093,8 @@ class Handler(BaseHTTPRequestHandler):
             return None
         if path == "/stats":  # cumulative decode steps, drafted, accepted, emitted tokens
             if not ready():
+                if empty():
+                    return self._fail(503, NOT_LOADED, "server_error", "model_not_loaded")
                 return self._fail(503, "The model is still loading.", "server_error", "model_loading")
             # the first card's counters, as before, plus every card's own line (docs/UNITY-PLAN.md)
             with FIGURES:
@@ -1182,7 +1195,8 @@ class Handler(BaseHTTPRequestHandler):
             if not chat and path not in ("/v1/completions", "/completions", "/completion"):
                 return self._fail(404, f"There is nothing at {path or '/'}.", what="not_found")
             if not ready():
-                return self._fail(503, "The model is still loading; try again in a moment.", "server_error", "model_loading")
+                msg, code = not_ready()
+                return self._fail(503, msg, "server_error", code)
             if POOL.closed:
                 return self._fail(503, "The server is stopping.", "server_error", "stopping")
             check_fields(p)
@@ -1225,7 +1239,8 @@ class Handler(BaseHTTPRequestHandler):
         except anthropic_api.ApiError as e:
             return self._fail(e.status, str(e), details=e.details)
         if not ready():
-            return self._fail(503, "The model is still loading; try again in a moment.")
+            msg, code = not_ready()
+            return self._fail(503, msg, what=code)
         if POOL.closed and not count:
             return self._fail(503, "The server is stopping.")
         check_fields(p)
@@ -1321,6 +1336,8 @@ class Handler(BaseHTTPRequestHandler):
             return c
 
         def emit(kind, *v):
+            if kind == "reasoning" and hide_reasoning(p):
+                return
             if kind == "call":
                 client.send(with_lp(chunk({"tool_calls": [dict(v[1], index=v[0])]}), "content"))
             elif v[0]:
@@ -1404,6 +1421,8 @@ class Handler(BaseHTTPRequestHandler):
                 return client.end()
         if chat:
             choice = {"index": 0, "message": reply.message(), "finish_reason": finish}
+            if hide_reasoning(p):
+                choice["message"].pop("reasoning_content", None)
         else:
             choice = {"index": 0, "text": reply.reasoning + reply.content, "finish_reason": finish}
         if col is not None:
@@ -1426,6 +1445,7 @@ NOBODY = Nobody()
 
 
 DISK = None  # the DiskStore the cards share, when several cards store conversations (neo_disk_new)
+DISK_BATCH = None  # the prompt batch DISK was made for: part of its fingerprint
 
 
 def storage_on(folder, gb):
@@ -1433,8 +1453,8 @@ def storage_on(folder, gb):
     cards share one store of them, so a stored conversation resumes on any card); what an earlier run with the same model and
     settings stored there is found again. Waits until every card is between requests. Conversations of fewer than 2,048
     tokens are never stored. Raises EngineError."""
-    global DISK
-    if POOL is None or not POOL.loaded():
+    global DISK, DISK_BATCH
+    if POOL is None or not POOL.workers or not POOL.loaded():
         raise EngineError("the model is not loaded yet")
     es = [w.engine for w in POOL.workers]
     if not all(e.can_store for e in es):
@@ -1457,7 +1477,7 @@ def storage_on(folder, gb):
         for e in es:
             if L.neo_disk_attach(e.h, d) != 0:
                 raise EngineError("a card does not park conversations (NEO_PARK_GB=0?), so it cannot store them")
-        DISK = d
+        DISK, DISK_BATCH = d, es[0].n_batch
 
 
 def end_answers(limit=20.0):
@@ -1532,7 +1552,7 @@ def _remember_cards():
         sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "setup"))
         from neolib import conf  # noqa: E402
         c = conf.load(quiet=True)
-        if c is None:
+        if c is None or not POOL.workers:  # no card left (a server started with none): the setting stays for ./neo load
             return
         c["gpus"] = ",".join(str(g) for g in sorted({w.gpu for w in POOL.workers}))
         conf.save(c)
@@ -1575,7 +1595,6 @@ def add_card(gpu, wait=False):
     """Load the model on card `gpu` (nvidia-smi's number) while the other cards go on serving, and add it to the pool when
     it is ready: it shares their conversation store and storage. Returns at once (wait=False) or when done; the progress is
     in cards_state(). Raises EngineError if the card is already there or the server cannot add cards."""
-    global VOCAB_N
     gpu = int(gpu)
     if POOL is None or POOL.store is None:
         raise EngineError("cards can be added only to the several-card server (server/multi_gpu_server.py)")
@@ -1585,23 +1604,36 @@ def add_card(gpu, wait=False):
         CARDS[gpu] = {"state": "loading", "since": time.time()}
 
     def run():
+        global WORKER, VOCAB_N
         t0 = time.time()
         try:
             e = Engine(ARGS.lib, ARGS.model, ARGS.ctx, ARGS.batch, not ARGS.no_mtp, not ARGS.no_lookup, device=gpu, store=POOL.store,
                        slots=ARGS.slots)
-            if e.n_batch != POOL.workers[0].engine.n_batch:  # one fingerprint and one store layout for every card
+            # the others' batch; with no card in the pool (a server started with none), the one the shared storage was made for
+            want = POOL.workers[0].engine.n_batch if POOL.workers else DISK_BATCH if DISK is not None else e.n_batch
+            if e.n_batch != want:  # one fingerprint and one store layout for every card
                 e.close()
-                raise EngineError(f"card {gpu} chose a prompt batch of {e.n_batch}, the others {POOL.workers[0].engine.n_batch} "
+                raise EngineError(f"card {gpu} chose a prompt batch of {e.n_batch}, the others {want} "
                                   "(less free VRAM?); set --batch to the same for all")
             if DISK is not None and e.L.neo_disk_attach(e.h, DISK) != 0:
                 e.close()
                 raise EngineError(f"card {gpu} does not park conversations, so it cannot share their storage")
             LOAD_S.append(time.time() - t0)
-            POOL.add(*slot_workers(gpu, e))
+            ws = slot_workers(gpu, e)
+            if WORKER is None or WORKER not in POOL.workers:  # the first card of a server started with none (every card has the same)
+                VOCAB_N = e.L.neo_n_vocab(e.h)
+                WORKER = ws[0]
+            POOL.add(*ws)
             with CARDS_MU:
                 CARDS[gpu] = {"state": "ready", "since": time.time()}
             print(f"neo: card {gpu} added in {time.time() - t0:.0f} s", file=sys.stderr, flush=True)
             _remember_cards()
+            pd, pg = os.environ.get("NEO_PARK_DIR"), float(os.environ.get("NEO_PARK_DISK_GB") or 0)
+            if EMPTY_OK and DISK is None and pd and pg > 0:  # what main does at start, now that a card is there
+                try:
+                    storage_on(pd, pg)
+                except EngineError as ex:
+                    print(f"neo: storage in {pd}: {ex}; conversations stay in memory", file=sys.stderr, flush=True)
         except Exception as ex:  # noqa: BLE001
             with CARDS_MU:
                 CARDS[gpu] = {"state": "failed", "since": time.time(), "error": str(ex)}
@@ -1616,15 +1648,16 @@ def add_card(gpu, wait=False):
 
 def remove_card(gpu, wait=False, timeout=None):
     """Take the model off card `gpu`: no new requests go to it, its running answer finishes, its conversations move to
-    another card (or, if that fails, to storage when it is on), then its VRAM is freed. Never the last card. Returns at
-    once (wait=False) or when done; see cards_state(). Raises EngineError for the last card or a card that is not there."""
+    another card (or, if that fails, to storage when it is on), then its VRAM is freed. Never the last card, except in a
+    server started with no card (EMPTY_OK), which then has none until one is loaded again. Returns at once (wait=False) or
+    when done; see cards_state(). Raises EngineError for the last card or a card that is not there."""
     global WORKER
     gpu = int(gpu)
     w = next((x for x in POOL.workers if x.gpu == gpu), None) if POOL else None
     if w is None:
         raise EngineError(f"card {gpu} is not serving")
-    if not [x for x in POOL.workers if x.gpu != gpu and not x.leaving]:
-        raise EngineError("the last card cannot be taken out")
+    if not EMPTY_OK and not [x for x in POOL.workers if x.gpu != gpu and not x.leaving]:
+        raise EngineError("the last card cannot be taken out (only a server started with load_at_start = off can be left with none)")
     mine = [x for x in POOL.workers if x.gpu == gpu]
     with CARDS_MU:
         CARDS[gpu] = {"state": "removing", "since": time.time()}
@@ -1632,15 +1665,16 @@ def remove_card(gpu, wait=False, timeout=None):
     def run():
         global WORKER
         try:
-            moved, tokens = POOL.remove(w, timeout)
-            WORKER = POOL.workers[0]
+            moved, tokens = POOL.remove(w, timeout, last=EMPTY_OK)
+            WORKER = POOL.workers[0] if POOL.workers else None
             with FIGURES:  # nobody finds the card in the pool any more, and who had found it is done
                 pass
             for x in reversed(mine):  # its slots; the card is freed with the last
                 x.engine.close()
             with CARDS_MU:
                 CARDS.pop(gpu, None)
-            print(f"neo: card {gpu} taken out; {moved} conversations ({tokens} tokens) moved to another card", file=sys.stderr, flush=True)
+            print(f"neo: card {gpu} taken out; " + (f"{moved} conversations ({tokens} tokens) moved to another card" if POOL.workers else
+                  "no card has the model now (./neo load or the web page loads it again)"), file=sys.stderr, flush=True)
             _remember_cards()
         except Exception as ex:  # noqa: BLE001
             with CARDS_MU:
@@ -1690,12 +1724,61 @@ class Server(ThreadingHTTPServer):
 
 def ready():
     """Whether every card has its model (before that, requests get 503)."""
-    return POOL is not None and POOL.loaded()
+    return POOL is not None and bool(POOL.workers) and POOL.loaded()
+
+
+NOT_LOADED = "No model is loaded: load it on the web page or with ./neo load"
+
+
+def empty():
+    """Started with no card (--no-load), or all of them taken out, and none is loading: requests get 503 until one is loaded by hand."""
+    with CARDS_MU:
+        loading = any(c["state"] == "loading" for c in CARDS.values())
+    return EMPTY_OK and POOL is not None and not POOL.workers and not loading
+
+
+def not_ready():
+    """(message, code) for a request that comes while no card serves."""
+    if empty():
+        return NOT_LOADED, "model_not_loaded"
+    return "The model is still loading; try again in a moment.", "model_loading"
 
 
 def context_room():
-    """The longest prompt that is taken, in tokens; None while the model loads."""
-    return POOL.workers[0].engine.n_ctx - CTX_RESERVE - 1 if ready() else None
+    """The longest prompt that is taken, in tokens; from the setting while no card has the model."""
+    n = POOL.workers[0].engine.n_ctx if ready() else getattr(ARGS, "ctx", None)
+    return n - CTX_RESERVE - 1 if n else None
+
+
+def hide_reasoning(p):
+    """OpenRouter's switches that leave the reasoning out of the answer (the model still reasons): include_reasoning: false,
+    reasoning: {"exclude": true}."""
+    rz = p.get("reasoning") if isinstance(p.get("reasoning"), dict) else {}
+    return p.get("include_reasoning") is False or rz.get("exclude") is True
+
+
+# what /v1/models says the model can do: OpenRouter's fields, which OpenRouter-style clients read for reasoning, pictures
+# and tools. Only what the server really honours is listed.
+SUPPORTED = ["max_tokens", "temperature", "top_p", "top_k", "min_p", "seed", "stop", "tools", "tool_choice", "parallel_tool_calls",
+             "response_format", "structured_outputs", "logprobs", "top_logprobs", "reasoning", "include_reasoning", "reasoning_effort"]
+EFFORT_LEVELS = ["none", "low", "high", "xhigh"]  # off, low, high, xhigh; minimal is taken as low, medium as high, max as xhigh
+
+
+def model_card():
+    n = POOL.workers[0].engine.n_ctx if ready() else getattr(ARGS, "ctx", None)
+    vision = VISION is not None
+    default = {"off": "none"}.get(ARGS.reasoning_effort, ARGS.reasoning_effort)
+    return {"id": ARGS.alias, "object": "model", "created": 0, "owned_by": "project-neo", "name": ARGS.alias,
+            # the two names under which clients look for the context's length (Qwen Code and others), and OpenRouter's
+            "context_length": n, "max_model_len": n,
+            "architecture": {"modality": "text+image->text" if vision else "text->text",
+                             "input_modalities": ["text", "image"] if vision else ["text"], "output_modalities": ["text"],
+                             "tokenizer": "Qwen", "instruct_type": None},
+            "top_provider": {"context_length": n, "max_completion_tokens": n, "is_moderated": False},
+            "pricing": {"prompt": "0", "completion": "0", "request": "0", "image": "0"},
+            "supported_parameters": SUPPORTED,
+            "reasoning": {"supported": True, "efforts": EFFORT_LEVELS, "default_effort": default, "can_disable": True},
+            "capabilities": {"vision": vision, "tool_calling": True, "reasoning": True, "structured_outputs": True}}
 
 
 def conf_gpu():
@@ -1732,7 +1815,7 @@ def make_store(cards, args):
         raise EngineError("cannot make the shared conversation store")
     budget = park_budget()
     L.neo_store_budget(store, budget)
-    print(f"neo: one conversation store for {len(cards)} cards: pages of {s[0] / 1048576:.1f} MiB, snapshots of "
+    print(f"neo: one conversation store for {len(cards) or 'the'} cards: pages of {s[0] / 1048576:.1f} MiB, snapshots of "
           f"{s[1] / 1048576:.1f} MiB, up to {budget / 1e9:.1f} GB", flush=True)
     return store
 
@@ -1759,10 +1842,11 @@ def park_budget():
     return int(b * GB) if b >= 2 else 0
 
 
-def main(gpus=None):
+def main(gpus=None, load=True):
     """Serve. gpus: the cards to use (None: the one this process was given, as 0.4.0 did). Several cards share one
-    conversation store and one port (docs/UNITY-PLAN.md); multi_gpu_server.py passes the list."""
-    global ARGS, POOL, WORKER, TOK, VOCAB, EOG, TEMPLATE, VISION, IMAGE_PAD, VOCAB_N
+    conversation store and one port (docs/UNITY-PLAN.md); multi_gpu_server.py passes the list. load=False (--no-load): no
+    card at all; the server listens and answers 503 until a card is loaded by hand (add_card: ./neo load, the web page)."""
+    global ARGS, POOL, WORKER, TOK, VOCAB, EOG, TEMPLATE, VISION, IMAGE_PAD, VOCAB_N, EMPTY_OK
     serving.old_names()  # a note for each SOLO_* setting that is still set: they are not read any more
     ap = argparse.ArgumentParser()
     ap.add_argument("model")
@@ -1847,6 +1931,14 @@ def main(gpus=None):
             sys.exit(f"neo: cannot start: {e}")
         print(f"neo: image input on ({os.path.basename(ARGS.mmproj)}, at most {VISION.max_tokens} tokens an image"
               f"{', http(s) URLs fetched' if ARGS.image_fetch else ''})", file=sys.stderr, flush=True)
+    if not load:  # nothing on any card: the store is memory only (pages.cpp), and cards come with add_card
+        store = make_store([], ARGS)
+        EMPTY_OK = True
+        POOL = pool.Pool([], store)
+        print(f"Project Neo server on {ARGS.host}:{ARGS.port} with no model loaded (load_at_start = off): ./neo load or the web page "
+              "loads it", flush=True)
+        while True:
+            th.join(3600)
     store = make_store(cards, ARGS) if gpus else None  # one store for every card, so a conversation can move between them
     got = [None] * len(cards)
 

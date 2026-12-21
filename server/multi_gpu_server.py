@@ -7,6 +7,7 @@
 # This file only sets up the cards; the HTTP side, the tokenizer and the request path are neo_server's, unchanged.
 #
 #   multi_gpu_server.py MODEL.gguf --gpus 0,1,2 [--port 8094] [--ctx 65536] [--lib PATH] [neo_server options]
+#   multi_gpu_server.py MODEL.gguf --no-load [...]: no card at start; cards are added by hand (./neo load, the web page)
 #
 # NEO_GPUS does the same as --gpus (server/run_unity.sh sets it).
 import argparse
@@ -40,11 +41,12 @@ def main():
     # --gpus is ours; everything else belongs to neo_server, so its --help stays the truth for the rest
     ap = argparse.ArgumentParser(add_help=False)
     ap.add_argument("--gpus", default=os.environ.get("NEO_GPUS", ""))
+    ap.add_argument("--no-load", action="store_true")  # load_at_start = off
     known, rest = ap.parse_known_args()
-    gpus = parse_gpus(known.gpus)
+    gpus = [] if known.no_load else parse_gpus(known.gpus)
     # one card works too: it is the same server, which can then take more cards while it runs (neo_server.add_card)
     sys.argv = [sys.argv[0], *rest]
-    neo_server.main(gpus=gpus)
+    neo_server.main(gpus=gpus, load=not known.no_load)
 
 
 if __name__ == "__main__":

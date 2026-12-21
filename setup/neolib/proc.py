@@ -84,6 +84,11 @@ def call(w, path, body=None, timeout=10, key=None):
         return 0, str(getattr(e, "reason", e))
 
 
+def empty(st, h):
+    """Whether /health's answer (st, h) says the server runs with no model loaded (load_at_start = off, or ./neo unload)."""
+    return st == 503 and isinstance(h, dict) and h.get("status") == "empty"
+
+
 def log_tail(n=12):
     return engine.tail(conf.LOG, n)
 
@@ -157,6 +162,8 @@ def command(c, e):
         cmd += ["--slots", c["slots"], "--balance", c["balance"], "--prompt-order", c["prompt_order"]]
     if c["batch"] != "auto":
         cmd += ["--batch", c["batch"]]
+    if c["load_at_start"] == "off":  # no card at start: ./neo load or the web page loads the model
+        cmd += ["--no-load"]
     if conf.open_without_key(c):  # the user's choice; start and status say so
         cmd += ["--no-key-on-network"]
     if c["images"] == "on":  # off: nothing of the encoder loads
@@ -212,7 +219,8 @@ def preflight(c):
             stop(quiet=True)
             continue
         st, h = call(w, "/health", timeout=5)
-        state = "is already running" if st == 200 else "is still loading" if st == 503 else "runs but does not answer (./neo logs, ./neo restart)"
+        state = ("is already running" if st == 200 else "is running with no model loaded (./neo load loads it)" if empty(st, h) else
+                 "is still loading" if st == 503 else "runs but does not answer (./neo logs, ./neo restart)")
         ui.say(f"The server {state}: {url(w)}/v1   (process {w['pid']}, card {w['gpu']})")
         return None
     last = conf.state("server")
@@ -239,12 +247,16 @@ def preflight(c):
             raise Stop(f"Port {c['port']} is already used {by}.", ["Choose another port:  ./neo config port 8095",
                        *([] if who else [f"To see what uses it:  sudo ss -ltnp 'sport = :{c['port']}'"])])
         raise Stop(f"The server cannot listen on {c['host']}:{c['port']}: {why}.", "Check 'host' and 'port' in neo.conf.")
-    card(c)
+    if c["load_at_start"] != "off":  # off: nothing goes on a card now; ./neo load checks them
+        card(c)
     return e
 
 
-def start(foreground=False, service=True):
+def start(foreground=False, service=True, load=False):
+    """load: the model loads at start whatever load_at_start says (the update's test of a new version)."""
     c = conf.load()
+    if load and c is not None:
+        c = dict(c, load_at_start="on")
     if not foreground and service and conf.ROOT == conf.HOME and service_enabled() and not workers():
         need(c)
         preflight(c)
@@ -293,12 +305,16 @@ def wait_ready(c, w, p=None):
                 say.done()
                 conf.drop_state("server")
                 raise Stop("The server ended while starting. Its last lines:\n" + log_tail(), explain(S.read(conf.LOG)))
-            st, _ = call(w, "/health", timeout=5)
-            if st == 200:
+            st, h = call(w, "/health", timeout=5)
+            if st == 200 or empty(st, h):
                 break
             now = time.time()
             if now - last > (2 if ui.TTY else 10):
                 last = now
+                if c.get("load_at_start") == "off":  # only the tokenizer and the page: seconds
+                    say.line(f"  starting with no model loaded, {now - t0:.0f} s")
+                    time.sleep(0.5)
+                    continue
                 gpus = w.get("gpus") or [w["gpu"]]
                 cards = S.smi()[0]
                 # several cards load one after another (the engine loads one model at a time), so the total is what counts
@@ -315,7 +331,11 @@ def wait_ready(c, w, p=None):
         raise
     say.line(f"  ready after {time.time() - t0:.0f} s")
     say.done()
-    ui.say(f"The server is running: {url(w)}/v1")
+    if empty(st, h):
+        ui.say(f"The server is running with no model loaded (load_at_start = off): {url(w)}/v1")
+        ui.say("Requests get an error until it is loaded: ./neo load, or Load on the web page (the same address).")
+    else:
+        ui.say(f"The server is running: {url(w)}/v1")
     if conf.open_without_key(c):
         ui.say("Other computers reach it at this computer's address, same port. It has no API key, so anyone on the network can use it"
                " (set one:  ./neo config api_key SOME-LONG-SECRET).")
@@ -422,8 +442,11 @@ def status():
         st2, s = call(w, "/stats", timeout=5, key=c["api_key"])
         gpus = w.get("gpus") or [w["gpu"]]
         ui.say(f"  address   {url(w)}/v1")
-        ui.say(f"  state     {'ready' if st == 200 else 'loading' if st == 503 else 'not answering'}, up {ui.duration(time.time() - w['time'])}"
+        ui.say(f"  state     {'ready' if st == 200 else 'no model loaded' if empty(st, h) else 'loading' if st == 503 else 'not answering'}, "
+               f"up {ui.duration(time.time() - w['time'])}"
                + (f", {h['busy']} working, {h['waiting']} waiting" if st == 200 and "busy" in h else ""))
+        if empty(st, h):
+            ui.say("            nothing is on the cards; requests get an error until ./neo load (or Load on the web page) loads it")
         ui.say(f"  model     {models.which(c)}")
         ui.say(f"  models    {models.where(c)}; n-gram table " + ("in memory" if w.get("table") != "drive" else "read from the drive"))
         ui.say(f"  context   {w['context']} tokens" + (f", prompts read {s['batch']} at a time" if st2 == 200 else ""))
@@ -456,6 +479,131 @@ def status():
         if w["version"] != conf.version():
             ui.say("  The code has changed since it started:  ./neo restart")
     return 0
+
+
+def reason(r):
+    """The message of an error answer (OpenAI's shape, or the page's {"error": text})."""
+    if isinstance(r, dict):
+        e = r.get("error")
+        return (e.get("message") if isinstance(e, dict) else e) or str(r)
+    return str(r)
+
+
+def cards_now(c, w):
+    """What the running server has: (its cards, {card: change} for those being loaded, taken off or failed, whether it may be
+    left with none), from the web page's figures."""
+    st, s = call(w, "/neo/stats?requests=1&graph=30&window=1", timeout=20, key=c["api_key"])
+    if st != 200:
+        raise Stop(f"The server does not answer as expected ({st}: {reason(s)}).", "See ./neo status and ./neo logs")
+    return {x["gpu"] for x in s["cards"]}, {x["gpu"]: x for x in s.get("card_changes") or []}, bool(s.get("can_empty"))
+
+
+def running(c):
+    if c is None:
+        raise Stop("Project Neo is not set up yet.", "Run ./neo setup")
+    ws = workers()
+    if not ws:
+        raise Stop("The server is not running.", "Start it first:  ./neo start")
+    return ws[0]
+
+
+def load(cards=None):
+    """./neo load [CARDS]: the running server loads the model on these cards (default: the gpus setting), and this waits until
+    they serve. Cards it has already stay as they are."""
+    c = conf.load()
+    w = running(c)
+    if cards:
+        try:
+            want = conf.gpus({"gpus": conf.check("gpus", cards)})
+        except ValueError as e:
+            raise Stop(f"./neo load {cards}: {e}")
+    else:
+        want = conf.gpus(c)
+    have, changing, _ = cards_now(c, w)
+    todo = [g for g in want if g not in have and changing.get(g, {}).get("state") not in ("loading", "removing")]
+    wait = [g for g in want if g not in have]
+    if not wait:
+        ui.say(f"The model is already loaded on card{'s' if len(want) > 1 else ''} {', '.join(map(str, want))}: {url(w)}/v1")
+        return True
+    if todo:
+        card(dict(c, gpus=",".join(map(str, todo))))  # a P100, the driver, enough free VRAM
+    for g in todo:
+        st, r = call(w, "/neo/cards", {"action": "load", "gpu": g}, timeout=30, key=c["api_key"])
+        if st != 200:
+            raise Stop(f"Card {g}: {reason(r)}")
+    say = ui.Progress("loading the model", 15.4e9)
+    t0 = last = time.time()
+    try:
+        while True:
+            if not alive(w):
+                say.done()
+                raise Stop("The server ended while loading. Its last lines:\n" + log_tail(), explain(S.read(conf.LOG)))
+            have, changing, _ = cards_now(c, w)
+            failed = [(g, changing[g].get("error") or "") for g in wait if changing.get(g, {}).get("state") == "failed"]
+            if failed:
+                say.done()
+                raise Stop("; ".join(f"Card {g} could not load the model: {e}" for g, e in failed), explain(" ".join(e for _, e in failed)))
+            if all(g in have for g in wait):
+                break
+            now = time.time()
+            if now - last < (2 if ui.TTY else 10):
+                time.sleep(1)
+                continue
+            last = now
+            cards_ = [x for x in S.smi()[0] if x["index"] in wait]
+            got = sum(m for x in cards_ for pid, _, m in S.users(x) if pid in ours()) * 2**20
+            full = 16.3e9 * len(wait)
+            say.line(f"  loading the model: {min(99, 100 * got / full):.0f}%" + (f" on {len(wait)} cards" if len(wait) > 1 else "")
+                     + f", {now - t0:.0f} s" if got < 0.975 * full else f"  checking and warming up, {now - t0:.0f} s")
+            time.sleep(1)
+    except KeyboardInterrupt:
+        say.done()
+        ui.say("Stopped waiting; the server goes on loading (./neo status shows it).")
+        raise
+    say.line(f"  ready after {time.time() - t0:.0f} s")
+    say.done()
+    ui.say(f"The model is loaded on card{'s' if len(want) > 1 else ''} {', '.join(map(str, want))}: {url(w)}/v1")
+    return True
+
+
+def unload():
+    """./neo unload: every card's model is taken off (an answer in progress is finished first), and the server goes on with none,
+    as after a start with load_at_start = off. Only a server started that way can be left with none."""
+    c = conf.load()
+    w = running(c)
+    have, changing, can_empty = cards_now(c, w)
+    busy = sorted(g for g, x in changing.items() if x["state"] == "loading")
+    if not have and not busy:
+        ui.say("No model is loaded; the cards are free.")
+        return True
+    if not can_empty:
+        raise Stop("This server was started with load_at_start = on, so it keeps the model on at least one card.",
+                   ["To end it:                      ./neo stop",
+                    "To start with no model instead:  ./neo config load_at_start off, then ./neo restart"])
+    if busy:
+        raise Stop(f"Card {', '.join(map(str, busy))} is still loading the model.", "Wait until it is loaded (./neo status), then ./neo unload")
+    for g in sorted(have):
+        st, r = call(w, "/neo/cards", {"action": "unload", "gpu": g}, timeout=30, key=c["api_key"])
+        if st != 200:
+            raise Stop(f"Card {g}: {reason(r)}")
+    ui.say("Taking the model off; an answer in progress is finished first.")
+    t0 = time.time()
+    while True:
+        left, changing, _ = cards_now(c, w)
+        if not left and not any(x["state"] == "removing" for x in changing.values()):
+            break
+        if left and not any(x["state"] == "removing" for x in changing.values()) and time.time() - t0 > 5:
+            err = "; ".join(x.get("error") or "" for x in changing.values() if x.get("error"))
+            raise Stop(f"Card {', '.join(map(str, sorted(left)))} still has the model" + (f": {err}" if err else "."), "See ./neo logs")
+        time.sleep(0.5)
+    for _ in range(20):  # the driver takes the memory back a moment after the model is closed
+        cards_ = [x for x in S.smi()[0] if x["index"] in have]
+        if all(x["free"] > 0.9 * x["total"] for x in cards_):
+            break
+        time.sleep(0.5)
+    ui.say("No model is loaded now; requests get an error until ./neo load." + "".join(f" Card {x['index']} has {x['free']} of {x['total']} MiB free."
+                                                                                     for x in cards_))
+    return True
 
 
 def logs(follow=False, n=60):

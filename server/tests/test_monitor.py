@@ -57,5 +57,35 @@ class Slots(unittest.TestCase):
         self.assertEqual(self.m.slot_last[k]["context"], 8051)
 
 
+class NoModel(unittest.TestCase):
+    """A server started with load_at_start = off: no card has the model, every card is offered for loading."""
+
+    def server(self, empty):
+        import pool  # noqa: E402
+        return types.SimpleNamespace(POOL=pool.Pool([], "store"), ready=lambda: False, empty=lambda: empty, EMPTY_OK=True,
+                                     cards_state=lambda: [], add_card=lambda *a, **k: None, VISION=None,
+                                     ARGS=types.SimpleNamespace(host="127.0.0.1", api_key="", model="m.gguf", slots=1, port=8094))
+
+    def test_the_page_sees_it(self):
+        with mock.patch.object(monitor.threading, "Thread"):
+            m = monitor.Monitor(self.server(True))
+        m.last = {"gpus": [{"index": 0, "name": "Tesla P100-PCIE-16GB", "mem_total": 16 << 30, "mem_used": 0, "util": 0}]}
+        with mock.patch.object(m, "hardware_ok", lambda: False):
+            d = m.stats({})
+        self.assertEqual((d["ready"], d["empty"], d["can_empty"], d["cards"], d["live_cards"]), (False, True, True, [], True))
+        self.assertEqual([(c["gpu"], c["loadable"]) for c in d["other_cards"]], [(0, True)])  # its Load button
+        self.assertIsNone(d["server"]["context"])
+
+    def test_loading_is_not_empty(self):
+        with mock.patch.object(monitor.threading, "Thread"):
+            m = monitor.Monitor(self.server(False))
+        with mock.patch.object(m, "hardware_ok", lambda: False):
+            self.assertFalse(m.stats({})["empty"])
+
+    def test_the_setting_is_offered_and_needs_no_restart(self):
+        self.assertIn("load_at_start", monitor.OFFERED)
+        self.assertIn("load_at_start", monitor.LIVE)
+
+
 if __name__ == "__main__":
     unittest.main()
