@@ -5,7 +5,8 @@
 docs/images/wiki/neo-slots-writing.png   one to four conversations writing at once
 docs/images/wiki/neo-slots-balance.png   reading and writing at the same time, for each balance setting
 
-Numbers (16 Dec 2026, one Tesla P100, 0.10.0 and its development builds, three rounds each, mean; greedy, default drafting).
+Numbers (one Tesla P100, three rounds each, mean; greedy, default drafting): writing 21 Dec 2026 with 0.11.0 (bench/mixes.py), balance
+16 Dec 2026 with 0.10.0 and its development builds.
 """
 import os
 import sys
@@ -17,9 +18,9 @@ import bench_themes as bt  # noqa: E402
 OUT = os.environ.get("NEO_CHART_OUT", os.path.join(HERE, "..", "..", "docs", "images", "wiki"))
 LINK = "github.com/JahadTK/Project-Neo"
 
-# everyone writes: (all together, each) with short prompts and at 14K to 18K tokens of context; longest pause in ms
-short = [(129.3, "129"), (140.2, "89 and 52"), (147.6, "59, 34, 55"), (148.4, "48, 28, 45, 28")]
-deep = [(108.1, "108"), (120.0, "71 and 50"), (130.1, "47, 33, 50"), (130.6, "38, 26, 40, 27")]
+# everyone writes: (all together, each, work done with one alone = 1) with short prompts and at 12K to 16K tokens of context
+short = [(134.5, "135", 1), (143.6, "92 and 52", 1.21), (156.0, "60, 34, 62", 1.25), (154.7, "49, 28, 50, 28", 1.30)]
+deep = [(120.8, "121", 1), (129.0, "82 and 47", 1.18), (138.5, "54, 31, 54", 1.22), (134.6, "38, 26, 40, 30", 1.30)]
 # reading / writing, all together, for balance = writing, balanced, reading; then each at balanced. 1 + 1 and 1 + 3 are from
 # development builds, the others from 0.10.0 (2 + 2 was measured on both: within 1.5%)
 mixes = [("1 reads, 1 writes", (426, 656, 865), (76.1, 46.5, 20.2), "two conversations", "two conversations"),
@@ -32,17 +33,17 @@ KEYS = ("a", "b", "c")
 
 
 def writing():
-    rows = [{"label": f"{i + 1} conversation{'s' if i else ''}", "sub": f"each: {a[1]} | {b[1]}", "values": [["a", a[0]], ["b", b[0]]]}
+    rows = [{"label": f"{i + 1} conversation{'s' if i else ''}", "sub": f"work done: {a[2]:.2f}x | {b[2]:.2f}x" if i else "work done: 1x", "values": [["a", a[0]], ["b", b[0]]]}
             for i, (a, b) in enumerate(zip(short, deep))]
     bt.render({"theme": "stripes", "title": "Several conversations on one card: everyone writes",
                "subtitle": "Qwen4-35B-A3B on one Tesla P100: up to four answers written side by side instead of one after the other",
                "sections": [{"name": "Writing, all conversations together", "unit": "tokens / s", "rows": rows}],
-               "legend": {"a": "short prompts", "b": "at 14K to 18K tokens of context"},
-               "details": [["Version", "0.10.0, development build"], ["Card", "one Tesla P100-PCIE-16GB"], ["Setting", "slots = 4"],
-                           ["Context", "64K each, int8 K/V"], ["Measured", "only while all of them write"], ["Longest pause, short", "26 / 45 / 66 / 80 ms"],
-                           ["Answers", "up to 700 tokens, greedy"], ["Runs", "three each, mean"]],
-               "notes": ["Every conversation gets the same number of steps, so one whose drafts are accepted more often writes faster.",
-                         "Test machine: Core i9-7900X, 92 GB DDR4. 16 Dec 2026, stock clocks, 175 W."],
+               "legend": {"a": "short prompts", "b": "at 12K to 16K tokens of context"},
+               "details": [["Version", "0.11.0"], ["Card", "one Tesla P100-PCIE-16GB"], ["Setting", "slots = 4"],
+                           ["Context", "64K each, int8 K/V"], ["Measured", "only while all of them write"], ["Longest pause, short", "35 / 55 / 82 / 95 ms"],
+                           ["Answers", "up to 700 tokens, greedy"], ["Runs", "three each, mean"], ["Each of four, short", short[3][1]]],
+               "notes": ["Work: each conversation against its own speed alone, added up. The sums also depend on the texts: 1 and 3 are code, 2 and 4 prose.",
+                         "Test machine: Core i9-7900X, 92 GB DDR4. 21 Dec 2026, stock clocks, 175 W."],
                "link": LINK}, os.path.join(OUT, "neo-slots-writing.png"))
 
 

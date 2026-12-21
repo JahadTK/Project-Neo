@@ -39,7 +39,8 @@ other while a card is free (0.10.0). Cards can be added and taken off while the 
 conversations side by side instead of one after the other. They share its speed, and a long prompt that comes in does not stop
 the answers being written: the card moves between the two many times a second, and a setting says who goes first. An answer is the
 same, to the last bit, whatever runs next to it. Of two that write together, one gets about 70% and the other about 50% of its
-speed alone; the card as a whole does about 20% more. It suits several people on one card; coding agents gain little.
+speed alone, so together the card gets through about 20% more work (30% with four). It suits several people on one card; coding
+agents gain little.
 [Several conversations](https://github.com/JahadTK/Project-Neo/wiki/Several-Conversations)
 
 **Long conversations, and several of them.** The context can be 64K, 128K, 256K, 512K, 768K or 1M tokens (the model's own
@@ -210,12 +211,14 @@ rates. Writing and reading are measured apart: neither is in the other's figures
 
 ![Writing and prompt reading on one, two and three cards: the rate of each conversation or prompt, and the sum](docs/images/neo-unity-scaling.png)
 
-Several conversations on one card (`slots`, 0.10.0; development builds), all together, 64K context, short prompts / at 14K to 18K tokens
-of context; measured with 0.10.0, before 0.10.2's faster drafting.
+Several conversations on one card (`slots`), all together, 64K context, short prompts / at 12K to 16K tokens of context (0.11.0,
+greedy, three rounds). Each writes a different text, two of them code and two prose, and code is drafted better and written faster,
+so the sums do not grow evenly. The last line compares each conversation with its own speed alone.
 
 | conversations writing at once | 1 | 2 | 3 | 4 |
 | --- | ---: | ---: | ---: | ---: |
-| tokens per second, summed | 129 / 108 | 140 / 120 | 148 / 130 | 148 / 131 |
+| tokens per second, summed | 135 / 121 | 144 / 129 | 156 / 139 | 155 / 135 |
+| work done, one alone = 1 | 1 / 1 | 1.21 / 1.18 | 1.25 / 1.22 | 1.30 / 1.30 |
 
 0.9.0 reads prompts with new kernels that issue fewer instructions for the same arithmetic. They change no result by a
 single bit, so there was no quality to trade, and each has a switch back to 0.8.0's kernel. Writing uses none of them and is as
