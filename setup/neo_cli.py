@@ -133,8 +133,8 @@ def setup(a):
     if a.images is not None:
         c["images"] = arg("images", a.images)
     else:
-        c["images"] = "on" if ui.yes("Image input (PNG, JPEG and WebP in chat messages)? It needs the image projector, a 0.9 GB download, and "
-                                     "about 2 GB of memory; text answers are the same either way.", c["images"] == "on") else "off"
+        c["images"] = "on" if ui.yes("Image input (PNG, JPEG and WebP in chat messages)? It needs the image projector, a 0.9 GB download; "
+                                     "text answers are the same either way.", c["images"] == "on") else "off"
     was = c.pop("set")
     f = {**plan["have"], **plan["get"]}
     c["model"], c["ngram_file"] = f[v.model], f[models.NGRAM]

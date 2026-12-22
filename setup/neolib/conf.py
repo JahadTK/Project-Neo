@@ -18,7 +18,7 @@ KEYS = {  # name: (default, what)
     "model": ("", "The model file (split 1 of 2)."),
     "ngram_file": ("", "The n-gram table's file, if it is not next to the model (or in ngram/ there). It may be on another drive."),
     "ngram": ("auto", "Where the 41 GB n-gram table is read from: ram (kept in memory), drive, or auto (ram if it fits). Same answers either way."),
-    "images": ("off", "Image input: on (PNG, JPEG and WebP in chat messages; the 0.9 GB image projector, about 2 GB of memory) or off. Text answers are the same either way."),
+    "images": ("off", "Image input: on (PNG, JPEG and WebP in chat messages; the 0.9 GB image projector) or off. Text answers are the same either way."),
     "projector_file": ("", "The image projector's file, if it is not next to the model."),
     "gpus": ("0", "Which cards, by the numbers nvidia-smi shows: one (0) or as many as the computer has (0,1,2,...). They share one port and one model."),
     "load_at_start": ("on", "on: the model loads on the cards when the server starts. off: the server starts with no model (nothing on the cards) and answers requests with an error until ./neo load or the web page loads it; ./neo unload takes it off again. For a service that starts at boot and loads only when asked."),
@@ -43,11 +43,12 @@ KEYS = {  # name: (default, what)
     "alias": ("qwen4-35b-a3b", "The model name the API reports."),
     "stop_grace": ("8", "Seconds a running answer gets to finish when the server stops."),
     "ngram_warm": ("on", "With the n-gram table in memory: load it in the background at start (on), or as it is needed (off)."),
+    "image_encoder": ("card", "Where pictures are encoded: card (the one that reads the prompt: about 0.6 s a photo, no extra VRAM; its other conversations wait that long) or processor (5 to 7 s with AVX2, minutes without)."),
     "image_fetch": ("off", "Images given as http(s) addresses: on fetches them, off accepts only images sent with the request."),
     "image_max_mb": ("20", "The largest image file accepted, in MB."),
     "image_cache_mb": ("256", "Memory for recently read images, in MB, so a repeated image is not read again."),
     "image_max_tokens": ("480", "The most tokens one image becomes (64 to 768); larger images are scaled down. Fewer reads faster, more keeps detail."),
-    "image_threads": ("auto", "Processor threads for reading images: auto (one per core) or a number."),
+    "image_threads": ("auto", "Processor threads for images: auto (one per core) or a number. With image_encoder = card they only decode and resize."),
     "extra_args": ("", "More options for server/neo_server.py (see its --help)."),
 }
 RENAMED = {"gpu": "gpus", "ctx": "context", "effort": "reasoning"}  # old name: new name
@@ -167,6 +168,10 @@ def check(k, v):
         v = v.lower()
         if v not in ("auto", "512", "1024", "2048"):
             raise ValueError("batch is auto, 2048, 1024 or 512")
+    elif k == "image_encoder":
+        v = {"gpu": "card", "cpu": "processor"}.get(v.lower(), v.lower())
+        if v not in ("card", "processor"):
+            raise ValueError("image_encoder is card or processor")
     elif k == "image_threads":
         v = v.lower()
         if v != "auto" and not (v.isdigit() and 1 <= int(v) <= 256):

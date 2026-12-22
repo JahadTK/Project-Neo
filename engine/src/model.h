@@ -1,5 +1,6 @@
 // Project Neo: Qwen4-35B-A3B (qwen4exp) on one P100. Weights, state and the forward pass.
 #pragma once
+#include "vision_gpu.h"
 #include "gguf.h"
 #include "kvs.h"
 #include "matvec.h"
@@ -120,6 +121,8 @@ public:
     void logprobs(int rows, int k, TokLogprob* out, const int* chosen = nullptr);
     // constrained output: row `row` of the last sample() drawn again among the tokens of mask (host bitset); -1: none allowed
     int resample(int row, const SampleParams& sp, uint64_t seed, const uint32_t* mask);
+    // the prompt's working memory, for other work of the thread that has the card to itself: nothing in it lasts from one chunk to the next
+    void lend(VisLent out[4]);
     void reset();  // clear the sequence state
     // Snapshot of everything that cannot be rolled back to an earlier token: GDN and PLE state, the indexer's open block, the MTP
     // input row, and the last logits. K/V rows and index keys below the position stay in place. save_state returns at once

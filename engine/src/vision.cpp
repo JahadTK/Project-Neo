@@ -375,10 +375,15 @@ struct VisionEncoder::Impl {
     };
     std::vector<Blk> blk;
     std::vector<float> mm0_w, mm0_b, mm2_w, mm2_b;
+    // the same as they are in the file, for a card
+    std::vector<VisBlock> raw;
+    VisTensor raw_pw0, raw_pw1, raw_pb, raw_post_w, raw_post_b, raw_mm0_w, raw_mm0_b, raw_mm2_w, raw_mm2_b;
+    std::once_flag full;  // the blocks as fp32 (1.8 GB), made when the processor first has to compute them
 
     explicit Impl(const std::string& path) : g(new GGUF(path)) {
         GGUF& G = *g;
-        if (G.kv("general.architecture")->str != "clip") throw std::runtime_error("vision: not a clip/mmproj file");
+        const GGUFValue* arch = G.kv("general.architecture");
+        if (!arch || arch->str != "clip") throw std::runtime_error("vision: not a clip/mmproj file");
         const std::string a = "clip.vision.";
         p.image_size = (int)G.get_int(a + "image_size", 768);
         p.patch = (int)G.get_int(a + "patch_size", 16);
@@ -405,6 +410,11 @@ struct VisionEncoder::Impl {
             for (auto v : G.kv(a + "is_deepstack_layers")->as_ints())
                 if (v) throw std::runtime_error("vision: this mmproj uses deepstack, which is not implemented");
         }
+        // the encoder computes with these numbers and with the tensors' sizes that follow from them (load)
+        auto in = [](int v, int lo, int hi) { return v >= lo && v <= hi; };
+        if (!in(p.patch, 1, 256) || p.merge != 2 || !in(p.image_size, p.patch, 8192) || !in(p.n_embd, 1, 16384) || !in(p.n_head, 1, 256) ||
+            p.n_embd % p.n_head || p.n_embd / p.n_head % 4 || !in(p.n_layer, 1, 256) || !in(p.n_ff, 1, 65536) || !in(p.proj_dim, 1, 65536))
+            throw std::runtime_error("vision: this mmproj's shape is not one the encoder can run");
         load();
     }
 
@@ -444,38 +454,73 @@ struct VisionEncoder::Impl {
 
     void load() {
         GGUF& G = *g;
-        auto T = [&](const std::string& n, std::vector<float>& v) { to_f32(G.need(n), v); };
-        T("v.patch_embd.weight", patch_w);
-        if (G.tensor("v.patch_embd.weight.1")) T("v.patch_embd.weight.1", patch_w1);
-        T("v.patch_embd.bias", patch_b);
-        T("v.position_embd.weight", pos_embd);
-        T("v.post_ln.weight", post_ln_w);
-        T("v.post_ln.bias", post_ln_b);
-        T("mm.0.weight", mm0_w);
-        T("mm.0.bias", mm0_b);
-        T("mm.2.weight", mm2_w);
-        T("mm.2.bias", mm2_b);
-        blk.resize(p.n_layer);
+        auto T = [&](const std::string& n, std::vector<float>& v, size_t want) {
+            const GTensor& t = G.need(n);
+            if ((size_t)t.nelem() != want)
+                throw std::runtime_error(fmt("vision: tensor %s has %lld values, not %zu", n.c_str(), (long long)t.nelem(), want));
+            to_f32(t, v);
+        };
+        auto R = [&](const std::string& n, VisTensor& v, size_t want) {
+            const GTensor& t = G.need(n);
+            if ((size_t)t.nelem() != want)
+                throw std::runtime_error(fmt("vision: tensor %s has %lld values, not %zu", n.c_str(), (long long)t.nelem(), want));
+            if (t.type != 0 && t.type != 1 && t.type != 30)
+                throw std::runtime_error(fmt("vision: tensor %s is type %u, only F32, F16 and BF16 are supported", n.c_str(), t.type));
+            v = {t.data, (int)t.type, want};
+        };
+        const size_t E = p.n_embd, F = p.n_ff, W = 4 * E, K = (size_t)3 * p.patch * p.patch, side = p.image_size / p.patch, out = p.proj_dim;
+        R("v.patch_embd.weight", raw_pw0, E * K);
+        if (G.tensor("v.patch_embd.weight.1")) R("v.patch_embd.weight.1", raw_pw1, E * K);
+        R("v.patch_embd.bias", raw_pb, E);
+        T("v.position_embd.weight", pos_embd, side * side * E);
+        R("v.post_ln.weight", raw_post_w, E);
+        R("v.post_ln.bias", raw_post_b, E);
+        R("mm.0.weight", raw_mm0_w, W * W);
+        R("mm.0.bias", raw_mm0_b, W);
+        R("mm.2.weight", raw_mm2_w, out * W);
+        R("mm.2.bias", raw_mm2_b, out);
+        raw.resize(p.n_layer);
         for (int i = 0; i < p.n_layer; ++i) {
             const std::string b = "v.blk." + std::to_string(i) + ".";
-            Blk& B = blk[i];
-            T(b + "ln1.weight", B.ln1_w);
-            T(b + "ln1.bias", B.ln1_b);
-            T(b + "attn_qkv.weight", B.qkv_w);
-            T(b + "attn_qkv.bias", B.qkv_b);
-            T(b + "attn_out.weight", B.out_w);
-            T(b + "attn_out.bias", B.out_b);
-            T(b + "ln2.weight", B.ln2_w);
-            T(b + "ln2.bias", B.ln2_b);
-            T(b + "ffn_up.weight", B.up_w);
-            T(b + "ffn_up.bias", B.up_b);
-            T(b + "ffn_down.weight", B.down_w);
-            T(b + "ffn_down.bias", B.down_b);
+            VisBlock& B = raw[i];
+            R(b + "ln1.weight", B.ln1_w, E);
+            R(b + "ln1.bias", B.ln1_b, E);
+            R(b + "attn_qkv.weight", B.qkv_w, 3 * E * E);
+            R(b + "attn_qkv.bias", B.qkv_b, 3 * E);
+            R(b + "attn_out.weight", B.out_w, E * E);
+            R(b + "attn_out.bias", B.out_b, E);
+            R(b + "ln2.weight", B.ln2_w, E);
+            R(b + "ln2.bias", B.ln2_b, E);
+            R(b + "ffn_up.weight", B.up_w, F * E);
+            R(b + "ffn_up.bias", B.up_b, F);
+            R(b + "ffn_down.weight", B.down_w, E * F);
+            R(b + "ffn_down.bias", B.down_b, E);
         }
         if (G.tensor("v.pre_ln.weight")) {  // qwen3vl has none; the graph applies it only when present
-            T("v.pre_ln.weight", pre_ln_w);
-            T("v.pre_ln.bias", pre_ln_b);
+            T("v.pre_ln.weight", pre_ln_w, E);
+            T("v.pre_ln.bias", pre_ln_b, E);
         }
+    }
+
+    void widen() {
+        std::call_once(full, [&] {
+            auto W = [&](const VisTensor& v, std::vector<float>& o) {
+                GTensor t;
+                t.data = (const uint8_t*)v.data, t.type = (decltype(t.type))v.type;
+                t.ne[0] = (int64_t)v.n, t.ne[1] = t.ne[2] = t.ne[3] = 1;
+                to_f32(t, o);
+            };
+            W(raw_pw0, patch_w), W(raw_pb, patch_b), W(raw_post_w, post_ln_w), W(raw_post_b, post_ln_b);
+            if (raw_pw1.data) W(raw_pw1, patch_w1);
+            W(raw_mm0_w, mm0_w), W(raw_mm0_b, mm0_b), W(raw_mm2_w, mm2_w), W(raw_mm2_b, mm2_b);
+            blk.resize(raw.size());
+            for (size_t i = 0; i < raw.size(); ++i) {
+                const VisBlock& r = raw[i];
+                Blk& B = blk[i];
+                W(r.ln1_w, B.ln1_w), W(r.ln1_b, B.ln1_b), W(r.qkv_w, B.qkv_w), W(r.qkv_b, B.qkv_b), W(r.out_w, B.out_w), W(r.out_b, B.out_b);
+                W(r.ln2_w, B.ln2_w), W(r.ln2_b, B.ln2_b), W(r.up_w, B.up_w), W(r.up_b, B.up_b), W(r.down_w, B.down_w), W(r.down_b, B.down_b);
+            }
+        });
     }
 };
 
@@ -514,11 +559,11 @@ VisionEncoder::Info VisionEncoder::probe(const uint8_t* data, size_t n) const {
     return r;
 }
 
-VisionResult VisionEncoder::encode_bytes(const uint8_t* data, size_t n) const {
-    return encode_image(decode(data, n));
+VisionResult VisionEncoder::encode_bytes(const uint8_t* data, size_t n, const VisRunner* card) const {
+    return encode_image(decode(data, n), card);
 }
 
-VisionResult VisionEncoder::encode_image(const struct Image& src) const {
+VisionResult VisionEncoder::encode_image(const struct Image& src, const VisRunner* card) const {
     std::lock_guard<std::mutex> lock(im->mu);
     const VisionParams& p = im->p;
     VisionResult res;
@@ -591,23 +636,9 @@ VisionResult VisionEncoder::encode_image(const struct Image& src) const {
     static const int nthreads = std::max(1, env_int("NEO_VIS_THREADS", physical_cores()));
     const int M = res.nx * res.ny;  // output tokens after the final merge
 
-    // Patch embedding: two convs summed (mtmd-graph.cpp build_inp_temporal_merge). ggml_conv_2d's weight reshapes to
-    // [OC][IC*KH*KW], a plain [E][K] matrix against the patch vector (k = (c*16 + ky)*16 + kx): checked exactly against
-    // llama.cpp's im2col and conv outputs (tools/ref_conv_check.py).
     const int K = 3 * p.patch * p.patch;
-    std::vector<float> x((size_t)N * E);
-    matmul_mt(im->patch_w.data(), patches.data(), x.data(), E, K, N, nthreads);
-    if (!im->patch_w1.empty()) {
-        std::vector<float> x1((size_t)N * E);
-        matmul_mt(im->patch_w1.data(), patches.data(), x1.data(), E, K, N, nthreads);
-        for (size_t i = 0; i < x.size(); ++i) x[i] += x1[i];
-    }
-    for (int t = 0; t < N; ++t)
-        for (int e = 0; e < E; ++e) x[(size_t)t * E + e] += im->patch_b[e];
-    stage("patches", patches, patches.size());
-    stage("patch_bias", x, x.size());
-
     // learned 2-D position embedding, resized on the patch grid (48x48 -> px x py, bilinear, ALIGN_CORNERS)
+    std::vector<float> pos((size_t)N * E);
     {
         const int npx = p.image_size / p.patch, npy = npx;
         for (int t = 0; t < N; ++t) {
@@ -624,21 +655,10 @@ VisionResult VisionEncoder::encode_image(const struct Image& src) const {
                 const float v10 = im->pos_embd[((size_t)y1 * npx + x0) * E + e];
                 const float v11 = im->pos_embd[((size_t)y1 * npx + x1) * E + e];
                 const float top = v00 + (v01 - v00) * fx, bot = v10 + (v11 - v10) * fx;
-                x[(size_t)t * E + e] += top + (bot - top) * fy;
+                pos[(size_t)t * E + e] = top + (bot - top) * fy;
             }
         }
     }
-    stage("inp_pos_emb", x, x.size());
-    if (!im->pre_ln_w.empty()) {  // only when the file has one (this projector does not)
-        std::vector<float> y(x.size());
-        for (int t = 0; t < N; ++t)
-            layernorm(&x[(size_t)t * E], im->pre_ln_w.data(), im->pre_ln_b.data(), &y[(size_t)t * E], E, p.eps);
-        x.swap(y);
-    }
-
-    std::vector<float> h((size_t)N * E), qkv((size_t)N * 3 * E), attn((size_t)N * E), tmp((size_t)N * E);
-    std::vector<float> ff((size_t)N * p.n_ff);
-    std::vector<float> qh(have_avx2() ? (size_t)4 * N * E : 0);  // the attention's own layout, per head (AVX2 and AVX-512)
     // Vision M-RoPE (ggml_rope_multi, GGML_ROPE_TYPE_VISION, n_dims = HD/2, sections HD/4 each): pair i rotates dims
     // (i, i + HD/2) for i < HD/2, every dim of the head. Pairs below HD/4 use the patch's y, the rest its x, and the
     // frequency index restarts at HD/4. theta advances by repeated multiplication, as ggml_mrope_cache_init does.
@@ -659,6 +679,49 @@ VisionResult VisionEncoder::encode_image(const struct Image& src) const {
         }
     }
 
+    if (card && *card && im->pre_ln_w.empty() && !dump_dir && !g_ref16) {
+        VisJob jb;
+        jb.N = N, jb.E = E, jb.n_head = p.n_head, jb.n_ff = p.n_ff, jb.proj = p.proj_dim, jb.eps = p.eps;
+        jb.pos = pos.data(), jb.patches = patches.data(), jb.K = K, jb.pw0 = im->raw_pw0, jb.pw1 = im->raw_pw1, jb.pb = im->raw_pb;
+        jb.cosv = cosv.data(), jb.sinv = sinv.data();
+        jb.blk = &im->raw;
+        jb.post_w = im->raw_post_w, jb.post_b = im->raw_post_b, jb.mm0_w = im->raw_mm0_w, jb.mm0_b = im->raw_mm0_b, jb.mm2_w = im->raw_mm2_w, jb.mm2_b = im->raw_mm2_b;
+        res.embd.resize((size_t)M * p.proj_dim);
+        jb.out = res.embd.data();
+        if ((*card)(jb)) {
+            res.on_card = true;
+            res.encode_ms = (now_s() - t1) * 1e3;
+            return res;
+        }
+    }
+    im->widen();
+    // Patch embedding: two convs summed (mtmd-graph.cpp build_inp_temporal_merge). ggml_conv_2d's weight reshapes to
+    // [OC][IC*KH*KW], a plain [E][K] matrix against the patch vector (k = (c*16 + ky)*16 + kx): checked exactly against
+    // llama.cpp's im2col and conv outputs (tools/ref_conv_check.py).
+    std::vector<float> x((size_t)N * E);
+    matmul_mt(im->patch_w.data(), patches.data(), x.data(), E, K, N, nthreads);
+    if (!im->patch_w1.empty()) {
+        std::vector<float> x1((size_t)N * E);
+        matmul_mt(im->patch_w1.data(), patches.data(), x1.data(), E, K, N, nthreads);
+        for (size_t i = 0; i < x.size(); ++i) x[i] += x1[i];
+    }
+    for (int t = 0; t < N; ++t)
+        for (int e = 0; e < E; ++e) x[(size_t)t * E + e] += im->patch_b[e];
+    stage("patches", patches, patches.size());
+    stage("patch_bias", x, x.size());
+
+    for (size_t i = 0; i < x.size(); ++i) x[i] += pos[i];
+    stage("inp_pos_emb", x, x.size());
+    if (!im->pre_ln_w.empty()) {  // only when the file has one (this projector does not)
+        std::vector<float> y(x.size());
+        for (int t = 0; t < N; ++t)
+            layernorm(&x[(size_t)t * E], im->pre_ln_w.data(), im->pre_ln_b.data(), &y[(size_t)t * E], E, p.eps);
+        x.swap(y);
+    }
+
+    std::vector<float> h((size_t)N * E), qkv((size_t)N * 3 * E), attn((size_t)N * E), tmp((size_t)N * E);
+    std::vector<float> ff((size_t)N * p.n_ff);
+    std::vector<float> qh(have_avx2() ? (size_t)4 * N * E : 0);  // the attention's own layout, per head (AVX2 and AVX-512)
     // NEO_VIS_PROF=1: where the time goes (matmuls, attention, the rest), on stderr
     static const bool g_prof = getenv("NEO_VIS_PROF") != nullptr;
     double prof[2] = {0, 0};

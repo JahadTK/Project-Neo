@@ -2433,6 +2433,18 @@ void Model::logprobs(int rows, int k, TokLogprob* out, const int* chosen) {
     logprob_rows(I.logits + (size_t)I.col0 * hp.n_vocab, rows, I.last_V, I.d_tok, k, out, I.st);
 }
 
+void Model::lend(VisLent o[4]) {
+    Impl& I = *im;
+    I.use_ws(false);  // several slots: the large workspace
+    CK(cudaDeviceSynchronize());
+    const size_t T = I.max_T, HC = (size_t)hp.hc * hp.n_embd, C = 2 * hp.ssm_kh * hp.ssm_state + hp.ssm_vh * hp.ssm_state;
+    o[0] = {I.qkvz, T * (C + hp.ssm_vh * hp.ssm_state + C + 2 * hp.ssm_vh * hp.ssm_state) * 4};  // the sizes of alloc_buffers
+    o[1] = {I.qf, T * (hp.n_head * 2 * hp.head_dim + 2 * hp.n_head * hp.head_dim) * 4};
+    o[2] = {I.res, T * HC * 4};
+    o[3] = {I.xn, T * HC * 4};
+    I.rows_ok = false;
+}
+
 int Model::resample(int row, const SampleParams& sp, uint64_t seed, const uint32_t* mask) {
     Impl& I = *im;
     return sample_row_masked(I.logits + (size_t)I.col0 * hp.n_vocab, row, I.last_V, sp, seed, mask, I.d_tok, I.h_tok, I.st);

@@ -52,8 +52,9 @@ it again (105K tokens: about half a second instead of about 100 seconds), and ca
 (about 46 GB free) and is otherwise read from an SSD, at nearly the same speed and with the same answers.
 [Memory and the n-gram table](https://github.com/JahadTK/Project-Neo/wiki/Memory-and-the-n-gram-table)
 
-**Images.** PNG, JPEG and WebP images in chat messages, off by default (`./neo config images on`). The image encoder runs
-on the CPU, so every card keeps its VRAM for the text model, and an image is encoded once per conversation.
+**Images.** PNG, JPEG and WebP images in chat messages, off by default (`./neo config images on`). The card that
+reads the prompt encodes them, about 0.6 seconds for a photo, in the memory it uses for prompts, so it costs no VRAM; an image is
+encoded once per conversation.
 [Images](https://github.com/JahadTK/Project-Neo/wiki/Images)
 
 **A web page.** The server's own address in a browser shows live speed, cards, memory, drives and power, the recent
@@ -91,7 +92,7 @@ cd Project-Neo
 ```
 
 Setup asks a few questions (which cards, which model file, where the models are or should go, the context size, port,
-this computer only or the whole network, image input) and does the rest: it downloads the ready-made engine (37.5 MB), the
+this computer only or the whole network, image input) and does the rest: it downloads the ready-made engine (37.7 MB), the
 server's Python packages and the model (56.5 GB, or whatever part of it you do not have yet), checks everything, starts
 the server and tests it. No compiler and no CUDA toolkit are needed. It never uses `sudo` and installs nothing outside
 this folder, except the models if you choose another place for them. If it is interrupted, run it again and it continues.
@@ -115,7 +116,7 @@ report holds no names or paths, so you can paste it into a GitHub issue.
 | driver | NVIDIA driver 525 to 580, with the proprietary kernel module. 580 is the last branch that supports the P100; newer ones do not, and neither do the packages ending in `-open`. |
 | memory | 8 GB at least, the same for one card or three. About 46 GB free keeps the n-gram table in memory, which is fastest. |
 | drive | an SSD. A hard disk is not suitable, unless the n-gram table fits into memory. |
-| processor | any 64-bit Intel or AMD processor. Images need AVX2 to be practical: about 5 seconds for a photo, against a minute and a half or more without it. |
+| processor | any 64-bit Intel or AMD processor; nothing needs AVX2 (since 0.11.1 images are encoded on the card). |
 
 A P100 that the computer does not show at all usually needs "Above 4G Decoding" turned on in the BIOS, and its power
 cable, which is the processor (EPS) type.
@@ -162,6 +163,8 @@ it fails, the installed version stays and is started again. Models and settings 
 back to the version before. Project Neo never looks for updates by itself; "Check for updates" on the web page's Advanced tab
 asks GitHub when you click it, and shows the release notes and the command if there is a newer version.
 
+- **To 0.11.1:** nothing to do. Images are now encoded on the card; `./neo config image_encoder processor` keeps them on the processor.
+  Stored conversations are continued.
 - **To 0.11.0:** nothing to do. Conversations stored by 0.10.0 to 0.10.2 are continued.
 - **To 0.10.2:** nothing to do. Conversations stored by 0.10.0 and 0.10.1 are continued.
 - **To 0.10.1:** nothing to do. Conversations stored by 0.10.0 are continued.

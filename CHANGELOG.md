@@ -1,5 +1,14 @@
 # Changes
 
+## 0.11.1 (2026-12-22)
+
+- **Images are encoded on the card: about 0.6 seconds for a photo**, against 6 to 7 on a processor with AVX2 or AVX-512 and more than two minutes on
+  one without. It takes no VRAM: the encoder's layers pass one after the other through the memory in which prompts are read. Its weights are in
+  system memory once, whatever the number of cards, and 1.8 GB less of it than before. The card's other conversations wait that
+  long; `./neo config image_encoder processor` encodes on the processor as before.
+  `image_encoder` ("Pictures are encoded on", Advanced, Images) applies at once on the web page.
+- A projector file whose sizes do not fit together is refused with the tensor's name.
+
 ## 0.11.0 (2026-12-21)
 
 - **The server can start with no model loaded.** With `./neo config load_at_start off`, `./neo start` and the service start the

@@ -39,13 +39,13 @@ SERIES_S = 3600        # one reading a second, for the graphs
 HARDWARE = "http://127.0.0.1:18089"  # neo_hardware.py, the root helper (sudo ./neo hardware enable)
 
 # settings the page can change without a restart; every other one restarts the server
-LIVE = {"reasoning", "api_key", "alias", "loop_guard", "loop_escalate", "image_fetch", "image_max_mb", "balance", "prompt_order",
+LIVE = {"reasoning", "api_key", "alias", "loop_guard", "loop_escalate", "image_fetch", "image_max_mb", "image_encoder", "balance", "prompt_order",
         "responses_mb"}
 # settings the page offers (the rest stay with ./neo config)
 OFFERED = ("variant", "gpus", "load_at_start", "context", "ngram", "images", "reasoning", "conversations_ram", "conversations_disk",
            "conversations_folder", "slots", "balance", "prompt_order", "responses_mb", "host", "port", "api_key",
            "draft_mtp", "draft_lookup", "loop_guard", "loop_escalate", "batch", "alias", "stop_grace", "ngram_warm",
-           "image_fetch", "image_max_mb", "image_cache_mb", "image_max_tokens", "image_threads",
+           "image_encoder", "image_fetch", "image_max_mb", "image_cache_mb", "image_max_tokens", "image_threads",
            "model", "ngram_file", "projector_file", "extra_args")
 LIVE.add("service")  # ./neo service on|off: start with the computer
 LIVE.add("load_at_start")  # read at the next start only: saving it is all, nothing restarts
@@ -543,6 +543,8 @@ class Monitor:
                 self.s.set_prompt_order((conf.load(quiet=True) or {})[k])
             if ok and k == "responses_mb" and hasattr(self.s, "responses_api"):
                 self.s.responses_api.STORE.resize(float((conf.load(quiet=True) or {})[k]))
+            if ok and k == "image_encoder" and getattr(self.s, "VISION", None) is not None:
+                self.s.VISION.on_card = (conf.load(quiet=True) or {})[k] == "card"
             if ok and k in ("image_fetch", "image_max_mb") and getattr(self.s, "IMAGE_OPT", None) is not None:
                 c = conf.load(quiet=True) or {}
                 if k == "image_fetch":

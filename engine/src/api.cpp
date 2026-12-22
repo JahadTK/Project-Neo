@@ -619,18 +619,37 @@ int neo_vis_probe(void* v, const unsigned char* data, long n, int* info) {
 }
 // Encode: out gets nx*ny rows of neo_vis_dim floats (cap: floats it has room for), info as neo_vis_probe, ms = preprocess
 // and encode milliseconds. 0, or -1 (neo_vis_error).
-int neo_vis_encode(void* v, const unsigned char* data, long n, float* out, long cap, int* info, double* ms) {
+static int vis_encode(void* v, const unsigned char* data, long n, float* out, long cap, int* info, double* ms, const VisRunner* card) {
     try {
-        const VisionResult r = ((VisionEncoder*)v)->encode_bytes(data, (size_t)std::max(0L, n));
+        const VisionResult r = ((VisionEncoder*)v)->encode_bytes(data, (size_t)std::max(0L, n), card);
         if ((long)r.embd.size() > cap) throw std::runtime_error("vision: the output buffer is too small");
         memcpy(out, r.embd.data(), r.embd.size() * 4);
         info[0] = info[1] = 0, info[2] = r.width, info[3] = r.height, info[4] = r.nx, info[5] = r.ny;
         ms[0] = r.preprocess_ms, ms[1] = r.encode_ms;
-        return 0;
+        return r.on_card ? 1 : 0;
     } catch (const std::exception& e) {
         t_vis_err = e.what();
         return -1;
     }
+}
+int neo_vis_encode(void* v, const unsigned char* data, long n, float* out, long cap, int* info, double* ms) { return vis_encode(v, data, n, out, cap, info, ms, nullptr); }
+// The same on h's card, which h's thread takes to itself for it (about half a second for a photo), in the memory that reading prompts uses: from
+// the prepare callback of neo_prefill_images, where that is free. Returns 1; or 0 when the card cannot take it and the processor did it
+int neo_vis_encode_on(void* h, void* v, const unsigned char* data, long n, float* out, long cap, int* info, double* ms) {
+    auto* c = (NeoCtx*)h;
+    const VisRunner card = [c](const VisJob& j) {
+        bool done = false;
+        neo_set_device(c);
+        c->with_card([&] {
+            VisLent lent[4];
+            c->m->lend(lent);
+            if (!vision_gpu_fits(j, lent)) return;
+            vision_gpu_run(j, lent);
+            done = true;
+        });
+        return done;
+    };
+    return vis_encode(v, data, n, out, cap, info, ms, &card);
 }
 
 // the text model's width, so the caller knows how many floats a row is

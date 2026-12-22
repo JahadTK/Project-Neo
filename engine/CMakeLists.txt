@@ -51,6 +51,7 @@ set(NEO_SRC
   src/vision.cpp
   src/vision_kernels.cpp
   src/vision_kernels512.cpp
+  src/vision_gpu.cu
   src/matvec.cu
   src/ops.cu
   src/gemm.cu
@@ -190,6 +191,8 @@ target_link_libraries(test_store_sizes PRIVATE ${CMAKE_DL_LIBS})
 # The CPU vision encoder on its own: token grid, time, and a checksum to compare against llama.cpp's mtmd
 add_executable(test_vision tests/test_vision.cpp)
 target_link_libraries(test_vision PRIVATE neo)
+add_executable(test_vision_gpu tests/test_vision_gpu.cu)
+target_link_libraries(test_vision_gpu PRIVATE neo)
 
 # An image through the encoder into the text model, end to end (compared with llama.cpp's llama-mtmd-cli)
 add_executable(test_vision_text tests/test_vision_text.cpp)

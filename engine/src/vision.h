@@ -13,6 +13,8 @@
 #include <string>
 #include <vector>
 
+#include "vision_gpu.h"
+
 namespace neo {
 
 // A decoded image: 8-bit RGB, row-major. Public so the encoder can be driven without a file.
@@ -47,6 +49,7 @@ struct VisionResult {
     int width = 0, height = 0;       // the resized image the encoder saw
     std::vector<float> embd;         // [n_tokens][proj_dim], row-major
     double encode_ms = 0;            // the encoder alone
+    bool on_card = false;
     double preprocess_ms = 0;        // decode, resize, normalise
 };
 
@@ -69,7 +72,8 @@ public:
 
     // An image file (PNG, JPEG or WebP) or raw bytes, encoded. Throws on a bad image.
     VisionResult encode_file(const std::string& path) const;
-    VisionResult encode_bytes(const uint8_t* data, size_t n) const;
+    // card: where a graphics card computes the blocks (vision_gpu.h); without it, or when it declines, the processor does
+    VisionResult encode_bytes(const uint8_t* data, size_t n, const VisRunner* card = nullptr) const;
     // An already decoded image (8-bit RGB), resized and normalised as usual. Throws on a malformed one.
     VisionResult encode_rgb(const Image& img) const;
     // A uniform image of the given 0..255 value, for comparing against llama.cpp's debug tool without an image decoder.
@@ -81,7 +85,7 @@ public:
     struct Impl;
 
 private:
-    VisionResult encode_image(const struct Image& img) const;
+    VisionResult encode_image(const struct Image& img, const VisRunner* card = nullptr) const;
     std::unique_ptr<Impl> im;
 };
 

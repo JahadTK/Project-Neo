@@ -33,9 +33,10 @@ PREP_FN = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_int)
 
 
 class Vision:
-    """The encoder (one per process) and the rows of recently encoded images."""
+    """The encoder (one per process, whatever the number of cards: its weights are the file's own pages in memory) and the rows of recently
+    encoded images. on_card: the card that reads the prompt computes it, in the memory that reading prompts uses; else the processor."""
 
-    def __init__(self, lib, path, cache_mb=256):
+    def __init__(self, lib, path, cache_mb=256, on_card=True):
         L = ctypes.CDLL(lib) if isinstance(lib, str) else lib
         L.neo_vis_open.restype = ctypes.c_void_p
         L.neo_vis_open.argtypes = [ctypes.c_char_p]
@@ -46,6 +47,10 @@ class Vision:
         L.neo_vis_probe.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.POINTER(ctypes.c_int)]
         L.neo_vis_encode.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_void_p, ctypes.c_long,
                                       ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_double)]
+        self.on_card = on_card
+        self.can_card = hasattr(L, "neo_vis_encode_on")
+        if self.can_card:
+            L.neo_vis_encode_on.argtypes = [ctypes.c_void_p, *L.neo_vis_encode.argtypes]
         self.L = L
         self.v = L.neo_vis_open(path.encode())
         if not self.v:
@@ -59,7 +64,7 @@ class Vision:
         self.cache_bytes = 0
         self.cache_limit = int(cache_mb * (1 << 20))
         self.lock = threading.Lock()
-        self.stats = {"encoded": 0, "cached": 0, "encode_ms": 0.0}
+        self.stats = {"encoded": 0, "cached": 0, "encode_ms": 0.0, "on_card": 0}
 
     def probe(self, data):
         """(width, height, nx, ny) from the header, or ImageError."""
@@ -68,8 +73,8 @@ class Vision:
             raise ImageError(self.L.neo_vis_error().decode(errors="replace"))
         return info[0], info[1], info[4], info[5]
 
-    def rows(self, img):
-        """The image's rows: (ctypes float array, whether it was encoded now, milliseconds). Raises ImageError."""
+    def rows(self, img, card=None):
+        """card: the engine's handle whose prompt needs it. The image's rows: (ctypes float array, whether it was encoded now, milliseconds). Raises ImageError."""
         with self.lock:
             r = self.cache.get(img.key)
             if r is not None:
@@ -81,13 +86,18 @@ class Vision:
         info = (ctypes.c_int * 6)()
         ms = (ctypes.c_double * 2)()
         t0 = time.time()
-        if self.L.neo_vis_encode(self.v, img.data, len(img.data), out, n, info, ms) != 0:
+        if card is not None and self.on_card and self.can_card:
+            got = self.L.neo_vis_encode_on(card, self.v, img.data, len(img.data), out, n, info, ms)
+        else:
+            got = self.L.neo_vis_encode(self.v, img.data, len(img.data), out, n, info, ms)
+        if got < 0:
             raise ImageError(self.L.neo_vis_error().decode(errors="replace"))
         took = (time.time() - t0) * 1e3
         if (info[4], info[5]) != (img.nx, img.ny):  # cannot happen: probe and encode size the image the same way
             raise ImageError(f"the image encoded to {info[4]}x{info[5]} tokens, not the {img.nx}x{img.ny} expected")
         with self.lock:
             self.stats["encoded"] += 1
+            self.stats["on_card"] += got
             self.stats["encode_ms"] += took
             if n * 4 <= self.cache_limit:
                 self.cache[img.key] = out
@@ -265,8 +275,9 @@ def positions(n, found):
 class Feed:
     """The engine's side of one prefill: which images to encode, and where their rows are (neo_prefill_images)."""
 
-    def __init__(self, vision, found):
+    def __init__(self, vision, found, card=None):
         self.vision = vision
+        self.card = card  # the engine that reads the prompt
         self.found = found
         self.starts = [s for s, _ in found]
         self.rows = {}  # index into found -> ctypes rows
@@ -287,7 +298,7 @@ class Feed:
                 if self.stop():
                     return 1
                 try:
-                    r, enc, ms = self.vision.rows(img)
+                    r, enc, ms = self.vision.rows(img, self.card)
                 except ImageError as e:
                     raise ImageError(f"image {k + 1} of the prompt: {e}") from None
                 self.rows[k] = r

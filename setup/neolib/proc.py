@@ -168,6 +168,7 @@ def command(c, e):
         cmd += ["--no-key-on-network"]
     if c["images"] == "on":  # off: nothing of the encoder loads
         cmd += ["--mmproj", models.projector(c), "--image-max-mb", c["image_max_mb"], "--image-cache-mb", c["image_cache_mb"]]
+        cmd += ["--image-encoder", c["image_encoder"]]
         cmd += ["--image-fetch"] * (c["image_fetch"] == "on")
     env = dict(os.environ)
     env.pop("PYTHONPATH", None)

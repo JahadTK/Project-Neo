@@ -25,7 +25,7 @@ NGRAM_REV = "5ad37d0645bfce69cab202c1077fad1243e25bed"
 PROJECTOR = "mmproj-Qwen4-35B-A3B-BF16.gguf"
 PROJECTOR_SIZE = 902822048
 PROJECTOR_SHA = "93d26db1c905ea7fe0635cd85ff7622c477b94dc5d6fbe3f9926a14ad123d69a"
-PROJECTOR_RAM = 2e9  # bytes of memory the loaded encoder takes (its weights widened to fp32)
+PROJECTOR_RAM = 1e9  # bytes of memory the image encoder takes: its file; on the processor 1.8 GB more, its weights widened to fp32
 
 
 class Variant:
@@ -182,7 +182,7 @@ def table_place(c, available=None):
     """('ram' or 'drive', why) for the setting ngram = auto, ram or drive."""
     if available is None:
         available = S.ram()[1]
-    fits = available >= TABLE + SPARE + (PROJECTOR_RAM if c.get("images") == "on" else 0)
+    fits = available >= TABLE + SPARE + ((PROJECTOR_RAM + (1.8e9 if c.get("image_encoder") == "processor" else 0)) if c.get("images") == "on" else 0)
     if c["ngram"] == "auto":
         return ("ram", f"it fits: {mem(available)} of memory are free") if fits else (
             "drive", f"{mem(available)} of memory are free, and keeping it there needs about {mem(TABLE + SPARE)}")
@@ -216,11 +216,11 @@ def projector(c):
 def images_line(c):
     """Image input in a few words, for status and doctor."""
     if c.get("images") != "on":
-        return "off (./neo config images on: 0.9 GB download, about 2 GB of memory)"
+        return "off (./neo config images on: a 0.9 GB download)"
     p = projector(c)
     if not p:
         return "on, but the image projector is missing (./neo config images on gets it)"
-    return f"on, PNG, JPEG and WebP ({conf.tilde(p)}" + ("" if verified(p, PROJECTOR) else ", contents not checked yet") + ")"
+    return f"on, PNG, JPEG and WebP, encoded on the {c.get('image_encoder') or 'card'} ({conf.tilde(p)}" + ("" if verified(p, PROJECTOR) else ", contents not checked yet") + ")"
 
 
 def images_on(c, check=True, scripted=False):

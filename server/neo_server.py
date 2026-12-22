@@ -586,7 +586,7 @@ def generate(prompt_ids, p, on_text=None, client=None, worker=None):
             client.progress = p["_progress"](t0, ENGINE)
         feed, img_in = None, None
         if found:
-            feed = images.Feed(VISION, found)
+            feed = images.Feed(VISION, found, ENGINE.h)
             feed.stop = STOPPING.is_set
             img_in = (pos4, feed)
         first, computed = ENGINE.prefill(prompt_ids, temp, top_k, top_p, min_p, seed, img_in)
@@ -1885,6 +1885,9 @@ def main(gpus=None, load=True):
                     help="fetch http(s) image URLs (env NEO_IMAGE_FETCH=1); without it only base64 data URLs are read")
     ap.add_argument("--image-max-mb", type=float, default=float(os.environ.get("NEO_IMAGE_MAX_MB") or 20),
                     help="the largest image file accepted, in MB (default 20)")
+    ap.add_argument("--image-encoder", choices=["card", "processor"], default="card",
+                    help="where images are encoded: on the card that reads the prompt (about 0.6 s a photo, in memory it has anyway), or on the "
+                    "processor (5 to 7 s with AVX2, minutes without)")
     ap.add_argument("--image-cache-mb", type=float, default=float(os.environ.get("NEO_IMAGE_CACHE_MB") or 256),
                     help="system memory for the rows of recently encoded images (default 256 MB)")
     ap.add_argument("--responses-mb", type=float, default=responses_api.STORE_MB,
@@ -1926,10 +1929,10 @@ def main(gpus=None, load=True):
         if IMAGE_PAD is None:
             sys.exit("neo: cannot start: the model has no <|image_pad|> token, so it takes no images (drop --mmproj)")
         try:
-            VISION = images.Vision(ARGS.lib, ARGS.mmproj, ARGS.image_cache_mb)
+            VISION = images.Vision(ARGS.lib, ARGS.mmproj, ARGS.image_cache_mb, ARGS.image_encoder == "card")
         except (OSError, AttributeError) as e:
             sys.exit(f"neo: cannot start: {e}")
-        print(f"neo: image input on ({os.path.basename(ARGS.mmproj)}, at most {VISION.max_tokens} tokens an image"
+        print(f"neo: image input on ({os.path.basename(ARGS.mmproj)}, at most {VISION.max_tokens} tokens an image, encoded on the {'card' if VISION.on_card and VISION.can_card else 'processor'}"
               f"{', http(s) URLs fetched' if ARGS.image_fetch else ''})", file=sys.stderr, flush=True)
     if not load:  # nothing on any card: the store is memory only (pages.cpp), and cards come with add_card
         store = make_store([], ARGS)

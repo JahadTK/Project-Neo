@@ -33,6 +33,7 @@ const OPTS = {
   ngram: [["auto", "automatic"], ["ram", "in memory"], ["drive", "from the drive"]],
   reasoning: [["off", "off"], ["low", "low"], ["high", "high"], ["xhigh", "extra high"]],
   loop_guard: [["off", "off"], ["report", "report only"], ["nudge", "nudge"], ["end_reasoning", "end the reasoning"], ["stop", "stop the answer"]],
+  image_encoder: [["card", "the card"], ["processor", "the processor"]],
   slots: [["1", "1: the others wait"], ["2", "2"], ["3", "3"], ["4", "4"]],
   balance: [["writing", "writing first"], ["balanced", "balanced"], ["reading", "reading first"]],
   prompt_order: [["shortest", "shortest first"], ["turns", "take turns"], ["order", "in order"]],
@@ -52,7 +53,7 @@ const LABEL = {variant: "Model file", gpus: "Cards", load_at_start: "Load the mo
                draft_mtp: "MTP drafting", draft_lookup: "N-gram drafting", loop_guard: "Loop guard", loop_escalate: "End a loop after",
                batch: "Prompt tokens per step", alias: "Model name for apps", stop_grace: "Time to finish at a stop", ngram_warm: "Load the n-gram table at start",
                image_fetch: "Fetch images from addresses", image_max_mb: "Largest image file", image_cache_mb: "Memory for recent images",
-               image_max_tokens: "Most tokens per image", image_threads: "Threads for images",
+               image_max_tokens: "Most tokens per image", image_threads: "Threads for images", image_encoder: "Pictures are encoded on",
                model: "Where the model is", ngram_file: "Where the n-gram table is", projector_file: "Where the image projector is", extra_args: "Extra server options"};
 const UNIT = {loop_escalate: "tokens", stop_grace: "s", image_max_mb: "MB", image_cache_mb: "MB", image_max_tokens: "tokens", responses_mb: "MB", conversations_ram: "GB", conversations_disk: "GB"};
 const TIP = {
@@ -85,7 +86,8 @@ const TIP = {
   image_max_mb: "Image files larger than this are refused.",
   image_cache_mb: "Keeps recently read images, so the same picture in a new conversation is not read again.",
   image_max_tokens: "Larger images are scaled down to this many tokens. Fewer reads faster; more keeps more detail.",
-  image_threads: "How many processor threads read images. Automatic uses one per core.",
+  image_threads: "How many processor threads work on images. Automatic uses one per core.",
+  image_encoder: "Where pictures are encoded. On the card a photo takes about 0.6 seconds, in memory the card has anyway; its other conversations wait that long. On the processor it takes 5 to 7 seconds with AVX2 and minutes without, and other conversations go on.",
   model: "Where the model file is. Changing it here does not move the file.",
   ngram_file: "Where the n-gram table is, if it is not next to the model.",
   projector_file: "Where the image projector is, if it is not next to the model.",
@@ -97,7 +99,7 @@ const GROUPS = [["Model and engine", ["variant", "gpus", "load_at_start", "conte
                 ["Access", ["host", "port", "api_key", "service"]]];
 const MORE = [["Drafting and loops", ["draft_mtp", "draft_lookup", "loop_guard", "loop_escalate"]],
               ["Prompts and the server", ["batch", "alias", "stop_grace", "ngram_warm"]],
-              ["Images", ["image_fetch", "image_max_mb", "image_cache_mb", "image_max_tokens", "image_threads"]],
+              ["Images", ["image_encoder", "image_fetch", "image_max_mb", "image_cache_mb", "image_max_tokens", "image_threads"]],
               ["Files", ["model", "ngram_file", "projector_file", "extra_args"]]];
 
 async function loadAdvanced() {
