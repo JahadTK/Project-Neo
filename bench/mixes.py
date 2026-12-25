@@ -62,6 +62,7 @@ class Req(threading.Thread):
         self.parts, self.at, self.prog = [], [], []
         self.final = self.error = self.sock = None
         self.t0 = self.t1 = None
+        self.total = 0
 
     def run(self):
         try:
@@ -82,6 +83,7 @@ class Req(threading.Thread):
                     raise RuntimeError(str(d["error"]))
                 if d.get("prompt_progress"):
                     self.prog.append((now, d["prompt_progress"]["processed"]))
+                    self.total = d["prompt_progress"].get("total") or 0
                 if d.get("timings"):
                     self.final = d
                 for ch in d.get("choices") or []:
@@ -233,7 +235,9 @@ def case_mix(a, C):
         x = rs[0].final["timings"]
         print(f"1 reads alone: {x['prompt_per_second']:.0f} tok/s ({x['prompt_n']} tokens in {x['prompt_ms'] / 1e3:.1f} s)", flush=True)
         return {"readers": 1, "writers": 0, "read_total": x["prompt_per_second"], "prompt_n": x["prompt_n"], "read_tok_s": [x["prompt_per_second"]]}
-    # the window: from the moment every reader has read a part, to the first reader's end or --window seconds
+    if a.readers > 1:
+        return several(a, C, ps, at, ws, rs, t0)
+    # the window: from the moment the reader has read a part, to its end or --window seconds
     while any(not [1 for _, n in r.prog if n > 0] for r in rs) and time.time() - t0 < 600:
         time.sleep(0.05)
     lo = time.time()
@@ -261,6 +265,37 @@ def case_mix(a, C):
              + ", ".join(show(w and w["pause_median_ms"], "{:.0f}") for w in ww) + " ms, longest " + show(max([w["pause_longest_ms"] for w in ww if w] or [0]), "{:.0f}")
              + f" ms (writers at {at} + {[w and w['from_token'] for w in ww]} tokens)" if ws else "")
           + (" A WRITER ENDED" if ended else "") + (f" ERRORS {out['errors']}" if out["errors"] else ""), flush=True)
+    return out
+
+
+def several(a, C, ps, at, ws, rs, t0):
+    """Several prompts: the server may read them one after the other (prompt_order), so what counts is all that is read together, from the first
+    part that is read to --window seconds later, or until all are read or a writer ends."""
+    while not any(n > 0 for r in rs for _, n in r.prog) and time.time() - t0 < 600:
+        time.sleep(0.05)
+    lo = time.time()
+    while time.time() - lo < a.window and not all(r.at or not r.is_alive() for r in rs) and all(w.is_alive() for w in ws):
+        time.sleep(0.05)
+    hi = max((r.at[0] for r in rs), default=time.time()) if all(r.at for r in rs) else time.time()
+    ended = not all(w.is_alive() for w in ws)
+    for x in rs + ws:
+        x.drop()
+    for x in rs + ws:
+        x.join(60)
+    ev = []  # (when, tokens that one prompt went on by)
+    for r in rs:
+        v, was = sorted(set(r.prog + ([(r.at[0], r.total)] if r.at and r.total else []))), 0
+        for t, n in v:
+            if n > was:
+                ev.append((t, n - was))
+                was = n
+    ev = sorted(x for x in ev if x[0] <= hi)
+    total = sum(n for _, n in ev[1:]) / (ev[-1][0] - ev[0][0]) if len(ev) > 1 else 0
+    ww = [C.writer(w, lo, hi) for w in ws]
+    out = {"readers": a.readers, "writers": a.writers, "size": a.size, "depth": at, "window_s": hi - lo, "read_total": total, "write": ww,
+           "write_total": sum(w["tok_s"] for w in ww if w), "a_writer_ended": ended, "errors": [x.error for x in rs + ws if x.error]}
+    print(f"{a.readers} read + {a.writers} write, {hi - lo:.0f} s: read {total:.0f} tok/s together" + ("; write " + ", ".join(show(w and w["tok_s"]) for w in ww)
+          + f" = {out['write_total']:.1f} tok/s" if ws else "") + (" A WRITER ENDED" if ended else "") + (f" ERRORS {out['errors']}" if out["errors"] else ""), flush=True)
     return out
 
 

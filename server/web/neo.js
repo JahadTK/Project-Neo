@@ -138,12 +138,12 @@ function render(d) {
   const s = d.server;
   const slots = d.cards.flatMap((c) => c.slots);  // conversations, not cards: a card may serve several
   const writing = slots.filter((x) => x.phase === "writing").length, reading = slots.filter((x) => x.phase === "reading").length;
-  const state = d.empty ? `<span class="dot off"></span>no model loaded: Load it on a card below` :
+  const state = d.empty ? `<span class="dot off"></span>no model loaded${d.idle_off ? ` (taken off after ${+(+d.idle_off.minutes).toFixed(2)} min without requests)` : ""}: ${/^(off|paused|undefined)$/.test(String(d.load_on_request)) ? "load one below" + (d.load_on_request === "paused" ? " (unloaded by hand, so requests do not load it: After unloading by hand on the Advanced tab changes that)" : "") : `the next request loads it on ${d.load_on_request === "first" ? "the first free card" : `card ${esc(d.load_on_request)}`}`}` :
     !d.ready ? `<span class="dot off"></span>loading the model` :
     d.restarting ? `<span class="dot read"></span>restarting` :
     writing || reading ? `<span class="dot on"></span>${writing} writing${reading ? ` · ${reading} reading` : ""}${d.queue.length ? ` · ${d.queue.length} queued` : ""}` :
     `<span class="dot"></span>idle`;
-  $("status-line").innerHTML = `${esc(s.version)} · ${s.variant === "swift" ? "Swift" : "ISTA"} · ${ktok(s.context)} · up ${secs(d.up)} · ${state}`;
+  $("status-line").innerHTML = `${esc(s.version)} · ${(d.library || []).filter((m) => m.state === "ready" || m.state === "loading").map((m) => `${esc(m.quant)} ${ktok(m.context)}${m.state === "ready" ? "" : " (loading)"}`).join(" + ") || "no model"} · up ${secs(d.up)} · ${state}`;
   if (window.onStats) window.onStats(d);
 
   const gone = JSON.parse(localStorage.getItem("neo.hidden") || "[]");
@@ -152,10 +152,17 @@ function render(d) {
       <button class="x" data-hide="${esc(w.id)}" aria-label="Hide">×</button></span></div>`).join("");
   const t = d.totals;
   $("t-writing").innerHTML = `${fmt(t.writing)} <span class="unit">tok/s</span>`;
-  $("t-writing-sub").textContent = !d.cards.length ? "no card has the model yet" : slots.length > d.cards.length ? `${writing} conversation${writing === 1 ? "" : "s"} on ${d.cards.filter((c) => c.rate).length} of ${d.cards.length} card${d.cards.length > 1 ? "s" : ""}`
+  $("t-writing-sub").textContent = !d.cards.length ? "no model is loaded" : slots.length > d.cards.length ? `${writing} conversation${writing === 1 ? "" : "s"} on ${d.cards.filter((c) => c.rate).length} of ${d.cards.length} card${d.cards.length > 1 ? "s" : ""}`
     : `${writing} of ${d.cards.length} card${d.cards.length > 1 ? "s" : ""} writing`;
   $("t-reading").innerHTML = t.reading == null ? `– <span class="unit">tok/s</span>` : `${fmt(t.reading)} <span class="unit">tok/s</span>`;
   $("t-reading-sub").textContent = t.reading == null ? "no prompt read in the last minute" : "over the last minute";
+  for (const [id, r, c] of [["t-writing-top", (d.records || {}).write, "w"], ["t-reading-top", (d.records || {}).read, "r"]]) {
+    $(id).hidden = !r;
+    if (r) {
+      $(id).innerHTML = `<span>highest</span><b class="${c}">${fmt(r.rate)}</b>`;
+      $(id).title = `Highest recorded: ${fmt(r.rate, 1)} tokens a second together, ${new Date(r.time * 1000).toLocaleString([], {dateStyle: "medium", timeStyle: "short"})}`;
+    }
+  }
   $("t-draft").innerHTML = t.draft == null ? "–" : `${fmt(100 * t.draft)}<span class="unit">%</span>`;
   $("t-draft-sub").textContent = t.drafted ? `${fmt(t.drafted)} drafted tokens, ${$("tl-window").selectedOptions[0].text}` : "nothing drafted yet";
   const p = t.parked_ram, st = t.stored;
@@ -197,7 +204,7 @@ function renderPower(d) {
   const p = (d.series.length && d.series[d.series.length - 1].power) || null, e = d.energy;
   if (!p) { $("s-pow").innerHTML = "–"; return; }
   const total = p.cards + (p.cpu || 0);
-  const limit = d.cards.concat(d.other_cards || []).reduce((a, c) => a + ((c.hw && c.hw.power_limit) || 0), 0);
+  const limit = d.cards.concat(d.other_cards || []).reduce((a, c) => a + ((c.hw && c.hw.power_limit) || 0) + ((c.hw2 && c.hw2.power_limit) || 0), 0);
   $("s-pow").innerHTML = `${fmt(total)} <span class="unit">W</span> <span class="unit">· cards ${fmt(p.cards)} W${p.cpu != null ? ` · processor ${fmt(p.cpu)} W` : ""}</span>`;
   $("s-pow-bar").style.width = `${pct(p.cards, limit)}%`;
   $("s-pow-sub").textContent = e && e.tok_per_wh ? `${fmt(e.tok_per_wh)} tokens per Wh over the last minute` : "tokens per Wh: nothing written in the last minute";
@@ -244,106 +251,10 @@ function renderSlot(el, x, c, d) {
   b.textContent = p ? (x.read_rate ? `${secs((p[1] - p[0]) / x.read_rate)} left` : "") : w ? `${fmt(x.written)} new` : x.last_end ? `${secs(d.now - x.last_end)} ago` : "";
 }
 
-function renderCards(d) {
-  // every card in nvidia-smi's order: Neo's cards solid, the others dashed (the user's choice: number order)
-  const host = $("cards");
-  const others = d.other_cards || [];
-  const all = d.cards.map((c) => ({...c, neo: true})).concat(others.map((c) => ({...c, neo: false}))).sort((a, b) => a.gpu - b.gpu);
-  const unloadable = d.cards.length > 1 || !!d.can_empty;  // (the last card only when the server may run with none, as the popup's button)
-  const shape = all.map((c) => `${c.gpu}${c.neo ? `n${c.slots.length}` : c.loadable ? "+" : ""}`).join(",") + (unloadable ? "u" : "");
-  if (host.dataset.shape !== shape) {
-    host.dataset.shape = shape;
-    host.classList.toggle("compact", all.length > 4);
-    host.innerHTML = all.map((c) => c.neo ? `<div class="box click gpu" tabindex="0" data-pop="gpu" data-gpu="${c.gpu}">
-      <h3 class="card-h"></h3><div class="big card-rate"></div><div class="muted card-what"></div>
-      <div class="slots n${c.slots.length}">${c.slots.map((x, i) => `<div class="slot" data-slot="${i}">
-        <div class="slot-h"><span class="slot-dot"></span><span>${c.slots.length > 1 ? i + 1 : "conversation"}</span><span class="slot-c"></span></div>
-        <div class="slot-n"><div><b class="w"></b><small></small></div><div><b class="r"></b><small></small></div></div>
-        ${svgSpark("slot-g")}<div class="bar"><i></i></div><div class="slot-t"><span></span><span class="wide"></span></div></div>`).join("")}</div>
-      <div class="muted card-hw"></div>${unloadable ? `<div class="card-act"><button class="btn card-btn" data-unload="${c.gpu}" data-ask="1">Unload the model</button></div>` : ""}</div>`
-      : `<div class="box other gpu" data-gpu="${c.gpu}"><h3 class="card-h">Card ${c.gpu}${c.hw.pcie_width ? ` · x${c.hw.pcie_width}` : ""}</h3>
-        <div class="mid muted">${c.loadable ? "free" : c.p100 ? "in use by another program" : "not used by Neo"}</div>
-        <div class="muted small">${esc(c.hw.name || "")}${c.p100 ? "" : " · Neo runs on Tesla P100s"}</div>
-        <div class="slots n1"><div class="slot idle"><div class="slot-h"><span class="slot-dot" style="background:var(--parked)"></span><span>the card itself</span><span class="slot-c card-temp"></span></div>
-          <div class="slot-n"><div><b class="o-load"></b><small>load</small></div><div><b class="o-power"></b><small>power</small></div></div>
-          ${svgSpark("slot-g")}<div class="bar"><i style="background:var(--parked)"></i></div><div class="slot-t"><span></span><span></span></div></div></div>
-        ${c.loadable ? `<button class="btn primary" data-load="${c.gpu}">Load the model here</button>` : `<div class="muted small o-note">${c.p100 ? "Neo can use it once the other program has left it" : ""}</div>`}</div>`).join("");
-    // up to four in a row, then rows of three or four; a first row with fewer is stretched to the full width (12 grid columns)
-    const n = all.length, per = n <= 4 ? n : n <= 6 || n === 9 ? 3 : 4, rest = n % per || per;
-    [...host.children].forEach((el, i) => el.style.setProperty("--span", 12 / (i < rest ? rest : per)));
-    if (asking != null) { const g = asking; asking = null; if (unloadable && d.cards.some((c) => c.gpu === g)) openAsk(g); }  // (the tiles were drawn again)
-  }
-  for (const c of all) {
-    const el = host.querySelector(`[data-gpu="${c.gpu}"]`), g = c.hw || {};
-    if (!el) continue;
-    const change = (d.card_changes || []).find((x) => x.gpu === c.gpu);
-    if (change) {
-      const st = el.querySelector(".mid");
-      if (st) st.innerHTML = change.state === "loading" ? `<span class="r">loading the model… ${fmt(100 * (change.progress || 0))}%</span>`
-        : change.state === "removing" ? `<span class="r">taking the model off…</span>` : `<span class="bad">failed: ${esc(change.error || "")}</span>`;
-      const btn = el.querySelector("[data-load]");
-      if (btn) btn.hidden = change.state !== "failed";
-      const note = el.querySelector(".o-note");
-      if (note) note.textContent = "";
-    }
-    if (!c.neo) {
-      el.querySelector(".card-temp").textContent = g.temp == null ? "" : `${fmt(g.temp)} °C`;
-      el.querySelector(".o-load").textContent = g.util == null ? "–" : `${fmt(g.util)}%`;
-      el.querySelector(".o-power").textContent = g.power == null ? "–" : `${fmt(g.power)} W`;
-      spark(el.querySelector(".slot-g"), [{values: d.series.map((p) => (p.gpus || {})[c.gpu] || 0), colour: "var(--grey)"}], 100);
-      el.querySelector(".bar > i").style.width = `${pct(g.mem_used, g.mem_total)}%`;
-      const [m, k] = el.querySelectorAll(".slot-t > span");
-      m.textContent = `VRAM ${gb(g.mem_used)} / ${gb(g.mem_total)} GB`;
-      k.textContent = g.sm_clock ? `${fmt(g.sm_clock)} MHz` : "";
-      continue;
-    }
-    el.querySelector(".card-h").textContent = `Card ${c.gpu}` + (g.pcie_width ? ` · x${g.pcie_width}` : "");
-    const run = c.slots.filter((x) => x.phase !== "idle"), many = c.slots.length > 1;
-    const nw = run.filter((x) => x.phase === "writing").length, nr = run.length - nw, free = c.slots.length - run.length;
-    el.querySelector(".card-rate").innerHTML = !run.length ? "idle" :
-      (nw ? `<span class="w">${fmt(c.rate)}</span> <span class="unit">tok/s writing</span> ` : "") +
-      (nr ? `<span class="r">${c.read_rate ? fmt(c.read_rate) : "–"}</span> <span class="unit">${nw ? "" : "tok/s "}reading</span>` : "");
-    el.querySelector(".card-what").textContent = many ? [nw ? `${nw} writing` : "", nr ? `${nr} reading` : "", free ? `${free} free` : "",
-      BALANCE_NAME[d.server.balance], ORDER_NAME[d.server.prompt_order]].filter(Boolean).join(" · ")
-      : run.length ? `${c.phase} conversation ${c.conv}` : c.last_conv ? `last: conversation ${c.last_conv}, ${secs(d.now - c.last_end)} ago` : "nothing yet";
-    c.slots.forEach((x, i) => renderSlot(el.querySelector(`[data-slot="${i}"]`), x, c, d));
-    el.querySelector(".card-hw").textContent = `VRAM ${gb(g.mem_used)} / ${gb(g.mem_total)} GB · ${fmt(g.temp)} °C · ${fmt(g.power)} W · parked here ${c.parked_here}`;
-    const ub = el.querySelector(".card-act");
-    if (ub) ub.hidden = !!(change && change.state === "removing");
-    if (asking === c.gpu && change && change.state === "removing") closeAsk();
-    if (change && change.state === "removing") el.querySelector(".card-what").innerHTML = `<span class="r">taking the model off: its conversations move to the other cards…</span>`;
-  }
-}
-
-// "Unload the model" asks on the card itself: the question over the card, Unload and Cancel side by side where its button is
-let asking = null;
-function openAsk(gpu) {
-  closeAsk();
-  const el = $("cards").querySelector(`.gpu[data-gpu="${gpu}"]:not(.other)`);
-  if (!el || !last) return;
-  asking = gpu;
-  const rest = last.cards.length > 1;
-  el.classList.add("asking");
-  el.insertAdjacentHTML("beforeend", `<div class="card-ask" role="alertdialog" aria-labelledby="ask-q-${gpu}" aria-describedby="ask-d-${gpu}">
-    <div class="card-ask-q"><h3 id="ask-q-${gpu}">Unload the model from card ${gpu}?</h3>
-      <p class="muted" id="ask-d-${gpu}">An answer being written there is finished first. ${rest ? "Its conversations move to the other cards."
-        : `With no card left, requests get an error until you load the model again. ${last.totals.stored
-          ? "Conversations of 2,048 tokens or more are stored on the drive and continue then." : "Its conversations are not kept: they are read again when they come back."}`}</p></div>
-    <div class="card-ask-btns"><button class="btn danger" data-unload="${gpu}">Unload</button><button class="btn" data-ask-cancel>Cancel</button></div></div>`);
-  el.querySelector("[data-ask-cancel]").focus();
-}
-function closeAsk() {
-  asking = null;
-  for (const el of document.querySelectorAll(".card-ask")) {
-    el.parentElement.classList.remove("asking");
-    el.remove();
-  }
-}
-
 function renderRequests(table, rows) {
   table.innerHTML = `<tr><th>time</th><th>conv.</th><th>card</th><th class="num">prompt</th><th class="num">read</th><th class="num">reading</th>
     <th class="num">written</th><th class="num">writing</th><th class="num">images</th><th>result</th></tr>` +
-    (rows.length ? rows.map((r) => `<tr class="req" data-req="${r.id}" tabindex="0"><td>${clock(r.time)}</td><td>${esc(r.conv)}</td><td>${r.card ?? "–"}</td><td class="num">${fmt(r.prompt)}</td>
+    (rows.length ? rows.map((r) => `<tr class="req" data-req="${r.id}" tabindex="0"><td>${clock(r.time)}</td><td>${esc(r.conv)}</td><td>${r.card == null ? "–" : last ? placeOf(last, r.card, r.model) : r.card}${r.model && last && modelOf(last, r.model) ? ` · ${esc(modelOf(last, r.model).quant)}` : ""}</td><td class="num">${fmt(r.prompt)}</td>
       <td class="num">${r.phase === "queued" ? "–" : fmt(r.read)}</td><td class="num r">${r.read_rate ? `${fmt(r.read_rate)} tok/s` : r.read_s != null ? secs(r.read_s) : "–"}</td>
       <td class="num">${fmt(r.written)}</td><td class="num w">${r.write_rate ? `${fmt(r.write_rate)} tok/s` : "–"}</td>
       <td class="num">${r.images ? `${r.images}${r.images_encoded ? ` · ${secs(r.encode_ms / 1000)}` : " · reused"}` : "–"}</td>
@@ -351,25 +262,6 @@ function renderRequests(table, rows) {
       : `<tr><td colspan="10" class="muted">No requests yet.</td></tr>`);
 }
 
-document.addEventListener("click", (e) => {
-  if (e.target.closest && e.target.closest("[data-ask-cancel]")) return closeAsk();
-  const b = e.target.closest && e.target.closest("[data-load],[data-unload]");
-  if (!b || !last) return;
-  if (b.dataset.ask) return openAsk(+b.dataset.unload);
-  if (b.closest(".card-ask")) closeAsk();
-  if (last.live_cards) {  // the server changes its cards while it runs: no restart
-    const load = b.dataset.load != null, gpu = +(load ? b.dataset.load : b.dataset.unload);
-    b.disabled = true;
-    api("/neo/cards", {action: load ? "load" : "unload", gpu}).then(() => { if (!load) closePop(); tick(); })
-      .catch((err) => { b.disabled = false; if (err.message !== "key") alert(err.message); });
-    return;
-  }
-  if (!window.applyChanges) return;
-  const now = last.cards.map((c) => c.gpu);
-  const next = b.dataset.load != null ? [...now, +b.dataset.load] : now.filter((g) => g !== +b.dataset.unload);
-  window.applyChanges({gpus: next.sort((x, y) => x - y).join(",")}, b.dataset.load != null
-    ? `Loading the model on card ${b.dataset.load}` : `Taking the model off card ${b.dataset.unload}`);
-});
 
 // ---------------------------------------------------------------- the timeline
 const TL_COL = {encode: "var(--encode)", read: "var(--peri)", write: "var(--orchid)"};
@@ -383,10 +275,11 @@ function renderTimeline(d) {
   svg.style.height = `${H}px`;
   const x = (t) => L + (W - L - 6) * (t - t0) / span;
   let out = "";
+  const place = (g) => { const m = (d.library || []).find((x) => x.cards && x.cards.split(/[+,]/).includes(String(g))); return m ? placeOf(d, g, m.key) : g; };
   rows.forEach((row, i) => {
     const y = i * RH + 4;
     out += `<rect x="${L}" y="${y}" width="${W - L - 6}" height="18" rx="3" fill="var(--stripe-b)"/>`;
-    out += `<text x="0" y="${y + 13}" fill="var(--grey)" font-size="13">card ${row.gpu}</text>`;
+    out += `<text x="0" y="${y + 13}" fill="var(--grey)" font-size="13">card ${place(row.gpu)}</text>`;
     for (const [kind, a, b, conv] of row.segments) {
       const x0 = x(a), w = Math.max(3, x(b) - x0);
       out += `<rect x="${x0.toFixed(1)}" y="${y}" width="${w.toFixed(1)}" height="18" rx="3" fill="${TL_COL[kind]}" data-tip="${esc(`card ${row.gpu}: ${TL_NAME[kind]} for ${secs(b - a)}, conversation ${conv}, ${clock(a)}–${clock(b)}`)}"/>`;
@@ -408,7 +301,7 @@ $("tl-window").addEventListener("change", tick);
 const POP_TITLE = {cpu: "Processor", ram: "Memory", drives: "Drives", gpu: "Cards", power: "Power", requests: "The last 100 requests", request: "Request"};
 document.addEventListener("click", (e) => {
   const tr = e.target.closest && e.target.closest("tr[data-req]");
-  if (tr) openPop("request", +tr.dataset.req);
+  if (tr) openPop("request", isNaN(tr.dataset.req) ? tr.dataset.req : +tr.dataset.req);
 });
 function openPop(kind, arg) {
   popKind = kind; popArg = arg;
@@ -492,14 +385,18 @@ function renderPop() {
       <dt>Dropped for space, refused, damaged</dt><dd>${fmt(s.evictions)}, ${fmt(s.refused)}, ${fmt(s.damaged)}</dd><dt>Last write, last read</dt><dd>${fmt(s.last_write_ms)} ms, ${fmt(s.last_read_ms)} ms</dd></dl>`; })()
       : `<p class="muted small">Storing conversations on the drive is off (Advanced: "Parked on the drive").</p>`);
   } else if (popKind === "gpu") {
-    const cards = popArg == null ? d.cards : d.cards.filter((c) => c.gpu === popArg).concat(d.cards.filter((c) => c.gpu !== popArg));
+    // each card by itself; of two that serve a model together the figures of the model stand with both
+    const each = d.cards.flatMap((c) => c.second != null ? [c, {...c, gpu: c.second, hw: c.hw2, first: c.gpu}] : [c]).concat((d.other_cards || []).map((c) => ({...c, none: true, slots: []})));
+    const cards = popArg == null ? each : each.filter((c) => c.gpu === popArg).concat(each.filter((c) => c.gpu !== popArg));
     body.innerHTML = cards.map((c) => {
       const g = c.hw || {};
-      return `<div class="box" style="margin-bottom:10px"><h3>Card ${c.gpu} · ${esc(g.name || "")}</h3>
-        <dl class="kv"><dt>Now</dt><dd>${c.rate ? `<span class="w">writing ${fmt(c.rate)} tok/s</span>` : ""}${c.rate && c.read_rate ? ", " : ""}${c.read_rate ? `<span class="r">reading ${fmt(c.read_rate)} tok/s</span>` : ""}${c.rate || c.read_rate ? "" : esc(c.phase)}${c.slots.length < 2 && c.conv ? `, conversation ${esc(c.conv)}` : ""}</dd>
+      return `<div class="box" style="margin-bottom:10px"><h3>Card ${c.gpu} · ${esc(g.name || "")}${c.model && modelOf(d, c.model) ? ` · ${esc(modelOf(d, c.model).short)} ${quant(modelOf(d, c.model))}${c.second != null ? ` <span class="muted small">together with card ${c.first ?? c.second}</span>` : ""}` : ""}</h3>
+        <dl class="kv"><dt>Now</dt><dd>${c.rate ? `<span class="w">writing ${fmt(c.rate)} tok/s</span>` : ""}${c.rate && c.read_rate ? ", " : ""}${c.read_rate ? `<span class="r">reading ${fmt(c.read_rate)} tok/s</span>` : ""}${c.none ? "no model of Neo" : c.rate || c.read_rate ? "" : esc(c.phase)}${c.slots.length < 2 && c.conv ? `, conversation ${esc(c.conv)}` : ""}</dd>
         ${(c.slots || []).length > 1 ? c.slots.map((x, i) => `<dt>Slot ${i + 1}</dt><dd>${x.phase === "idle" ? "idle" : `conversation ${esc(x.conv)}, ${x.phase === "writing" ? `<span class="w">writing ${fmt(x.rate)} tok/s</span>` : `<span class="r">reading${x.read_progress ? ` ${fmt(pct(x.read_progress[0], x.read_progress[1]))}%` : ""}</span>`}, ${ktok(x.context)} of ${ktok(c.n_ctx)}`}</dd>`).join("")
-          : `<dt>Context</dt><dd>${c.context ? ktok(c.context) : "–"} of ${ktok(c.n_ctx)}</dd>`}
-        <dt>Requests served</dt><dd>${fmt(c.served)}; parked here ${fmt(c.parked_here)}</dd>
+          : c.none ? "" : `<dt>Context</dt><dd>${c.context ? ktok(c.context) : "–"} of ${ktok(c.n_ctx)}</dd>`}
+        ${c.experts ? `<dt>Experts</dt><dd>${c.experts} of each layer's 256 on this 12 GB card, the others sent from system memory as they are needed</dd>` : ""}
+        ${c.model && modelOf(d, c.model) && modelOf(d, c.model).index_bits ? `<dt>Context index</dt><dd>${modelOf(d, c.model).index_bits}-bit</dd>` : ""}
+        ${c.none ? "" : `<dt>Requests served</dt><dd>${fmt(c.served)}; parked here ${fmt(c.parked_here)}</dd>`}
         <dt>Load, memory load</dt><dd>${fmt(g.util)}%, ${fmt(g.mem_util)}%</dd>
         <dt>VRAM</dt><dd>${gb(g.mem_used, 2)} of ${gb(g.mem_total, 2)} GB</dd>
         <dt>Temperature</dt><dd>${fmt(g.temp)} °C (slows down at ${fmt(g.temp_slowdown)}, stops at ${fmt(g.temp_shutdown)})</dd>
@@ -507,8 +404,8 @@ function renderPop() {
         <dt>Clocks</dt><dd>${fmt(g.sm_clock)} of ${fmt(g.sm_clock_max)} MHz · memory ${fmt(g.mem_clock)} MHz · P${g.pstate ?? "–"}</dd>
         <dt>PCIe link</dt><dd>gen ${g.pcie_gen ?? "–"} x${g.pcie_width ?? "–"} (up to gen ${g.pcie_gen_max ?? "–"} x${g.pcie_width_max ?? "–"}) · in ${mbs(g.pcie_rx_mb)}, out ${mbs(g.pcie_tx_mb)}</dd>
         <dt>Held back by</dt><dd>${g.reasons && g.reasons.length ? esc(g.reasons.join(", ")) : "nothing"}</dd></dl>
-        ${graphBlock("Writing speed", [{name: "tok/s", values: d.series.map((q) => q.cards[c.gpu] || 0), colour: "var(--orchid)"}], "")}
-        ${d.cards.length > 1 || d.can_empty ? `<button class="btn" data-unload="${c.gpu}">Take the model off this card</button>` : ""}</div>`;
+        ${graphBlock("Writing speed", [{name: "tok/s", values: d.series.map((q) => q.cards[c.first ?? c.gpu] || 0), colour: "var(--orchid)"}], "")}
+</div>`;
     }).join("");
   } else if (popKind === "power") {
     const p = (d.series.length && d.series[d.series.length - 1].power) || {each: {}}, e = d.energy;

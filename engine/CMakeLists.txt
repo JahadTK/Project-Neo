@@ -34,8 +34,15 @@ if(NEO_CPU_ONLY)
   # loads it as the engine library
   add_library(neo_constrain SHARED src/constrain.cpp src/constrain_api.cpp)
   target_include_directories(neo_constrain PRIVATE src)
+  add_executable(test_iq1s tests/test_iq1s.cpp)
   add_executable(bench_constrain tests/bench_constrain.cpp src/constrain.cpp)
   target_include_directories(bench_constrain PRIVATE src)
+  # damaged model files and stored conversations
+  find_package(Threads REQUIRED)
+  add_executable(test_files tests/test_files.cpp src/gguf.cpp src/disk.cpp)
+  target_compile_definitions(test_files PRIVATE NEO_CPU_ONLY)
+  target_include_directories(test_files PRIVATE src)
+  target_link_libraries(test_files PRIVATE Threads::Threads)
   return()
 endif()
 
@@ -63,15 +70,18 @@ set(NEO_SRC
   src/gemmc_a.cu
   src/gemmc_b.cu
   src/gemmc_c.cu
+  src/gemmc_d.cu
   src/gemms.cu
   src/idx.cu
   src/kvs.cu
+  src/experts.cu
   src/pages.cpp
   src/disk.cpp
   src/sample.cu
   src/gen.cpp
   src/gate.cpp
   src/constrain.cpp
+  src/duo.cu
   src/model.cu
 )
 add_library(neo STATIC ${NEO_SRC})
@@ -164,6 +174,10 @@ add_executable(bench_gh tests/bench_gh.cu)
 target_link_libraries(bench_gh PRIVATE neo)
 add_executable(bench_attn tests/bench_attn.cu)
 target_link_libraries(bench_attn PRIVATE neo)
+# what a P100 (the 12 GB card, too) can do, without a model
+add_executable(p100_check tools/p100_check.cu)
+target_link_libraries(p100_check PRIVATE neo)
+add_executable(test_iq1s tests/test_iq1s.cpp)
 add_executable(bench_gc tests/bench_gc.cu)
 target_link_libraries(bench_gc PRIVATE neo)
 add_executable(test_restore tests/test_restore.cu)
@@ -209,6 +223,14 @@ target_link_libraries(bench_mvw PRIVATE neo)
 add_executable(test_slots tests/test_slots.cu)
 target_link_libraries(test_slots PRIVATE neo)
 # teacher-forced quality of one forward path (window size, switches) against a stored reference path
+add_executable(kq_bench tests/kq_bench.cu)
+target_link_libraries(kq_bench PRIVATE neo)
+add_executable(kq_lab tests/kq_lab.cu)
+target_link_libraries(kq_lab PRIVATE neo)
+add_executable(kw_lab tests/kw_lab.cu)
+target_link_libraries(kw_lab PRIVATE neo)
+add_executable(duo_dump tests/duo_dump.cu)
+target_link_libraries(duo_dump PRIVATE neo)
 add_executable(path_kl tests/path_kl.cu)
 target_link_libraries(path_kl PRIVATE neo)
 # constrained output: the CPU cost of checks and masks, and their consistency (server/tests/test_constrain.py)

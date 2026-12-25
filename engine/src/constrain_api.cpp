@@ -44,6 +44,8 @@ void* neo_grammar_new(const char* text, char* err, int cap) {
         return nullptr;
     }
 }
+// how large it is, in states (about 150 bytes each), for whoever keeps several
+long neo_grammar_states(void* g) { return (long)(*(std::shared_ptr<const Grammar>*)g)->st.size(); }
 void neo_grammar_free(void* g) { delete (std::shared_ptr<const Grammar>*)g; }
 // one answer's constraint: in_think, the reasoning comes first and is free until think_end; eog: the end tokens; tool_open
 // >= 0: the answer may instead be tool calls that start with it;

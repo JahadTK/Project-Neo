@@ -50,7 +50,8 @@ struct Layer {
     DW ple_key, ple_value;
     const float *ple_norm_key = nullptr, *ple_norm_query = nullptr, *ple_norm_conv = nullptr, *ple_conv = nullptr;
     // MoE
-    DW router, gate_e, up_e, down_e, gate_sh, up_sh, down_sh;
+    DW router, gate_e, up_e, down_e, gate_sh, up_sh, down_sh;  // expert streaming: gate_e, up_e and down_e hold the slots
+    int index = 0;
     const float* sh_gate = nullptr;  // [2048]
     // MTP block only
     DW eh_proj, mtp_head_down, mtp_head_up;
@@ -65,7 +66,15 @@ struct Seg {
     int c = 0;          // its first column (set by forward_segs)
 };
 
+struct DuoLink;
+class DuoStore;
+class DuoPeer;
+
 struct ModelOptions {
+    // two cards as one (duo.h): the second card's device (-1: one card). link and rank are set for the second one's own model
+    int duo = -1;
+    int rank = 0;
+    std::shared_ptr<DuoLink> link;
     int max_ctx = 65536;
     int slots = 1;            // conversations on the card at once, each with a context of max_ctx
     int max_batch = 512;      // tokens per forward call; 0: the largest of 2048, 1024, 512 that fits
@@ -75,6 +84,7 @@ struct ModelOptions {
     int kv_stream = -1;       // K/V streaming from system RAM (kvs.h): 1 on, 0 off, -1 when the K/V cache does not fit in VRAM
     int kv_window = 0;        // streaming: tokens of K/V per layer kept in VRAM with the context full; 0 = all that fit
     int device = 0;
+    int expert_slots = 0;     // set by the plan: experts of each layer on the card, 0 = all (experts.h)
     // Several cards in one process share one store (pages.h), so that a parked conversation can move between them. Empty:
     // this model makes its own, which is what one card does. The sizes must match the model (checked on attach).
     std::shared_ptr<SlabStore> store;
@@ -116,7 +126,8 @@ public:
     void mtp_reset();
     // sample rows of the last call's logits on the GPU (tok: ids; top_p: top probability at temperature 1)
     // pen (optional): loop guard penalties per row, applied to the logits before sampling (trunk logits only)
-    void sample(int rows, const SampleParams& sp, uint64_t seed, int* tok, float* top_p, const RowPen* pen = nullptr);
+    void sample(int rows, const SampleParams& sp, uint64_t seed, int* tok, float* top_p, const RowPen* pen = nullptr,
+                const AdjEntry* adj = nullptr, const AdjPar* adj_par = nullptr);  // penalties and logit_bias (sample.h)
     // logprobs of the rows the last sample() drew (trunk logits only); chosen (host, optional): other tokens than the drawn ones
     void logprobs(int rows, int k, TokLogprob* out, const int* chosen = nullptr);
     // constrained output: row `row` of the last sample() drawn again among the tokens of mask (host bitset); -1: none allowed
@@ -149,6 +160,9 @@ public:
     // The store this model uses. With ModelOptions::store it is the shared one; the sizes are checked here, so that a
     // model never hands pages to a store that would hand them to another model of a different size.
     std::shared_ptr<SlabStore> store;
+    std::shared_ptr<SlabStore> pstore;   // the same for this card's part of the pages: store itself, or with two cards duo_pages
+    std::shared_ptr<DuoStore> duo_pages;
+    int page_parts() const { return opt.link ? 2 : 1; }  // cards whose K/V a page holds, one behind the other
     // run every kernel path once at full size (the driver sizes its own buffers then), seal the GPU memory (mem.h)
     void warm_up();
 #ifdef NEO_TIMING
@@ -157,6 +171,8 @@ public:
     std::vector<std::pair<std::string, double>> prof_take(int* calls);
 #endif
     struct KvStats { int window, ring; size_t host_bytes; long long fetched, unslotted, hits, staged; };
+    // expert streaming, since the load, for steps [0-7] and prompts [8-15]: experts asked for, fetched, bytes, layers that fetched, layers
+    void expert_stats(long long* out);
     KvStats kv_stats();  // window 0: streaming is off; block counts since the last reset
     size_t vram_free_ready = 0;  // free VRAM after warm_up()
 
@@ -172,6 +188,7 @@ public:
     // set with several slots: called between two layers of a prompt chunk (card idle), where other conversations may run steps of
     // up to 16 tokens, from any thread that holds the card (gate.h)
     std::function<void()> on_layer;
+    void set_on_layer(std::function<void()> f);
     // Make this model's scratch and card current for the calling thread. Every request does this first.
     void activate();
     // The sizes of the conversation store's slabs for a model file, without loading it (the pool makes one store for all
@@ -180,18 +197,28 @@ public:
         size_t page = 0, snap = 0;  // one 4,096-token page, one state snapshot
         int n_attn = 0;             // attention layers (the rest are recurrent)
     };
-    static StoreSizes store_sizes(const std::string& path, bool mtp);
+    static StoreSizes store_sizes(const std::string& path, bool mtp, bool two = false);  // two: two cards as one
     std::vector<Layer> layers;  // n_layer (+1 for MTP)
     DW output, head_down, head_up;
     const float* head_norm = nullptr;
-    const GTensor* tok_embd = nullptr;  // BF16, host (mmap)
-    const GTensor* ple_table = nullptr; // BF16, host (mmap)
+    const GTensor* tok_embd = nullptr;  // BF16 or IQ4_NL, host (mmap)
+    size_t tok_rb = 0;                  // bytes of one of its rows
+    const GTensor* ple_table = nullptr; // BF16, Q8_0 or IQ4_NL, host (mmap)
+    size_t ple_rb = 0;                  // bytes of one of its rows
     size_t vram_weights = 0;
 
     struct Impl;
     std::unique_ptr<Impl> im;
+    std::unique_ptr<DuoPeer> peer;  // the second card's model, in lockstep (rank 0 only)
 
 private:
+    void rollback1(int pos);
+    void reset1();
+    void resume_seq1(const std::vector<int>& pages, int pos, const int* tokens, bool taken);
+    void give_back();
+    void forward1(const int* tokens, int T, int pos0, float* logits_host, bool all_logits, bool deferred);
+    void rows_f32(int T);  // the uploaded token rows to x0
+    void share_out(float* y, int T);  // two cards: y becomes the sum of both cards' y
     void fill_positions(int pos0, int T, int c = 0);
     void between_layers();
     size_t alloc_buffers(int n_attn, int n_recr, int ctx, int batch, size_t pool, bool dry);
@@ -207,6 +234,10 @@ private:
     void head(const float* res, const float* norm, const DW& down, const DW& up, int n, int nv = 0);
     void attn_layer(const Layer& L, int T, int pos0, bool sparse, bool graph, const int* dpos = nullptr, bool kv_only = false);
     void ffn_layer(const Layer& L, int T);
+    // expert streaming (experts.h): only used when not all experts fit on the card
+    template <bool X> void ffn_layer_t(const Layer& L, int T);
+    void load_experts(const std::vector<const GTensor*>& up, std::map<std::string, const uint8_t*>& dev, std::map<std::string, uint32_t>& ls_t, int n_all);
+    void ex_prompt(const Layer& L, int T);
 };
 
 }  // namespace neo

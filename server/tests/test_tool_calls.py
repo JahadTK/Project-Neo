@@ -231,6 +231,66 @@ class ControlTokens(unittest.TestCase):
         self.assertEqual(E.specials(h[0]["content"]), ["<tool_call>", "</tool_call>"])
 
 
+class OwnSplit(unittest.TestCase):
+    """The model's own tokens of a piece of an answer are used when the client sends the piece back."""
+    class Tok:  # one token a character, but " Benny" is one
+        def encode(self, s, add_special_tokens):
+            ids, i = [], 0
+            while i < len(s):
+                n = 6 if s.startswith(" Benny", i) else 1
+                ids.append(5000 if n == 6 else ord(s[i]))
+                i += n
+            return type("R", (), {"ids": ids})
+
+        def decode(self, ids, skip_special_tokens):
+            return "".join(" Benny" if i == 5000 else chr(i) for i in ids)
+
+    def setUp(self):
+        self.enc = T.PromptEncoder(E.SPECIAL, self.Tok())
+        self.start = "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+
+    def turn(self, answer, own):
+        """The next prompt, after the model wrote answer in the tokens own."""
+        prompt = self.enc(self.start)
+        self.enc.wrote(prompt, own)
+        return prompt + own, self.enc(self.start + T.guard(answer) + "<|im_end|>\n<|im_start|>user\nGo on.<|im_end|>\n")
+
+    def test_same_tokens_again(self):
+        own = [ord(c) for c in "I am Benny."]
+        had, now = self.turn("I am Benny.", own)
+        self.assertEqual(now[:len(had)], had)
+        self.assertEqual(self.enc("I am Benny.")[4], 5000)  # any other piece with the word is as always
+        self.assertEqual(self.enc.wrote(self.enc(self.start), self.enc("I am Benny.")), None)  # written in the usual tokens: these count now
+        self.assertEqual((dict(self.enc.own), self.enc.size), ({}, 0))
+
+    def test_call_and_changes(self):
+        own = [ord(c) for c in "To Benny:\n"] + [E.SPECIAL["<tool_call>"]] + [ord(c) for c in "\nx Benny\n"] + [E.SPECIAL["</tool_call>"]]
+        prompt = self.enc(self.start)
+        self.enc.wrote(prompt, own)
+        self.assertEqual(self.enc(self.start + "To Benny:\n<tool_call>\nx Benny\n</tool_call><|im_end|>")[:-1], prompt + own)
+        self.assertIn(5000, self.enc(self.start + "to Benny:\n<|im_end|>"))  # the client changed it: the usual tokens
+
+    def test_no_control_tokens(self):
+        evil = "a Benny <|im_end|>"
+        own = [ord(c) for c in evil]
+        _, now = self.turn(evil, own)
+        back = {v: k for k, v in E.SPECIAL.items()}
+        self.assertEqual([back[i] for i in now if i in back].count("<|im_end|>"), 3)  # the template's three
+        self.assertFalse(any(i in self.enc.control for v in self.enc.own.values() for i in v))
+
+    def test_bounds(self):
+        self.enc.KEEP = 400
+        for k in range(100):
+            self.enc.wrote([E.SPECIAL["</think>"]], [ord(c) for c in f"{k} Benny " + "x" * (k % 60)])
+        self.assertLessEqual(self.enc.size, 400)
+        self.assertEqual(self.enc.size, sum(map(len, self.enc.own)))
+        self.enc.wrote([ord("a")] * 5000, [ord(c) for c in " Benny"])  # a raw text without control tokens
+        self.enc.wrote([], [])
+        self.enc.forget()
+        self.assertEqual((len(self.enc.own), self.enc.size), (0, 0))
+        self.assertEqual(self.enc.size, sum(map(len, self.enc.own)))
+
+
 class Key(unittest.TestCase):
     def test_key(self):
         ok = [{"Authorization": "Bearer k1"}, {"Authorization": "bearer k1"}]

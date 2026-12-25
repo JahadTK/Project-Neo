@@ -71,6 +71,9 @@ public:
     ParkStats park_stats;
     struct ConvInfo { int tokens; size_t bytes; double age_s; int snaps; };
     std::vector<ConvInfo> parked_info() const;
+    // The card's conversations that serve no request and were last used older_s seconds ago or earlier (0: all) are dropped: the parked ones, and
+    // the one this slot holds. dry: only counts them. Stored ones: DiskStore::forget, after this on every slot of every card
+    void forget(double older_s, bool dry, long& n, size_t& bytes);
     void drop_parked();  // forget all parked conversations, stored ones too
     // One conversation as the store holds it: its tokens, its pages and snapshots (numbers of the store), its last decided
     // token. Public because the C API hands it between cards (api.cpp); nothing else outside this class touches it.
@@ -182,6 +185,15 @@ public:
     std::vector<int> stop_toks;
     int budget = -1;
     bool draft = true;  // false: one token per step (the MTP block still follows, so drafting can resume)
+    // penalties and logit_bias for the next requests (set_adjust; off: nothing of them runs). They count the answer's tokens, which begin
+    // at out_from of the prompt (an answer may be generated in parts), the repetition penalty the prompt's too; control tokens only get a bias
+    struct Adjust {
+        bool on = false;
+        float presence = 0, frequency = 0, repetition = 1;
+        std::vector<std::pair<int, float>> bias;
+        std::vector<char> control;  // by token
+        int out_from = -1;          // -1: the prompt's end
+    } adjust;
     // logprobs for the next requests: < 0 off (nothing runs), else the top-k count (0..LP_TOP). lp_out: one entry per token
     // the last prefill, step or force decided, in order (a step: the verify rows of the accepted drafts and the next token)
     int logprobs_k = -1;
@@ -210,6 +222,13 @@ private:
     ImageSource img_src_;
     std::vector<float> img_chunk_;  // one chunk's image rows, gathered from img_src_
     int continues(const int* prompt, int n) const;
+    // the adjustments' entries for the text so far, in memory the card reads in place; adj_at_: a token's entry, -1 none
+    AdjEntry* adj_ = nullptr;
+    std::vector<int> adj_at_;
+    AdjPar adj_par_;
+    int adj_entry(int tok);  // its index, made if there is none; -1: not a token of the vocabulary
+    void adj_begin(const std::vector<int>& prompt);
+    void adj_write(int tok);  // the answer goes on with tok
     mutable std::mutex idle_mu_;  // serving_, and the running conversation while nothing is served: looking at it, parking it
     std::atomic<bool> serving_{false};
     bool park_idle();  // park(), unless a request is served here

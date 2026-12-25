@@ -3,6 +3,9 @@
 #include "scratch.h"
 #include "util.h"
 
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <vector>
@@ -27,7 +30,28 @@ size_t gpu_round(size_t n) {
     return n >= G / 2 ? (n + G - 1) / G * G : (n + 255) / 256 * 256;
 }
 
-void gpu_mem_info(size_t* f, size_t* t) { CK(cudaMemGetInfo(f, t)); }
+// NEO_TEST_VRAM=MiB (tests): behave like a card with that much memory. 12190 is a 12 GB P100: the driver shows 12198 MiB there, and of a
+// 16 GB card's 16276 a program sees 16269. What is in use counts against it, as on the smaller card
+// A list (0,12190) is one number for each card, 0: as it is
+static size_t test_vram() {
+    static const std::vector<size_t> v = [] {
+        std::vector<size_t> r;
+        for (const char* p = getenv("NEO_TEST_VRAM"); p && *p; p = strchr(p, ',') ? strchr(p, ',') + 1 : nullptr) r.push_back((size_t)std::max(0, atoi(p)) << 20);
+        return r;
+    }();
+    if (v.empty()) return 0;
+    int d = 0;
+    if (v.size() > 1) CK(cudaGetDevice(&d));
+    return v.size() == 1 ? v[0] : d < (int)v.size() ? v[d] : 0;
+}
+void gpu_mem_info(size_t* f, size_t* t) {
+    CK(cudaMemGetInfo(f, t));
+    if (const size_t v = test_vram(); v && v < *t) {
+        const size_t used = *t - *f;
+        *t = v;
+        *f = v > used ? v - used : 0;
+    }
+}
 size_t gpu_allocated() { return total; }
 // The seal belongs to the model this thread serves (scratch.h): card 0 serving does not stop card 1 from loading.
 void gpu_seal(bool on) {
@@ -45,10 +69,12 @@ void* gpu_alloc(size_t n, const char* what) {
         throw std::runtime_error(fmt("GPU allocation after start-up (%s)", what));
     }
     void* p = nullptr;
-    const cudaError_t e = cudaMalloc(&p, n);
+    size_t f0 = 0, t0 = 0;
+    if (test_vram()) gpu_mem_info(&f0, &t0);
+    const cudaError_t e = test_vram() && gpu_round(n) > f0 ? cudaErrorMemoryAllocation : cudaMalloc(&p, n);
     if (e != cudaSuccess) {
         size_t f = 0, t = 0;
-        cudaMemGetInfo(&f, &t);
+        gpu_mem_info(&f, &t);
         throw OutOfVram(fmt("not enough VRAM: %s needs %.0f MiB, %.0f MiB of %.0f MiB is free (%s)", what, n / 1048576.0,
                             f / 1048576.0, t / 1048576.0, cudaGetErrorString(e)));
     }

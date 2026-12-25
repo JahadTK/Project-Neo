@@ -1,0 +1,54 @@
+{"id": "c01", "kind": "open", "finish": "stop", "secs": 16.41, "reasoning_tokens": 953, "answer_tokens": 1148, "n_gen": 2102, "decode": 129.6654294137229}
+{"id": "c02", "kind": "open", "finish": "stop", "secs": 26.55, "reasoning_tokens": 2031, "answer_tokens": 1350, "n_gen": 3382, "decode": 128.55159643136187}
+{"id": "c03", "kind": "open", "finish": "stop", "secs": 33.62, "reasoning_tokens": 2983, "answer_tokens": 1403, "n_gen": 4387, "decode": 131.56984344389193}
+{"id": "c04", "kind": "open", "finish": "stop", "secs": 12.25, "reasoning_tokens": 787, "answer_tokens": 740, "n_gen": 1528, "decode": 128.28583661717613}
+{"id": "c05", "kind": "open", "finish": "stop", "secs": 45.28, "reasoning_tokens": 4156, "answer_tokens": 1751, "n_gen": 5908, "decode": 131.22078756230658}
+{"id": "c06", "kind": "open", "finish": "stop", "secs": 13.0, "reasoning_tokens": 904, "answer_tokens": 798, "n_gen": 1703, "decode": 133.68815074652997}
+{"id": "c07", "kind": "open", "finish": "stop", "secs": 113.21, "reasoning_tokens": 10660, "answer_tokens": 2356, "n_gen": 13017, "decode": 115.24704349643143}
+{"id": "c08", "kind": "open", "finish": "stop", "secs": 16.02, "reasoning_tokens": 1028, "answer_tokens": 893, "n_gen": 1922, "decode": 121.93459750809802}
+{"id": "m01", "kind": "open", "finish": "stop", "secs": 6.88, "reasoning_tokens": 497, "answer_tokens": 504, "n_gen": 1002, "decode": 150.85445796032906}
+{"id": "m02", "kind": "open", "finish": "stop", "secs": 2.19, "reasoning_tokens": 56, "answer_tokens": 234, "n_gen": 291, "decode": 150.62319971043053}
+{"id": "m03", "kind": "open", "finish": "stop", "secs": 4.1, "reasoning_tokens": 266, "answer_tokens": 329, "n_gen": 596, "decode": 153.89157449769476}
+{"id": "m04", "kind": "open", "finish": "stop", "secs": 6.09, "reasoning_tokens": 421, "answer_tokens": 413, "n_gen": 835, "decode": 143.95321858254178}
+{"id": "m05", "kind": "open", "finish": "stop", "secs": 8.46, "reasoning_tokens": 687, "answer_tokens": 518, "n_gen": 1206, "decode": 146.79828818178146}
+{"id": "m06", "kind": "open", "finish": "stop", "secs": 14.28, "reasoning_tokens": 1007, "answer_tokens": 956, "n_gen": 1964, "decode": 139.660088264147}
+{"id": "m07", "kind": "open", "finish": "stop", "secs": 4.77, "reasoning_tokens": 312, "answer_tokens": 349, "n_gen": 662, "decode": 145.25470907431782}
+{"id": "m08", "kind": "open", "finish": "stop", "secs": 6.49, "reasoning_tokens": 339, "answer_tokens": 564, "n_gen": 904, "decode": 144.20644431827318}
+{"id": "m09", "kind": "open", "finish": "stop", "secs": 5.39, "reasoning_tokens": 382, "answer_tokens": 271, "n_gen": 654, "decode": 126.60780843231848}
+{"id": "e01", "kind": "open", "finish": "stop", "secs": 73.55, "reasoning_tokens": 7745, "answer_tokens": 1323, "n_gen": 9069, "decode": 123.71740738343777}
+{"id": "e02", "kind": "open", "finish": "stop", "secs": 37.02, "reasoning_tokens": 2060, "answer_tokens": 1936, "n_gen": 3998, "decode": 108.72136824630891}
+{"id": "e03", "kind": "open", "finish": "stop", "secs": 43.56, "reasoning_tokens": 3379, "answer_tokens": 1228, "n_gen": 4608, "decode": 106.41089826774798}
+{"id": "e04", "kind": "open", "finish": "stop", "secs": 44.26, "reasoning_tokens": 3397, "answer_tokens": 1491, "n_gen": 4889, "decode": 111.05890139207384}
+{"id": "e05", "kind": "open", "finish": "stop", "secs": 43.65, "reasoning_tokens": 3360, "answer_tokens": 1325, "n_gen": 4686, "decode": 107.94754964628927}
+{"id": "e06", "kind": "open", "finish": "stop", "secs": 21.59, "reasoning_tokens": 1013, "answer_tokens": 1267, "n_gen": 2281, "decode": 106.85115432273277}
+{"id": "e07", "kind": "open", "finish": "stop", "secs": 34.81, "reasoning_tokens": 2166, "answer_tokens": 1529, "n_gen": 3696, "decode": 106.90684140246388}
+{"id": "k01", "kind": "known", "finish": "stop", "secs": 2.52, "reasoning_tokens": 201, "answer_tokens": 140, "n_gen": 342, "decode": 151.79721677407304, "right": true}
+{"id": "k02", "kind": "known", "finish": "stop", "secs": 3.08, "reasoning_tokens": 173, "answer_tokens": 259, "n_gen": 433, "decode": 153.69616694201991, "right": true}
+{"id": "k03", "kind": "known", "finish": "stop", "secs": 3.58, "reasoning_tokens": 227, "answer_tokens": 300, "n_gen": 528, "decode": 159.32939512229933, "right": true}
+{"id": "k04", "kind": "known", "finish": "stop", "secs": 2.68, "reasoning_tokens": 70, "answer_tokens": 282, "n_gen": 353, "decode": 146.62580330882443, "right": true}
+{"id": "k05", "kind": "known", "finish": "stop", "secs": 3.47, "reasoning_tokens": 192, "answer_tokens": 281, "n_gen": 474, "decode": 147.90069755935113, "right": true}
+{"id": "k06", "kind": "known", "finish": "stop", "secs": 2.82, "reasoning_tokens": 109, "answer_tokens": 303, "n_gen": 413, "decode": 163.03191987379, "right": true}
+{"id": "k07", "kind": "known", "finish": "stop", "secs": 3.22, "reasoning_tokens": 153, "answer_tokens": 293, "n_gen": 447, "decode": 151.86643258797537, "right": true}
+{"id": "k08", "kind": "known", "finish": "stop", "secs": 3.67, "reasoning_tokens": 162, "answer_tokens": 343, "n_gen": 506, "decode": 148.35410578263608, "right": true}
+{"id": "k09", "kind": "known", "finish": "stop", "secs": 4.76, "reasoning_tokens": 299, "answer_tokens": 334, "n_gen": 634, "decode": 141.28940889176826, "right": true}
+{"id": "k10", "kind": "known", "finish": "stop", "secs": 3.7, "reasoning_tokens": 115, "answer_tokens": 377, "n_gen": 493, "decode": 144.01795550652284, "right": true}
+{"id": "k11", "kind": "known", "finish": "stop", "secs": 2.11, "reasoning_tokens": 122, "answer_tokens": 134, "n_gen": 257, "decode": 140.47365184823522, "right": true}
+{"id": "k12", "kind": "known", "finish": "stop", "secs": 1.59, "reasoning_tokens": 29, "answer_tokens": 144, "n_gen": 174, "decode": 131.67794211985247, "right": true}
+{"id": "k13", "kind": "known", "finish": "stop", "secs": 2.82, "reasoning_tokens": 125, "answer_tokens": 289, "n_gen": 415, "decode": 157.38332474863822, "right": true}
+{"id": "k14", "kind": "known", "finish": "stop", "secs": 5.15, "reasoning_tokens": 263, "answer_tokens": 514, "n_gen": 778, "decode": 158.3682954562518, "right": true}
+{"id": "k15", "kind": "known", "finish": "stop", "secs": 2.42, "reasoning_tokens": 114, "answer_tokens": 228, "n_gen": 343, "decode": 158.84874358008665, "right": true}
+{"id": "k16", "kind": "known", "finish": "stop", "secs": 2.2, "reasoning_tokens": 57, "answer_tokens": 202, "n_gen": 260, "decode": 137.22283822107772, "right": true}
+{"id": "k17", "kind": "known", "finish": "stop", "secs": 4.15, "reasoning_tokens": 330, "answer_tokens": 276, "n_gen": 607, "decode": 156.20393380377786, "right": true}
+{"id": "k18", "kind": "known", "finish": "stop", "secs": 1.44, "reasoning_tokens": 34, "answer_tokens": 117, "n_gen": 152, "decode": 129.4132235103245, "right": true}
+{"id": "k19", "kind": "known", "finish": "stop", "secs": 1.84, "reasoning_tokens": 75, "answer_tokens": 160, "n_gen": 236, "decode": 143.36230556899332, "right": true}
+{"id": "k20", "kind": "known", "finish": "stop", "secs": 2.47, "reasoning_tokens": 69, "answer_tokens": 228, "n_gen": 298, "decode": 135.24272395294796, "right": true}
+{"id": "k21", "kind": "known", "finish": "stop", "secs": 2.28, "reasoning_tokens": 56, "answer_tokens": 220, "n_gen": 277, "decode": 138.45819275748107, "right": true}
+{"id": "k22", "kind": "known", "finish": "stop", "secs": 1.43, "reasoning_tokens": 22, "answer_tokens": 141, "n_gen": 164, "decode": 143.48478152237035, "right": true}
+{"id": "k23", "kind": "known", "finish": "stop", "secs": 3.37, "reasoning_tokens": 76, "answer_tokens": 412, "n_gen": 489, "decode": 154.05475813952054, "right": true}
+{"id": "k24", "kind": "known", "finish": "stop", "secs": 3.51, "reasoning_tokens": 133, "answer_tokens": 327, "n_gen": 461, "decode": 142.66676654085526, "right": true}
+{"id": "k25", "kind": "known", "finish": "stop", "secs": 1.92, "reasoning_tokens": 61, "answer_tokens": 180, "n_gen": 242, "decode": 146.51475384648833, "right": true}
+{"id": "k26", "kind": "known", "finish": "stop", "secs": 3.61, "reasoning_tokens": 124, "answer_tokens": 382, "n_gen": 507, "decode": 150.3858657888811, "right": true}
+{"id": "k27", "kind": "known", "finish": "stop", "secs": 4.39, "reasoning_tokens": 241, "answer_tokens": 373, "n_gen": 615, "decode": 149.72574954657324, "right": true}
+{"id": "k28", "kind": "known", "finish": "stop", "secs": 4.74, "reasoning_tokens": 246, "answer_tokens": 415, "n_gen": 662, "decode": 148.09194575642655, "right": true}
+{"id": "k29", "kind": "known", "finish": "stop", "secs": 2.84, "reasoning_tokens": 162, "answer_tokens": 230, "n_gen": 393, "decode": 150.7122692980089, "right": true}
+{"id": "k30", "kind": "known", "finish": "stop", "secs": 2.47, "reasoning_tokens": 129, "answer_tokens": 180, "n_gen": 310, "decode": 140.39823077681376, "right": true}

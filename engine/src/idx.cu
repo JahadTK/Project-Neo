@@ -6,6 +6,9 @@
 #include "util.h"
 #include "mrope.cuh"
 #include "bscan.cuh"
+#include "pkfmt.h"
+
+#include <cuda_fp16.h>
 
 #include <algorithm>
 #include <vector>
@@ -30,8 +33,48 @@ __device__ __forceinline__ float bsum128(float v) {  // 128 threads
     return sh[0] + sh[1] + sh[2] + sh[3];
 }
 
-// pooled keys: block b at pk + (b / 1024) * kst + (b % 1024) * 128 (kst = 1024 * 128: one plain array)
-__device__ __forceinline__ size_t pk_at(int b, size_t kst) { return (size_t)(b >> 10) * kst + (size_t)(b & 1023) * ID; }
+// pooled keys: block b in group b / 1024 at pk + (b / 1024) * kst bytes (pkfmt.h). BITS: how they are stored
+template <int BITS>
+__device__ __forceinline__ const uint8_t* pk_at(const uint8_t* pk, int b, size_t kst) {
+    return pk + (size_t)(b >> 10) * kst + (size_t)(b & 1023) * pk_key_bytes(BITS);
+}
+template <int BITS>
+__device__ __forceinline__ float pk_scale(const uint8_t* pk, int b, size_t kst) {
+    return BITS == 8 ? *(const float*)(pk + (size_t)(b >> 10) * kst + PK_SCALES + (size_t)(b & 1023) * 4) : 1.f;
+}
+// values d .. d + 3 (d a multiple of 4) of the key at k, sc its scale
+template <int BITS>
+__device__ __forceinline__ float4 pk_load4(const uint8_t* k, int d, float sc) {
+    if (BITS == 32) return *(const float4*)(k + (size_t)d * 4);
+    if (BITS == 16) {
+        const uint2 h = *(const uint2*)(k + (size_t)d * 2);
+        const float2 x = __half22float2(*(const __half2*)&h.x), y = __half22float2(*(const __half2*)&h.y);
+        return make_float4(x.x, x.y, y.x, y.y);
+    }
+    const char4 c = *(const char4*)(k + d);
+    return make_float4((float)c.x * sc, (float)c.y * sc, (float)c.z * sc, (float)c.w * sc);
+}
+// 128 threads, one value each: the key of block b
+template <int BITS>
+__device__ __forceinline__ void pk_store(uint8_t* pk, int b, size_t kst, int d, float x) {
+    uint8_t* k = (uint8_t*)pk_at<BITS>(pk, b, kst);
+    if (BITS == 32) {
+        ((float*)k)[d] = x;
+    } else if (BITS == 16) {
+        ((__half*)k)[d] = __float2half_rn(x);
+    } else {  // the largest value becomes 127
+        __shared__ float mx[4];
+        float m = fabsf(x);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        __syncthreads();
+        if ((d & 31) == 0) mx[d >> 5] = m;
+        __syncthreads();
+        const float sc = fmaxf(fmaxf(mx[0], mx[1]), fmaxf(mx[2], mx[3])) / 127.f;
+        ((signed char*)k)[d] = sc > 0.f ? (signed char)rintf(x / sc) : 0;
+        if (d == 0) *(float*)&pk[(size_t)(b >> 10) * kst + PK_SCALES + (size_t)(b & 1023) * 4] = sc;
+    }
+}
 
 // rms-normalize x (one value per thread of 128) times w, then neox rope of the first n_rot dims at pos
 __device__ float norm_rope(float x, const float* w, int d, int pos, float eps, float base, int n_rot) {
@@ -71,7 +114,8 @@ __device__ float norm_rope4(float x, const float* w, int d, const Pos4& p, const
     return x;
 }
 
-__global__ void k_idx_pool(const float* __restrict__ kraw, const float* __restrict__ ring, float* __restrict__ pk, size_t kst,
+template <int BITS>
+__global__ void k_idx_pool(const float* __restrict__ kraw, const float* __restrict__ ring, uint8_t* __restrict__ pk, size_t kst,
                            const float* __restrict__ w, const int* __restrict__ dpos, int T, float eps, float base, int n_rot,
                            int max_T, const int* dpos_all, int max_ctx, int s0, int s1, int s2, int s3) {
     const int pos0 = dpos[3 * max_T];  // the sequential position of the window's first token
@@ -91,7 +135,7 @@ __global__ void k_idx_pool(const float* __restrict__ kraw, const float* __restri
     // cell). Text-only all of them are 4*b, which is exactly what this did before M-RoPE.
     const int f = 4 * b;
     const Pos4 p4{dpos_all[f], dpos_all[max_ctx + f], dpos_all[2 * max_ctx + f], f};
-    pk[pk_at(b, kst) + d] = norm_rope4(mean, w, d, p4, sect, eps, base, n_rot);
+    pk_store<BITS>(pk, b, kst, d, norm_rope4(mean, w, d, p4, sect, eps, base, n_rot));
 }
 
 __global__ void k_idx_ring(const float* __restrict__ kraw, float* __restrict__ ring, const int* __restrict__ dpos, int T, int max_T) {
@@ -112,7 +156,8 @@ __global__ void k_idx_q(float* __restrict__ q, const float* __restrict__ w, cons
 }
 
 // score[t][b] = sum_h relu(q_th . pk_b) / sqrt(128), b < nv_t; one warp per (t, b), 4 dims per lane
-__global__ void k_idx_score(const float* __restrict__ q, const float* __restrict__ pk, size_t kst, float* __restrict__ sc,
+template <int BITS>
+__global__ void k_idx_score(const float* __restrict__ q, const uint8_t* __restrict__ pk, size_t kst, float* __restrict__ sc,
                             const int* __restrict__ dpos, int t1, int heads, int nvmax, int max_T) {
     const int pos0 = dpos[3 * max_T] + t1;
     const int t = blockIdx.y;
@@ -126,7 +171,7 @@ __global__ void k_idx_score(const float* __restrict__ q, const float* __restrict
     const float wgt = 1.0f / sqrtf((float)ID);
     const int nwarp = gridDim.x * (blockDim.x >> 5);
     for (int b = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5); b < nv; b += nwarp) {
-        const float4 k = *(const float4*)(pk + pk_at(b, kst) + lane * 4);
+        const float4 k = pk_load4<BITS>(pk_at<BITS>(pk, b, kst), lane * 4, pk_scale<BITS>(pk, b, kst));
         float s = 0.f;
 #pragma unroll
         for (int h = 0; h < 4; ++h) {
@@ -141,7 +186,8 @@ __global__ void k_idx_score(const float* __restrict__ q, const float* __restrict
 // Prompt version (windows of 17+ tokens): the same scores as a tiled product, 32 tokens x 4 heads against 128 blocks per
 // block of threads, 16 dims per stage, two stage buffers. A thread owns 2 tokens (8 query rows) and 8 blocks. fp32; the
 // 128 products of a score are added in dim order instead of as 32 lane sums (a regrouping).
-__global__ void __launch_bounds__(256, 1) k_idx_score_t(const float* __restrict__ q, const float* __restrict__ pk, size_t kst,
+template <int BITS>
+__global__ void __launch_bounds__(256, 1) k_idx_score_t(const float* __restrict__ q, const uint8_t* __restrict__ pk, size_t kst,
                                                         float* __restrict__ sc, const int* __restrict__ dpos, int t1, int T,
                                                         int nvmax, int max_T) {
     constexpr int DS = 16, SP = DS + 4, RQ = 8, RK = 8, NX = 16, NY = 16;  // SP: the uint4 of neighbour rows on other banks
@@ -158,11 +204,12 @@ __global__ void __launch_bounds__(256, 1) k_idx_score_t(const float* __restrict_
     const int row = tid & 127;
     const bool qok = t0 + row / 4 < T, kok = b0 + row < nvmax;
     const float* qs = q + ((size_t)(qok ? t0 * 4 + row : 0)) * ID + 8 * hi;
-    const float* ks = pk + pk_at(kok ? b0 + row : 0, kst) + 8 * hi;
+    const uint8_t* ks = pk_at<BITS>(pk, kok ? b0 + row : 0, kst);
+    const float ksc = pk_scale<BITS>(pk, kok ? b0 + row : 0, kst);
     float4 a0, a1, c0, c1;
     auto load = [&](int d) {
         a0 = *(const float4*)(qs + d), a1 = *(const float4*)(qs + d + 4);
-        c0 = *(const float4*)(ks + d), c1 = *(const float4*)(ks + d + 4);
+        c0 = pk_load4<BITS>(ks, 8 * hi + d, ksc), c1 = pk_load4<BITS>(ks, 8 * hi + d + 4, ksc);
     };
     auto store = [&](int b) {
         *(float4*)&Q[b][row][8 * hi] = a0, *(float4*)&Q[b][row][8 * hi + 4] = a1;
@@ -260,6 +307,93 @@ __device__ __forceinline__ int select_top(int n, int top, G get, E emit) {
     return base;
 }
 
+// select_top's result, faster, for n <= 1,024 R entries: all of them stay in registers (select_top reads them again in each of its five
+// passes), and a first count over 1,024 even steps of the largest value, which spreads the entries over the counters (select_top's
+// first digit, the exponent, puts nearly all in a few, one atomic after the other), leaves a handful for the exact passes.
+// get(i) gives entry i's value, >= 0, or -1 for none.
+template <int NB>  // the counter in which the rem-th entry from the top lies; rem becomes its rank in there, *in what is in there
+__device__ __forceinline__ int find_bin(const int* hist, int& rem, int* in) {
+    __shared__ int ws[32], res[3];
+    const int tid = threadIdx.x, lane = tid & 31;
+    int v = tid < NB ? hist[tid] : 0;
+#pragma unroll
+    for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    if (lane == 0) ws[tid >> 5] = v;
+    __syncthreads();
+    if (tid == 0) {
+        int cum = 0, w = NB / 32 - 1;
+        for (; w > 0 && cum + ws[w] < rem; --w) cum += ws[w];
+        int d = 32 * w + 31;
+        for (; d > 32 * w && cum + hist[d] < rem; --d) cum += hist[d];
+        res[0] = d, res[1] = rem - cum, res[2] = hist[d];
+    }
+    __syncthreads();
+    const int d = res[0];
+    rem = res[1], *in = res[2];
+    __syncthreads();
+    return d;
+}
+template <int R, class G, class E>
+__device__ __forceinline__ int select_top_r(int n, int top, G get, E emit) {
+    __shared__ int hist[1024];
+    __shared__ float wm[32];
+    const int tid = threadIdx.x, lane = tid & 31;
+    float v[R], mx = 0.f;
+#pragma unroll
+    for (int r = 0; r < R; ++r) v[r] = tid + 1024 * r < n ? get(tid + 1024 * r) : -1.f;
+#pragma unroll
+    for (int r = 0; r < R; ++r) mx = fmaxf(mx, v[r]);
+#pragma unroll
+    for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    if (lane == 0) wm[tid >> 5] = mx;
+    hist[tid] = 0;
+    __syncthreads();
+    mx = wm[lane];
+#pragma unroll
+    for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    const float sc = mx > 0.f ? fminf(1023.f / mx, 1e38f) : 0.f;  // step(v) never falls as v grows
+    auto step = [&](float x) { return min((int)(x * sc), 1023); };
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+        if (v[r] >= 0.f) atomicAdd(&hist[step(v[r])], 1);
+    __syncthreads();
+    int rem = top, in;
+    const int d0 = find_bin<1024>(hist, rem, &in);
+    unsigned prefix = 0, mask = 0;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        if (tid < 256) hist[tid] = 0;
+        __syncthreads();
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const unsigned u = __float_as_uint(v[r]);
+            if (v[r] >= 0.f && step(v[r]) == d0 && (u & mask) == prefix) atomicAdd(&hist[(u >> shift) & 255], 1);
+        }
+        __syncthreads();
+        prefix |= (unsigned)find_bin<256>(hist, rem, &in) << shift;
+        mask |= 255u << shift;
+    }
+    // everything above the threshold, and of what equals it the first rem in index order
+    const float thr = __uint_as_float(prefix);
+    const bool ties = in != rem;
+    int base = 0, eq_seen = 0;
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        if (1024 * r >= n) break;
+        int take = v[r] >= thr;
+        if (ties) {
+            int eq_tot;
+            const int eq_before = bscan(v[r] == thr, &eq_tot);
+            take = v[r] > thr || (v[r] == thr && eq_seen + eq_before < rem);
+            eq_seen += eq_tot;
+        }
+        int tot;
+        const int pos = bscan(take, &tot);
+        if (take) emit(base + pos, tid + 1024 * r, __float_as_uint(v[r]));
+        base += tot;
+    }
+    return base;
+}
+
 // the selected blocks' cells ascending, then the tail
 __device__ __forceinline__ void put_block(int* cl, int r, int b) {
     cl[4 * r] = 4 * b;
@@ -285,6 +419,21 @@ __global__ void __launch_bounds__(1024) k_idx_select(const float* __restrict__ s
     int* cl = cells + (size_t)t * lmax;
     select_top(nv, top, [&](int i, unsigned* u) { *u = __float_as_uint(fmaxf(s[i], 0.f)); return true; },
                [&](int r, int i, unsigned) { put_block(cl, r, i); });
+    put_tail(cl, ncell + t, p, nv, top);
+}
+
+// k_idx_select with select_top_r
+template <int R>
+__global__ void __launch_bounds__(1024) k_idx_select_r(const float* __restrict__ sc, int* __restrict__ cells, int* __restrict__ ncell,
+                                                       const int* __restrict__ dpos, int t1, int stride, int top, int lmax, int max_T) {
+    const int t = blockIdx.x, p = dpos[3 * max_T] + t1 + t, nv = (p + 1) / 4;
+    if (nv <= top) {
+        if (threadIdx.x == 0) ncell[t] = -1;
+        return;
+    }
+    const float* s = sc + (size_t)t * stride;
+    int* cl = cells + (size_t)t * lmax;
+    select_top_r<R>(nv, top, [&](int i) { return fmaxf(s[i], 0.f); }, [&](int r, int i, unsigned) { put_block(cl, r, i); });
     put_tail(cl, ncell + t, p, nv, top);
 }
 
@@ -323,8 +472,8 @@ __global__ void k_coarse(const float* __restrict__ s, float* __restrict__ o, siz
 
 // test (NEO_SEL_CHECK): the one-block selection on the same scores must give the same lists; counts threshold ties
 void idx_sel_check(const float* scores, int nv, const int* cl, const int* nc, const int* dpos, int T, int top, int lmax, int max_T, cudaStream_t st) {
-    static int *d = nullptr, *dn = nullptr;
-    static long calls = 0, rows = 0, ties = 0, tied_rows = 0;
+    static thread_local int *d = nullptr, *dn = nullptr;
+    static thread_local long calls = 0, rows = 0, ties = 0, tied_rows = 0;
     if (!d) {
         CK(cudaMalloc(&d, (size_t)16 * lmax * 4));
         CK(cudaMalloc(&dn, 64));
@@ -358,15 +507,31 @@ void idx_sel_check(const float* scores, int nv, const int* cl, const int* nc, co
 
 }  // namespace
 
-void idx_pool(const float* kraw, float* ring, float* pk, size_t kst, const float* k_norm, const int* dpos, int T, float eps,
+int pk_bits() {
+    static const int bits = [] {
+        const int b = env_int("NEO_INDEX_BITS", 32);
+        if (b != 32 && b != 16 && b != 8) throw std::runtime_error(fmt("NEO_INDEX_BITS=%d: must be 32, 16 or 8", b));
+        return b;
+    }();
+    return bits;
+}
+// runs f<BITS> for the process's bits
+#define PK_BITS(BITS, ...)                                  \
+    switch (pk_bits()) {                                    \
+        case 8: { constexpr int BITS = 8; __VA_ARGS__; break; }   \
+        case 16: { constexpr int BITS = 16; __VA_ARGS__; break; } \
+        default: { constexpr int BITS = 32; __VA_ARGS__; }        \
+    }
+
+void idx_pool(const float* kraw, float* ring, uint8_t* pk, size_t kst, const float* k_norm, const int* dpos, int T, float eps,
               float rope_base, int n_rot, int max_T, const int* dpos_all, int max_ctx, const int* sect, cudaStream_t st) {
     // a chunk of T tokens completes at most T/4 + 1 blocks; blocks past the last complete one return at once
-    k_idx_pool<<<T / 4 + 1, ID, 0, st>>>(kraw, ring, pk, kst, k_norm, dpos, T, eps, rope_base, n_rot, max_T, dpos_all, max_ctx,
-                                         sect[0], sect[1], sect[2], sect[3]);
+    PK_BITS(B, (k_idx_pool<B><<<T / 4 + 1, ID, 0, st>>>(kraw, ring, pk, kst, k_norm, dpos, T, eps, rope_base, n_rot, max_T, dpos_all, max_ctx,
+                                                        sect[0], sect[1], sect[2], sect[3])))
     k_idx_ring<<<1, ID, 0, st>>>(kraw, ring, dpos, T, max_T);
 }
 
-void idx_select(float* q, const float* q_norm, const float* pk, size_t kst, float* scores, size_t score_cap, int nvmax, int* cells, int* ncell,
+void idx_select(float* q, const float* q_norm, const uint8_t* pk, size_t kst, float* scores, size_t score_cap, int nvmax, int* cells, int* ncell,
                 const int* dpos, int pos0, int T, int heads, int top_blocks, int lmax, float eps, float rope_base, int n_rot,
                 int max_T, const int* sect, cudaStream_t st) {
     if (heads != 4) throw std::runtime_error("indexer: 4 heads expected");
@@ -383,10 +548,11 @@ void idx_select(float* q, const float* q_norm, const float* pk, size_t kst, floa
         const int m = std::min(n, T - t1);
         const float* qq = q + (size_t)t1 * heads * ID;
         int *cl = cells + (size_t)t1 * lmax, *nc = ncell + t1;
-        if (tiled && T > 16)
-            k_idx_score_t<<<dim3((nv + 127) / 128, (m + 31) / 32), 256, 0, st>>>(qq, pk, kst, scores, dpos, t1, m, nv, max_T);
-        else
-            k_idx_score<<<dim3(gx, m), wb * 32, 0, st>>>(qq, pk, kst, scores, dpos, t1, heads, nv, max_T);
+        if (tiled && T > 16) {
+            PK_BITS(B, (k_idx_score_t<B><<<dim3((nv + 127) / 128, (m + 31) / 32), 256, 0, st>>>(qq, pk, kst, scores, dpos, t1, m, nv, max_T)))
+        } else {
+            PK_BITS(B, (k_idx_score<B><<<dim3(gx, m), wb * 32, 0, st>>>(qq, pk, kst, scores, dpos, t1, heads, nv, max_T)))
+        }
         const int tiles = (nv + TS - 1) / TS;
         const size_t so = ((size_t)T * nv + 3) / 4 * 4;
         if (two > 0 && nv >= two && n == T && T <= 16 && so + (size_t)T * tiles * top_blocks * 2 <= score_cap) {
@@ -414,7 +580,30 @@ void idx_select(float* q, const float* q_norm, const float* pk, size_t kst, floa
                 }
             }
         } else {
-            k_idx_select<<<m, 1024, 0, st>>>(scores, cl, nc, dpos, t1, nv, top_blocks, lmax, max_T);
+            static const int reg = env_int("NEO_IDX_REG", 1);  // 0: k_idx_select
+            auto pick = [&](const float* sc, int* c, int* n1) {
+                if (reg && nv <= 4096) k_idx_select_r<4><<<m, 1024, 0, st>>>(sc, c, n1, dpos, t1, nv, top_blocks, lmax, max_T);
+                else if (reg && nv <= 8192) k_idx_select_r<8><<<m, 1024, 0, st>>>(sc, c, n1, dpos, t1, nv, top_blocks, lmax, max_T);
+                else if (reg && nv <= 16384) k_idx_select_r<16><<<m, 1024, 0, st>>>(sc, c, n1, dpos, t1, nv, top_blocks, lmax, max_T);
+                else k_idx_select<<<m, 1024, 0, st>>>(sc, c, n1, dpos, t1, nv, top_blocks, lmax, max_T);
+            };
+            pick(scores, cl, nc);
+            static const int chk = env_int("NEO_SEL_CHECK", 0);  // test, windows: against k_idx_select, also on rounded scores, which tie at the cut
+            if (chk && T <= 16) {
+                static thread_local float* co = nullptr;
+                static thread_local int *c2 = nullptr, *n2 = nullptr;
+                if (!co) {
+                    CK(cudaMalloc(&co, (size_t)16 * nvmax * 4));
+                    CK(cudaMalloc(&c2, (size_t)16 * lmax * 4));
+                    CK(cudaMalloc(&n2, 64));
+                }
+                idx_sel_check(scores, nv, cl, nc, dpos, T, top_blocks, lmax, max_T, st);
+                for (float step : {0.01f, 0.25f, 4.f}) {
+                    k_coarse<<<256, 256, 0, st>>>(scores, co, (size_t)T * nv, step);
+                    pick(co, c2, n2);
+                    idx_sel_check(co, nv, c2, n2, dpos, T, top_blocks, lmax, max_T, st);
+                }
+            }
         }
     }
 }

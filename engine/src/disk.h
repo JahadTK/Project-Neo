@@ -63,6 +63,9 @@ public:
     bool load(const DiskConv& c, const std::vector<int>& pages, const std::vector<int>& page_slabs, int snap, int snap_slab);
     void erase(std::shared_ptr<DiskConv> c);
     void clear();
+    // Deletes the conversations that were last used older_s seconds ago or earlier (0: all), also those of other models and settings,
+    // but none that anything still holds: one a slot goes on with, one being read back or written. dry: only counts them.
+    void forget(double older_s, bool dry, long& n, size_t& bytes);
     void drain();  // until nothing is being written
     size_t pending_bytes();  // of RAM that is given back once written
     // the longest common start of `prompt` with a conversation that is still being written
@@ -75,6 +78,7 @@ public:
     struct Stats { size_t bytes = 0, written = 0, read = 0; long stored = 0, loaded = 0, evicted = 0, refused = 0, bad = 0; double last_write_s = 0, last_read_s = 0; };
     Stats stats();
     size_t limit() const { return limit_; }
+    void set_limit(size_t n);  // what is over it goes at once, the least recently used first
 
 private:
     SlabStore& s_;
@@ -95,6 +99,7 @@ private:
     Found read_index(const std::string& name, DiskConv& c);
     std::vector<DiskConv> others_;  // they count against the limit and go first
     void remove_files(const DiskConv& c);
+    static bool ours(const std::string& dir, const std::string& file);
     bool room(size_t n, const DiskConv* keep);
     size_t slot_bytes() const { return page_ > snap_ ? page_ : snap_; }
 };

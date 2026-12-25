@@ -51,6 +51,8 @@ FORMATS = {
     "ipv4": r"((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])",
 }
 MAX_LEN = 10000  # the largest minLength, maxLength, minItems, maxItems taken
+MAX_REGEX = 20000  # characters of a regular expression
+MAX_OBJECT = 8 << 20  # characters of an object's grammar: it grows with the square of the properties that may be left out
 
 
 class SchemaError(ValueError):
@@ -89,9 +91,11 @@ class Regex:
 
     def __init__(self, src, inside=False, where="regex"):
         self.s, self.i, self.inside, self.where = src, 0, inside, where
+        if len(src) > MAX_REGEX:
+            raise SchemaError(f"{where}: a regular expression of {len(src)} characters is too long (at most {MAX_REGEX})")
 
     def fail(self, msg):
-        raise SchemaError(f"{self.where}: {msg} (at character {self.i + 1} of {self.s!r})")
+        raise SchemaError(f"{self.where}: {msg} (at character {self.i + 1} of {self.s[:300]!r})")
 
     def compile(self):
         if self.s.startswith("^"):
@@ -143,16 +147,19 @@ class Regex:
     def _counted(self, take=False):
         j = self.i + 1
         k = j
-        while k < len(self.s) and self.s[k].isdigit():
+        while k < len(self.s) and self.s[k] in "0123456789":
             k += 1
         if k == j:
             return None
-        lo, hi = int(self.s[j:k]), None
+
+        def num(t):
+            return int(t) if len(t) < 10 else 10 ** 9
+        lo, hi = num(self.s[j:k]), None
         if k < len(self.s) and self.s[k] == ",":
             m = k + 1
-            while m < len(self.s) and self.s[m].isdigit():
+            while m < len(self.s) and self.s[m] in "0123456789":
                 m += 1
-            hi = int(self.s[k + 1:m]) if m > k + 1 else None
+            hi = num(self.s[k + 1:m]) if m > k + 1 else None
             k = m
         else:
             hi = lo
@@ -225,14 +232,12 @@ class Regex:
     @staticmethod
     def _minus(a, b, special):
         out, lo = [], ord(a)
-        for x in range(ord(a), ord(b) + 2):
-            if x > ord(b) or chr(x) in special:
+        for x in sorted(map(ord, special)):
+            if lo <= x <= ord(b):
                 if lo < x:
                     out.append((chr(lo), chr(x - 1)))
                 lo = x + 1
-            if x > 0x80 and x > ord(b):
-                break
-        return out
+        return out + ([(chr(lo), b)] if lo <= ord(b) else [])
 
     @staticmethod
     def _cc(c):
@@ -605,23 +610,22 @@ class Schema:
         names = list(props)
         exprs = [f'{lit(json.dumps(k, ensure_ascii=False))} ws ":" ws {self.expr(props[k], path + "/properties/" + k)} ws'
                  for k in names]
-        needed = [k in req for k in names]
-        # after(i): the properties from i on, when one has been written already (each comes with its comma)
-        tail = ""
-        tails = [""] * (len(names) + 1)
+        must = set(req)
+        needed = [k in must for k in names]
+        # tail: the properties after i, when one has been written already (each comes with its comma)
+        # first: from i on, none written yet; the first one written takes no comma. None: it may also be empty (nothing from i on
+        # is required)
+        tail, first = "", None
         for i in range(len(names) - 1, -1, -1):
+            this = f"{exprs[i]} {tail}".strip()
             one = f'"," ws {exprs[i]}'
             tail = f"{one} {tail}".strip() if needed[i] else f"( {one} )? {tail}".strip()
-            tails[i] = tail
-        # first(i): none written yet; the first one written takes no comma. None: it may also be empty (nothing from i on
-        # is required)
-        first = None
-        for i in range(len(names) - 1, -1, -1):
-            this = f"{exprs[i]} {tails[i + 1]}".strip()
             if needed[i]:
                 first = this
             else:
                 first = f"( {this} )?" if first is None else f"( {this} | {first} )"
+            if len(first) > MAX_OBJECT:
+                self.fail(path, f"too many properties that may be left out ({needed.count(False)}); make them required")
         r = self.name(path.split("/")[-1] or "object")
         self.rules[r] = f'"{{" ws {first} "}}"'
         return r
@@ -667,6 +671,7 @@ NOTED = set()  # the notes already in the log
 def _note(tool, param, keys):
     """One line in the log for what a strict tool asks for and the server does not hold the model to."""
     line = f"neo: strict tool {tool}, parameter {param}: not enforced: {', '.join(sorted(keys))}"
+    line = "".join(c if c.isprintable() else "?" for c in line)[:500]
     if keys and line not in NOTED and len(NOTED) < 1000:
         NOTED.add(line)
         print(line, file=sys.stderr, flush=True)

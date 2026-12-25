@@ -47,9 +47,11 @@ void gemm_set_dbg(int v);
 // k_gemmC (gemmc.cuh) for: 1 the dense lane-sliced types (NEO_GN_C), 2 Q8L (NEO_GN_CQ), 4 the experts (NEO_GN_CE); -1: the
 // environment's. Same results, bit for bit, with any of them.
 void gemm_set_c(int mask);
-bool gemm_c_expert(const DW& W);  // expert tiles of 64 tokens of W run in k_gemmC
+bool gemm_c_expert(const DW& W);
+bool gemm_takes_halves();  // expert tiles of 64 tokens of W run in k_gemmC
 
 // moe[t] = sum_slot w[t][slot] * yp[t*n_used + slot]
+void moe_combine_shared(const float* yp, const float* w, const float* sh, const float* sg, float* moe, int T, int n_embd, cudaStream_t st);  // 8 experts a token
 void moe_combine(const float* yp, const float* w, float* moe, int T, int n_used, int n_embd, cudaStream_t st);
 
 }  // namespace neo

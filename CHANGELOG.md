@@ -1,5 +1,150 @@
 # Changes
 
+## 1.0.0 (2026-12-24)
+
+**What to know before the update**
+
+- Your settings are carried over and the old file is kept; `./neo update --rollback` puts it back.
+- **Without an `alias` of your own, the model's name for apps changes** from `qwen4-35b-a3b` to `qwen4-35b-a3b-iq3_xxs` (or the name of the file you use). The old name
+  goes on working: a name Neo does not know goes to the model that was loaded first.
+- **`./neo load` takes the model's name first**: `./neo load ista 0,1` instead of `./neo load 0,1`. `./neo config variant`, `gpus` and `alias` are gone, and say what to type instead.
+- Conversations stored on the drive are read again once.
+- An app that sent a setting Neo does not support gets an error now instead of an answer without it.
+- If you use the Hardware tab, run `sudo ./neo hardware enable` once.
+
+**New**
+
+- **Load any model on any card, or on two linked cards, side by side behind one address.** On the web page's Monitor, pick the model and the
+  card or cards; two cards that work as one are drawn linked. In a terminal:
+
+  | | |
+  | --- | --- |
+  | `./neo load ista 0` | the model on card 0 |
+  | `./neo load q4 1+2` | the larger one on cards 1 and 2 as one, beside it |
+  | `./neo load ista 0,1` | a copy on each card |
+  | `./neo load q4 0+1 --switch` | what is in the way is unloaded first |
+  | `./neo unload q4`, `./neo unload ista 1` | take it off; take off only the copy on card 1 |
+  | `./neo models`, `./neo get q4` | see all of them; download one |
+
+  Without cards named, Neo picks free ones that fit. What is loaded comes back at the next start. Every model runs in a process of its own, so a fault in
+  one leaves the others running.
+- **A larger model for two P100s: `q4`** (Unsloth's UD-Q4_K_XL, 24.7 GB, with its own n-gram table of 11.5 GB). Each card holds half of it and both work on
+  every token. It has everything the others have: up to four conversations at once, contexts to 1M (896K each with four at 16 bits), stored conversations and
+  images. Two cards need 16 GB each. It also runs on one 16 GB card, with a part of its experts in 23 GB of system memory:
+  under half the writing speed and a quarter of the reading speed. On two cards it writes 168 tokens a second (fresh text) and 349 to 375 in edits, and reads 2,239;
+  two linked cards make the other files faster too: 1.4 times in writing fresh text, 1.7 times in edits and twice in reading, nearly as fast as `q4` there.
+- **Each model and quant has its own name for apps**: `qwen4-35b-a3b-iq3_xxs`, `swift-qwen4-35b-a3b-iq3_xxs`, `qwen4-35b-a3b-iq2_s` and `qwen4-35b-a3b-q4_k_xl`.
+  `/v1/models` lists every model that is on this computer, the loaded ones first, each with its own context, images, tools and reasoning levels, and a `status`
+  that says whether it is loaded; so an app can be set up for all of them once. A model that is not loaded gives a clear error and is never
+  answered by another one; a name Neo does not know goes to the model that was loaded first. **If you had set `alias`, that name stays.**
+- **The IQ2_S model file: `./neo get iq2s`, then `./neo load iq2s`** (13.4 GB, from the same repository). 2.1 GB smaller on the card, so longer
+  contexts fit (four conversations of 1M at 16 bits, two at 32), at a cost in accuracy: perplexity 1 to 3% higher than the default file.
+  It holds IQ1_S matrices, which earlier versions refused ("unsupported type 19"); they are loaded as IQ1_M, the same values to the bit.
+  A file with a type Neo does not read now says which type and in which tensor.
+- **The 12 GB P100 works.** It cannot hold the whole model, so the experts used last stay on the card (about 180 of each layer's 256 with one
+  conversation) and the others are fetched from system memory when a token needs them. The answers are the same to the last bit. Setup, `./neo doctor`,
+  `load`, loading on request and the web page accept the card; there is nothing to set, and it can be used beside 16 GB cards. It needs 12.6 GB of
+  system memory that stay reserved, once for all cards; a start without them says so. The contexts are 1M with one to three conversations at once and
+  760K with four. On a 16 GB card held to 12 GB, writing was 6% slower than with all 16 (11% when the
+  topic changes with every answer, 15% with four conversations) and reading as fast; the real card's own memory is also a quarter slower, which we could not measure. Nothing changes on 16 GB cards: with the whole model on the card the same code runs as before.
+- **Longer contexts with several conversations on a card: 1M each with two, 1,017K with three, 669K with four** (before: 467K, 283K
+  and 187K). With long contexts the model searches an index of the whole conversation at every token, so that index has to stay on
+  the card, and it was what limited the slots. The new setting `index_bits` (Context index on the web page) says how precisely it is
+  kept: `32` bits a number as before, `16` or `8`. It raises or lowers the longest context, depending on the slots:
+
+  | Conversations at once | 32 bits | 16 bits | 8 bits |
+  | ---: | ---: | ---: | ---: |
+  | 1 | 1M | 1M | 1M |
+  | 2 | 467K | 925K | 1M |
+  | 3 | 283K | 549K | 1,017K |
+  | 4 | 187K | 361K | 669K |
+
+  **`auto`, the default, takes 16 bits, or 8 where 16 do not fit.** Only the index is rounded, never the text the model reads: in our
+  recall tests 16 and 8 bits did as well as 32 (the wiki has the figures). Writing is as fast. Reading is too, and near the limit of
+  32 bits faster, because more of the card is left for it: with three conversations of 256K, 1,060 instead of 750 tokens a second.
+  `./neo status`, the log and the web page say which precision runs. **After the update, conversations stored on the drive are read
+  again once**, and long answers can differ from 0.11.0's in places. `./neo config index_bits 32` keeps everything as it was, to the last bit.
+- **The web page's context list goes by the memory that is free**, on the chosen cards and in the computer. Sizes that cannot start are grey
+  and say why: the index setting or the number of conversations that would make them fit, another program on a card, or the system
+  memory needed. The list follows the cards, the slots and the index as they are changed.
+- **System memory is counted for all cards together.** Three cards with two conversations of 1M each can come to 78 GB. `./neo config` and
+  `./neo start` and the web page say so when full conversations would need more than is free, or when the n-gram table would then no longer fit beside
+  them (it is partly read from the drive then: slower writing, the same answers). They only warn: conversations that never get that long are fine.
+- **Settings of one model: `./neo config q4.context 256K`**, and the same for `slots`, `index_bits`, `cards`, `alias` and `model`. Without one, the
+  general setting counts. **Your `neo.conf` is carried over**: `variant`, `gpus`, `model` and `alias` become settings of the model you had. The old file is kept, and
+  `./neo update --rollback` puts it back. Conversations stored on the drive move to a folder of their model;
+  `conversations_disk` is the space for all models together.
+- **A request can load its model: `./neo config load_on_request last`** (Load when a request comes, on the web page; off by default).
+  A request for a model that is not loaded loads it and waits, usually 10 to 60 seconds, longer for `q4`; others that come meanwhile wait for the same
+  load, and streams get their signs of life. `last` takes the cards that model had last, `first` the first free ones that fit. A request never takes a card from
+  another model or another program. Nothing else loads it: not the start, status, `/v1/models`, token counting or the web page. If no
+  card is free or the load fails, requests get an error that says why, and a failed load is not tried again for half a minute. **After `./neo
+  unload` or Unload on the page, requests load nothing** until the model is loaded by hand again (or the server restarts): whoever unloads it wants the card.
+  **`after_unload`** (After unloading by hand, on the page) changes that: `wait`, the default, is that rule; `load` lets the next request load it again, as after
+  `idle_unload`. The error requests get, `./neo status` and the page say which it is and how to change it.
+- **A model can go off its cards when nobody uses it: `./neo config idle_unload 30`** (Unload when idle after, on the web page, where it
+  applies at once). After that many minutes without a request to it, a model is taken off its cards, so that other programs can use
+  them; the server goes on. 0, the default, is never. Status, metrics and the web page do not count as requests, an answer
+  that takes longer than the limit is finished, and a request that comes as the model goes gets the error "No model is loaded" with the reason, never
+  half an answer. Conversations are kept as with `./neo unload`: 2,048 tokens or more on the drive if `conversations_disk` is on,
+  otherwise they are read again. This works with `load_at_start = on` too.
+- The Monitor shows the highest writing and reading speed so far, of all cards together. It is kept across restarts.
+- **Updating from the web page**: "Check for updates" now has an "Update" button. It does what `./neo update` does: the new version is downloaded while the
+  server goes on, answers in progress are finished, the new version is tested on your card, and it replaces the old one only if that went well. The page shows
+  the steps, and "Go back" undoes the last update.
+- **Stored conversations can be deleted: `./neo forget`**, or "Delete conversations…" on the web page (Advanced, Conversations). It says how many
+  there are and asks first (`--yes` does not), and deletes those in memory, on the cards and on the drive, and the responses kept
+  for `previous_response_id`. One that a request is using stays. It works with the model loaded, unloaded, or the server stopped.
+  **`conversations_days`** deletes conversations by itself that were not used for so many days (0, the default: never).
+- **A small n-gram table: `./neo config ngram_table small`** (21.8 GB instead of 41; `./neo setup --ngram-table small`). The same
+  table as released, rounded to 8 bits a number (Q8_0, from the same repository): its rows are 0.5% off, and in our tests answers were as
+  good (perplexity on code and documentation within 0.1%). It fits in the memory of computers that would read the full one from the
+  drive; setup asks there. The full table stays the default. Conversations stored with the other table are read again.
+- **`presence_penalty`, `frequency_penalty`, `repetition_penalty` and `logit_bias` work** in chat completions, `/v1/completions` and the
+  Responses API; until now they were ignored without a word. They count the answer's tokens, the repetition penalty also the prompt's.
+  Control tokens (the ends of reasoning, of a call or of the answer) get no penalty, so tool calls and JSON stay whole. A request without them
+  runs exactly as before.
+- **`./neo report`** writes one text file for a bug report: the check of `./neo doctor`, the settings, the running server, the cards'
+  error messages and the log of this start and the one before. It sends nothing. Names, paths, addresses, keys and conversation text
+  are left out: requests are only counted, and the log keeps only words that Neo's own source contains.
+- **`./neo bench`** measures the running server in about four minutes: writing, reading 4K, 16K and 48K tokens, and several
+  conversations at once. The texts are the same for everybody and answers have a fixed length, so results can be compared; it prints a table to share.
+- The Monitor's prompt reading speed is the total of all cards, models and conversations, as the writing speed is. Before, it was the average of the prompts read.
+- `GET /health` also names the loaded models and those that failed, with the reason; `/metrics` has `neo_model_ready` for each model, and the model on each card's figures.
+- **`NEO_TEST_VRAM=MiB`** (tests): the engine and setup behave as if each card had only so much memory, in every size decision; a list
+  (`0,12190`) is one for each card. `12190` stands for the 12 GB P100. **`engine/tools/p100_check`** measures a card and its computer without a
+  model: the memory a program gets, its speed, the computer's memory speed and latency, the PCIe link and its speed both ways, also while the
+  processor reads memory, and the expert kernels on made-up weights.
+- **Several cards share the token embedding too.** With the n-gram table on the drive, each card kept 1 GB of its own in system memory. Now everything
+  but a card's small working buffers is there once, whatever the number of cards.
+- **A conversation's next turn no longer rereads the last answer** when the model wrote a word in unusual tokens. It cost the length of the answer,
+  in about one of ten turns; the answers were right.
+- **Settings that change an answer and are not supported are refused**, with their name and what to use instead (`typical_p`, `mirostat`, `best_of`,
+  `suffix`, `functions`, `guided_json` and others). Their neutral values, hints and labels such as `user` or `metadata`, and fields Neo does
+  not know are accepted as before. **An app that sent such a setting got an answer without it until now, and gets an error from 1.0.0 on.**
+- **Security: a review of the server, the web page, setup and the hardware helper.** Nothing changes for apps, `./neo` or the web page in
+  normal use.
+  - Without an API key, web pages of other sites could change settings through the browser of someone who has Neo running. They no longer
+    can. One case needs a step: a server without a key that is opened **under a domain name of its own** (behind a proxy, say) shows its
+    settings and figures only after `./neo config extra_args '--allowed-host neo.example.com'`, or with a key. Addresses, names without a dot
+    and names such as `neo.local`, `neo.lan` or Tailscale's go on as before, and so do all apps.
+  - The hardware helper refuses web pages too. **If you use it, run `sudo ./neo hardware enable` once after the update**: the helper is a copy
+    that `./neo update` does not replace.
+  - `image_fetch` never fetches from the server's own computer (127.0.0.1 and the like), and an image may take a minute at most.
+  - Requests, grammars and schemas made to be deep, long or slow end with an error; some of them ended or stalled the whole server. At most 512
+    connections at once, 128 from one other computer.
+  - The chat template that comes with a model file runs in a sandbox, and sizes in model files and stored conversations are checked before use.
+  - A key set on the web page is not visible in the computer's process list any more; the page cannot set `--lib`; other sites cannot show the page in a frame.
+  - `./neo forget` also drops the text of recent tool calls, which the server kept in memory.
+
+**Fixed**
+
+- With two Project Neo folders on one computer, `./neo start` in the second used the first one's service, and `./neo service on` replaced
+  it. A folder now leaves another one's service alone and says so.
+- At its start the server deleted unfinished files in the conversations folder by a loose rule, so a file of yours called for example
+  `neo-notes.dat` or `neo-x.tmp` in a folder you chose would have gone too. Now only files with exactly Neo's own names count, and links are never followed.
+- A prompt as long as the one before it could show a reading speed of millions of tokens a second for a moment.
+
 ## 0.11.1 (2026-12-22)
 
 - **Images are encoded on the card: about 0.6 seconds for a photo**, against 6 to 7 on a processor with AVX2 or AVX-512 and more than two minutes on

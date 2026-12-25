@@ -45,7 +45,13 @@ def guard(v):
 
 class PromptEncoder:
     """Rendered template text to token ids. special: {text: id} of the control tokens; tokenizer: with them, as for raw prompts;
-    plain_tokenizer: the same without them."""
+    plain_tokenizer: the same without them.
+
+    The model now and then writes a word in other tokens than the tokenizer gives for it (" B" + "enny", not " Benny"). Sent back by the
+    client, the same text would then be other tokens than the ones the card holds, and the answer would be read again from its start. So
+    wrote() keeps the tokens of such a piece of an answer (the text between two control tokens), and the same piece gets them again.
+    They are plain tokens, never control tokens. Forgetting one only costs the reading."""
+    KEEP = 1 << 24  # characters of pieces kept, the ones used longest ago given up first
 
     def __init__(self, special, plain_tokenizer):
         if not all(t.startswith("<") for t in special):
@@ -53,6 +59,8 @@ class PromptEncoder:
         self.special = special
         self.tok = plain_tokenizer
         self.find = re.compile("|".join(re.escape(t) for t in sorted(special, key=len, reverse=True)))
+        self.control = frozenset(special.values())
+        self.own, self.size, self.lock = OrderedDict(), 0, threading.Lock()  # {piece of an answer: the tokens the model wrote it in}
 
     def __call__(self, text):
         ids, pos = [], 0
@@ -65,7 +73,51 @@ class PromptEncoder:
 
     def _plain(self, s, ids):
         if s:
-            ids += self.tok.encode(s.replace(GUARD, ""), add_special_tokens=False).ids
+            s = s.replace(GUARD, "")
+            if self.own:
+                with self.lock:
+                    got = self.own.get(s)
+                    if got is not None:
+                        self.own.move_to_end(s)
+                if got is not None:
+                    ids += got
+                    return
+            ids += self.tok.encode(s, add_special_tokens=False).ids
+
+    def wrote(self, prompt, ids):
+        """An answer is written: ids, after the tokens of prompt."""
+        at = len(prompt)
+        while at and prompt[at - 1] not in self.control:  # its first piece begins in the prompt: what the template put before it
+            at -= 1
+            if len(prompt) - at > 4096:
+                return  # a raw text without control tokens
+        piece, whole = [], list(prompt[at:]) + list(ids)
+        for t in whole + [None]:
+            if t is not None and t not in self.control:
+                piece.append(t)
+                continue
+            if piece:
+                self._keep(piece)
+            piece = []
+
+    def forget(self):
+        with self.lock:
+            self.own.clear()
+            self.size = 0
+
+    def _keep(self, piece):
+        s = self.tok.decode(piece, skip_special_tokens=False)
+        same = "\ufffd" in s or self.tok.encode(s, add_special_tokens=False).ids == piece  # (half a character: no text gives it back)
+        with self.lock:
+            if s in self.own:
+                self.size -= len(s)
+                del self.own[s]
+            if same or len(s) > self.KEEP // 4:
+                return
+            self.own[s] = piece
+            self.size += len(s)
+            while self.size > self.KEEP:
+                self.size -= len(self.own.popitem(last=False)[0])
 
 
 class ToolError(ValueError):
@@ -435,6 +487,10 @@ class History:
     def get(self, cid):
         with self.lock:
             return self.by_id.get(cid)
+
+    def clear(self):
+        with self.lock:
+            self.by_id.clear()
 
 
 HISTORY = History()

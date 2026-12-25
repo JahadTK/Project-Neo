@@ -1,0 +1,5 @@
+fresh               115.41     66.45  tok/s
+edit py             193.98    110.65  tok/s
+edit md             205.14     115.8  tok/s
+long read          1092.64    1012.1  tok/s
+long, write        93.4237      61.5  tok/s

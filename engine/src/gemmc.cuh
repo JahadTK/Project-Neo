@@ -18,6 +18,8 @@
 namespace neo {
 
 template <int T> __host__ __device__ constexpr bool gc_dense() { return ls_type<T>() || T == T_Q8L; }
+// K-quant experts in their file layout (the halves of two cards, duo.h): expert tiles; rows of 16-byte aligned blocks
+template <int T> __host__ __device__ constexpr bool gc_kq() { return T == T_Q4_K || T == T_Q5_K || T == T_Q6_K; }
 
 // 8 nibbles (value e at bit 4 e) -> 4 fp16 pairs. The byte e0 | e1 << 4 under the exponent byte 0x66 in both halves, masked:
 // the bits of 1536 + e0 and 1536 + 16 e1. Times (1, 1/16) minus (1536, 96): exactly (e0, e1).
@@ -51,10 +53,31 @@ struct GcRaw {
     uint4 w;  // packed values
     uint4 a;  // scale fields
     uint32_t s;
+    uint4 w2, h, h2;  // K-quants: the second 16 bytes, the high bits
 };
 template <int T>
 __device__ __forceinline__ void gc_load(const uint8_t* __restrict__ row, int i, int ph, int h, GcRaw& r) {
-    if constexpr (T == T_Q8L) {
+    if constexpr (h_type<T>()) {  // the fields of the base type (below) where half.cuh puts them
+        constexpr int B = h_base<T>();
+        const uint8_t* s = row + 16 * i;
+        if constexpr (B == T_2SL) {
+            r.w.x = __ldg((const uint32_t*)s + 2 + ph);
+            r.w.y = __ldg((const uint32_t*)(ph ? row + 64 + 4 * i : s + 12));
+            r.w.z = __ldg((const uint32_t*)s + ph);
+            r.s = __ldg((const uint16_t*)(row + 64 + 4 * i) + 1);
+        } else {
+            const uint2 v = __ldg((const uint2*)s + ph);
+            r.w.x = v.x, r.w.y = v.y;
+            if constexpr (B == T_3XXL) r.w.z = __ldg((const uint32_t*)(row + 64 + 8 * i) + ph);
+            if constexpr (B == T_2XSL) r.s = __ldg((const uint16_t*)(row + 64) + i);
+            if constexpr (B == T_I3L8) {
+                r.w.z = __ldg((const uint16_t*)(ph ? row + 96 + 2 * i : s + 8));
+                r.w.w = __ldg((const uint32_t*)(row + 64 + 8 * i) + ph);  // signs
+                r.s = __ldg(row + 104 + i);
+            }
+        }
+        r.a.x = __ldg((const uint16_t*)(row + h_doff<B>()));
+    } else if constexpr (T == T_Q8L) {
         const uint8_t* b = row + (i >> 2) * 272;
         r.w = __ldg((const uint4*)(b + 64 * (i & 3) + 32 * ph + 16 * h));
         r.s = __ldg((const uint16_t*)(b + 256) + 2 * (i & 3) + ph);
@@ -80,6 +103,18 @@ __device__ __forceinline__ void gc_load(const uint8_t* __restrict__ row, int i, 
             r.s = __ldg(aux + l);
             r.a.x = a4.x, r.a.y = a4.y;
         }
+    } else if constexpr (gc_kq<T>()) {
+        const int g = i & 3;
+        const uint8_t* b = row + (i >> 2) * (T == T_Q6_K ? 210 : T == T_Q5_K ? 176 : 144);
+        const uint4* q = (const uint4*)(b + (T == T_Q6_K ? 64 * (g >> 1) + 32 * ph : (T == T_Q5_K ? 48 : 16) + 32 * g));
+        r.w = __ldg(q), r.w2 = __ldg(q + 1);
+        if constexpr (T != T_Q4_K) {
+            const uint4* h = (const uint4*)(b + (T == T_Q6_K ? 128 + 32 * (g >> 1) : 16));
+            r.h = __ldg(h), r.h2 = __ldg(h + 1);
+        }
+        if constexpr (T == T_Q6_K) r.a.x = __ldg((const uint16_t*)(b + 208)), r.a.y = __ldg((const uint32_t*)(b + 192) + g);
+        else r.a = __ldg((const uint4*)b);
+        r.s = g;
     } else if constexpr (d2_type<T>()) {
         const int l = i & 7;
         const uint8_t* c = row + (i >> 3) * d2_chunk<T>();
@@ -228,6 +263,35 @@ __device__ __forceinline__ void ge_dec(const GcRaw& r, int ph, int hh, uint4& v0
             if (e) v1 = v;
             else v0 = v;
         }
+    } else if constexpr (gc_kq<T>()) {  // d: the scale, or for a type with a min the scale (hh = 0) and the min (hh = 1)
+        const int g = r.s;
+        const uint4 w = hh ? r.w2 : r.w, h = hh ? r.h2 : r.h;
+        const uint32_t ws[4] = {w.x, w.y, w.z, w.w}, hs[4] = {h.x, h.y, h.z, h.w};
+        const uint32_t cu = T == T_Q6_K ? 0x66206620u : 0x66006600u;  // 1536, and Q6_K's 32
+        uint32_t o[8];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            uint32_t b;
+            if constexpr (T == T_Q4_K) b = (ws[k] >> (4 * ph)) & 0x0f0f0f0fu;
+            else if constexpr (T == T_Q5_K) b = ((ws[k] >> (4 * ph)) & 0x0f0f0f0fu) | (((hs[k] >> (2 * g + ph)) & 0x01010101u) << 4);
+            else b = ((ws[k] >> (4 * (g & 1))) & 0x0f0f0f0fu) | (((hs[k] >> (4 * (g & 1) + 2 * ph)) & 0x03030303u) << 4);
+#pragma unroll
+            for (int p = 0; p < 2; ++p) {  // the bits of 1536 + value
+                const uint32_t u = __byte_perm(b, 0x66666666u, p ? 0x4342 : 0x4140);
+                const half2 f = __hsub2(*(const half2*)&u, *(const half2*)&cu);
+                o[2 * k + p] = *(const uint32_t*)&f;
+            }
+        }
+        v0 = make_uint4(o[0], o[1], o[2], o[3]);
+        v1 = make_uint4(o[4], o[5], o[6], o[7]);
+        if constexpr (T == T_Q6_K) {
+            d = gn_h(r.a.x) * (int8_t)(r.a.y >> (8 * (2 * ph + hh)));
+        } else {
+            const int j = 2 * g + ph;  // 6-bit scale (hh = 0) or min (hh = 1) of 32 values
+            const uint32_t u = hh ? r.a.z : r.a.y;
+            const uint32_t sc = j < 4 ? (u >> (8 * j)) & 63 : ((r.a.w >> (8 * (j - 4) + 4 * hh)) & 15) | (((u >> (8 * (j - 4) + 6)) & 3) << 4);
+            d = gn_h(hh ? r.a.x >> 16 : r.a.x & 0xffff) * sc;
+        }
     } else if constexpr (T == T_IQ1_M) {  // as dqi: q = 8 g - 7 or 8 g - 9, g the grid's nibbles; d exact
         const uint32_t a = r.a.x, b = r.a.y, ib16 = 2 * r.s + hh;
         const uint32_t su = ((a >> 12) & 0xf) | ((a >> 24) & 0xf0) | ((b >> 4) & 0xf00) | ((b >> 16) & 0xf000);
@@ -333,13 +397,14 @@ __device__ __forceinline__ void ge_stage(const GeRaw<N>& g, int ph, GcRaw& r) {
 }
 
 // N = 0: a stage's weights are loaded for that stage alone; 4: GeRaw
-template <int T, int N>
+template <int T0, int N>
 __global__ void __launch_bounds__(256, 1) k_gemmC(const uint8_t* __restrict__ W, size_t rb, size_t eb, int K, int M,
                                                   const __half* __restrict__ Xh, const float* __restrict__ sinv,
                                                   const float* __restrict__ xs16, const int* __restrict__ xrow,
                                                   float* __restrict__ Y, int ldy, const int* __restrict__ yrow,
                                                   const GTile* __restrict__ tiles, const int* __restrict__ ntiles, int mode,
                                                   float* __restrict__ part, size_t pstride, int swapxy) {
+    constexpr int T = h_base<T0>();  // a half (half.cuh) differs in gc_load only
     constexpr bool DENSE = gc_dense<T>(), MIN = gh_min<T>();
     constexpr int FL = gn_flush<T>();
     constexpr int BM = DENSE ? 128 : 256, BT = DENSE ? 128 : 64, RM = 8, RT = 8, NTX = BT / RT, NTY = BM / RM;
@@ -347,20 +412,21 @@ __global__ void __launch_bounds__(256, 1) k_gemmC(const uint8_t* __restrict__ W,
     // a block may use 48 KB of shared memory, which 256 + 64 rows of 72 bytes leave 3 KB of for the tables.
     constexpr int RB = DENSE ? 80 : 72;
     constexpr int XO = BM * RB, SB = (BM + BT) * RB;
-    static_assert(2 * SB + (DENSE ? (T == T_I4L ? 1024 : 4) : gc_tab_words<T>() * 4) <= 48 * 1024, "shared memory");
+    constexpr bool NOTAB = DENSE || gc_kq<T>();
+    static_assert(2 * SB + (NOTAB ? (T == T_I4L ? 1024 : 4) : gc_tab_words<T>() * 4) <= 48 * 1024, "shared memory");
     static_assert(NTX * NTY == 256 && !(MIN && FL == 16), "tile");
     const int tix = swapxy ? blockIdx.x : blockIdx.y;
     if (tix >= *ntiles) return;
     const GTile tl = tiles[tix];
     const int m0 = (swapxy ? blockIdx.y : blockIdx.x) * BM;
     __shared__ __align__(16) char sm[2 * SB];
-    __shared__ __align__(16) uint32_t tabs[DENSE ? 1 : gc_tab_words<T>()];
+    __shared__ __align__(16) uint32_t tabs[NOTAB ? 1 : gc_tab_words<T>()];
     __shared__ uint32_t i4t[T == T_I4L ? 256 : 1];
     const int tid = threadIdx.x;
     QTab tb;
     GlTab tg;
     if constexpr (d2_type<T>()) tg = gc_tab_load<T>(tabs);
-    else if constexpr (!DENSE && T != T_IQ1_M) tb = qtab_load<T>(tabs);
+    else if constexpr (!NOTAB && T != T_IQ1_M) tb = qtab_load<T>(tabs);
     if constexpr (T == T_I4L) i4t[tid] = gn_pair(kvalues_iq4nl[tid & 15], kvalues_iq4nl[tid >> 4]);
     const int tx = tid % NTX, ty = tid / NTX;
     half2 ah[RM][RT];
@@ -392,7 +458,7 @@ __global__ void __launch_bounds__(256, 1) k_gemmC(const uint8_t* __restrict__ W,
         for (int u = 0; u < XN; ++u) xv[u] = __ldg(p + u);
         if constexpr (MIN) xsm = __ldg((const float2*)(sml + (k >> 4)));
         xsi = __ldg(sil + (k >> 8));
-        if constexpr (N == 0) gc_load<T>(wr, k >> 6, (k >> 5) & 1, wh, raw);
+        if constexpr (N == 0) gc_load<T0>(wr, k >> 6, (k >> 5) & 1, wh, raw);
     };
     constexpr int NS = N ? 2 * N : 1;  // stages per load
     constexpr int NL = 4;
@@ -413,7 +479,7 @@ __global__ void __launch_bounds__(256, 1) k_gemmC(const uint8_t* __restrict__ W,
             }
             gc_store<DENSE>(wst + bo + 32 * hh, v0);
             gc_store<DENSE>(wst + bo + 32 * hh + 16, v1);
-            if (DENSE || FL == 16 || hh == 0) *(float*)(wsd + bo + 4 * hh) = d;
+            if (DENSE || FL == 16 || gc_kq<T>() || hh == 0) *(float*)(wsd + bo + 4 * hh) = d;
         }
 #pragma unroll
         for (int u = 0; u < XN; ++u) gc_store<DENSE>(xst + bo + 16 * u, xv[u]);

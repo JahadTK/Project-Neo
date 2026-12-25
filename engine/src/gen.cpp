@@ -32,6 +32,7 @@ Generator::Generator(Model& m, const GenOptions& o, int snapshots, Generator* sa
 }
 
 Generator::~Generator() {
+    if (adj_) cudaFreeHost(adj_);
     leave_card();
     disk.reset();  // finishes writing; stored conversations stay for the next start
     if (lot_.use_count() == 1) {  // the last conversation slot of the card
@@ -53,6 +54,31 @@ void Generator::drop_snaps(std::vector<Snap>& v, int above) {
 void Generator::free_conv(Conv& c) {
     for (int id : c.pages) m_.store->unref(id);
     drop_snaps(c.snaps, -1);
+}
+
+void Generator::forget(double older_s, bool dry, long& n, size_t& bytes) {
+    {
+        std::lock_guard<std::mutex> l(idle_mu_);  // no request can begin here meanwhile
+        if (!serving_ && !seq_.empty() && now_s() - active_at_ >= older_s) {
+            ++n, bytes += (seq_.size() / PAGE_TOKENS + 1) * m_.store->slab_bytes(SlabStore::PAGE);
+            if (!dry) reset();
+        }
+    }
+    if (slot > 0) return;  // the card's slots share one list: its first slot answers for it
+    std::lock_guard<std::mutex> l(parked_mu_);
+    for (auto it = parked_.begin(); it != parked_.end();) {
+        if (now_s() - it->used < older_s) {
+            ++it;
+            continue;
+        }
+        ++n, bytes += conv_bytes(*it);
+        if (dry) {
+            ++it;
+            continue;
+        }
+        free_conv(*it);
+        it = parked_.erase(it);
+    }
 }
 
 void Generator::drop_parked() {
@@ -599,6 +625,7 @@ void Generator::force(int tok) {
     seq_.push_back(last_);
     last_ = tok;
     if (constraint) constraint->advance(tok);  // forced: it counts whether the constraint takes it or not
+    if (adjust.on) adj_write(tok);
 }
 
 // the row drawn again among the tokens the constraint allows. The mask may be a superset (constrain.cpp, fill): a token it
@@ -1000,7 +1027,8 @@ int Generator::prefill(const std::vector<int>& prompt, const SampleParams& sp, u
     loop_secs = 0;
     int tok;
     const uint64_t sd = seed_ ^ (++ncall_ * 0x2545F4914F6CDD1Dull);
-    m_.sample(1, sp_, sd, &tok, nullptr);
+    if (adjust.on) adj_begin(prompt);
+    m_.sample(1, sp_, sd, &tok, nullptr, nullptr, adjust.on ? adj_ : nullptr, &adj_par_);
     cons_stats = ConstraintStats();
     if (constraint) {
         const double t0 = now_s();
@@ -1009,6 +1037,7 @@ int Generator::prefill(const std::vector<int>& prompt, const SampleParams& sp, u
         cons_stats.ms += (now_s() - t0) * 1e3;
     }
     last_ = tok;
+    if (adjust.on) adj_write(tok);
     lp_out.clear();
     if (logprobs_k >= 0) {
         lp_out.resize(1);
@@ -1018,12 +1047,50 @@ int Generator::prefill(const std::vector<int>& prompt, const SampleParams& sp, u
     return computed;
 }
 
+// ---- penalties and logit_bias (sample.h, adjust_rows)
+int Generator::adj_entry(int tok) {
+    if (tok < 0 || tok >= (int)adj_at_.size()) return -1;  // an image's token
+    if (adj_at_[tok] < 0) {
+        adj_at_[tok] = adj_par_.n;
+        const bool c = tok < (int)adjust.control.size() && adjust.control[tok];
+        adj_[adj_par_.n++] = {tok, 0.f, 0, c ? ADJ_CONTROL : 0};
+    }
+    return adj_at_[tok];
+}
+void Generator::adj_write(int tok) {
+    const int i = adj_entry(tok);
+    if (i >= 0) ++adj_[i].count;
+}
+void Generator::adj_begin(const std::vector<int>& prompt) {
+    const int V = m_.hp.n_vocab;
+    if (!adj_) CK(cudaHostAlloc((void**)&adj_, (size_t)V * sizeof(AdjEntry), cudaHostAllocDefault));  // 4 MB of system memory, for the first such request
+    adj_at_.assign(V, -1);
+    adj_par_ = AdjPar();
+    adj_par_.presence = adjust.presence, adj_par_.frequency = adjust.frequency, adj_par_.repetition = adjust.repetition;
+    for (auto& b : adjust.bias) {
+        const int i = adj_entry(b.first);
+        if (i >= 0) adj_[i].bias += b.second;
+    }
+    const size_t from = adjust.out_from < 0 ? prompt.size() : std::min(prompt.size(), (size_t)adjust.out_from);
+    if (adjust.repetition != 1.f)
+        for (size_t k = 0; k < from; ++k) {
+            const int i = adj_entry(prompt[k]);
+            if (i >= 0) adj_[i].flags |= ADJ_PROMPT;
+        }
+    if (adjust.repetition != 1.f || adjust.presence != 0.f || adjust.frequency != 0.f)
+        for (size_t k = from; k < prompt.size(); ++k) adj_write(prompt[k]);
+}
+
 static double g_t[6];
+static long g_win[17], g_acc[17];  // by window size: steps, tokens they gave
 static const bool g_prof = getenv("NEO_GEN_PROF") != nullptr;
 void gen_prof_dump() {
     if (g_prof)
         fprintf(stderr, "gen profile s: lookup %.3f mtp_draft %.3f verify %.3f commit %.3f catchup %.3f\n", g_t[0],
                 g_t[1], g_t[2], g_t[3], g_t[4]);
+    if (g_prof)
+        for (int k = 1; k <= 16; ++k)
+            if (g_win[k]) fprintf(stderr, "gen profile window %d: %ld steps, %.2f tokens a step\n", k, g_win[k], (double)g_acc[k] / g_win[k]);
 }
 
 // Draft length: choose K to maximize expected tokens per unit of time, (1 + sum_k a^k) / cost(K + 1), with a the
@@ -1191,7 +1258,9 @@ int Generator::step_finish(std::vector<int>& out) {
     const RowPen& pen = plan_.pen;
     int s[32];
     const uint64_t sd = seed_ ^ (++ncall_ * 0x2545F4914F6CDD1Dull);
-    m_.sample(1 + K, sp_, sd, s, nullptr, any_pen ? &pen : nullptr);
+    if (adjust.on)
+        for (int j = 0; j < K; ++j) adj_entry(d[j]), adj_par_.d[j] = d[j];
+    m_.sample(1 + K, sp_, sd, s, nullptr, any_pen ? &pen : nullptr, adjust.on ? adj_ : nullptr, &adj_par_);
     const double tv = (now_s() - plan_.t0) * 1e3;
     if (constraint) {
         // row j decides the token after the drafts before it: each row's token in the state those drafts lead to, drawn again
@@ -1224,6 +1293,12 @@ int Generator::step_finish(std::vector<int>& out) {
         budget -= i + 1;
     }
     const int n = i + 1;  // tokens consumed: last_ and the accepted drafts
+    if (g_prof) {
+        static long steps = 0;
+        ++g_win[K + 1], g_acc[K + 1] += n;
+        static const long every = std::max(1, atoi(getenv("NEO_GEN_PROF")) > 1 ? atoi(getenv("NEO_GEN_PROF")) : 1000);
+        if (++steps % every == 0) gen_prof_dump();
+    }
     if (K > 0) m_.commit(n);
     lap(3);
     if (opt_.mtp && m_.opt.load_mtp) m_.mtp_catchup(in.data(), n, pos);
@@ -1236,6 +1311,10 @@ int Generator::step_finish(std::vector<int>& out) {
     for (int k = 0; k < i; ++k) out.push_back(d[k]);
     out.push_back(s[i]);
     last_ = s[i];
+    if (adjust.on) {
+        for (int k = 0; k < i; ++k) adj_write(d[k]);
+        adj_write(s[i]);
+    }
     if (constraint) {
         for (int k = 0; k < i; ++k) constraint->advance(d[k]);
         constraint->advance(s[i]);

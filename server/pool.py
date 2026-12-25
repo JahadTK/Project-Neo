@@ -76,6 +76,11 @@ class Pool:
         self.closed = False
         self.handover_ms = []       # the last few handovers, for /stats
         self.handover_failed = 0
+        self.last = time.monotonic()  # when a request last came or ended (idle_unload)
+        self.wake = None            # a function that loads the model again and returns None, or why not (load_on_request); None: nothing does
+        self.waking = False         # wake() runs: requests wait for the card it loads
+        self.woken = (0, None)      # how many times it has ended, and why it failed the last time
+        self.asleep = False         # retired for being idle: the cards are being taken off, or are, and no request is taken
 
     # ---- what the server asks ----------------------------------------------------------------
 
@@ -102,6 +107,45 @@ class Pool:
         finally:
             self._release(w)
 
+    def touch(self):
+        """A request has come in: the time without any starts again."""
+        self.last = time.monotonic()
+
+    def retire_if_idle(self, seconds):
+        """If no request has come, waited or run for that long: every card is marked as leaving in one step, no request is taken from
+        here on, and the cards' numbers are returned (the caller takes them out). Else nothing happens: []."""
+        with self.cv:
+            if (self.closed or not self.workers or self._waiting or time.monotonic() - self.last < seconds
+                    or any(w.busy or w.leaving or w.receiving or w.engine is None for w in self.workers)):
+                return []
+            self.asleep = True
+            for w in self.workers:
+                w.leaving = True
+            self.cv.notify_all()
+            return sorted({w.gpu for w in self.workers})
+
+    def rouse(self):
+        """No card has the model, and a request wants one (load_on_request): wake() starts, once, and every request that comes meanwhile
+        waits for it in the line. False: nothing loads by itself."""
+        with self.cv:
+            if self.waking:
+                return True
+            if self.closed or self.wake is None or (self.workers and not self.asleep):
+                return False
+            self.waking = True
+
+        def run():
+            try:
+                why = self.wake()
+            except Exception as e:  # noqa: BLE001 - the requests that wait must hear of it
+                why = str(e) or type(e).__name__
+            with self.cv:
+                self.waking = False
+                self.woken = (self.woken[0] + 1, why)
+                self.cv.notify_all()
+        threading.Thread(target=run, daemon=True).start()
+        return True
+
     def drain(self, seconds):
         """Stop taking requests; wait for the running ones, no longer than `seconds`."""
         end = time.time() + seconds
@@ -115,7 +159,8 @@ class Pool:
         with self.cv:
             cards = {}
             for w in self.workers:
-                c = cards.setdefault(w.gpu, {"gpu": w.gpu, "busy": 0, "served": 0, "handovers_in": 0, "handovers_out": 0})
+                c = cards.setdefault(w.gpu, {"gpu": w.gpu, "busy": 0, "served": 0, "handovers_in": 0, "handovers_out": 0,
+                                              "experts": getattr(w.engine, "on_card", None)})
                 for k in ("busy", "served", "handovers_in", "handovers_out"):
                     c[k] += getattr(w, k)
             return {
@@ -131,6 +176,8 @@ class Pool:
     def add(self, *ws):
         """A card whose model is loaded joins (all its slots): from now on requests can be routed to it."""
         with self.cv:
+            self.asleep = False
+            self.touch()
             for w in ws:
                 w.index = max([x.index for x in self.workers] + [-1]) + 1
                 self.workers.append(w)
@@ -221,15 +268,25 @@ class Pool:
     def _acquire(self, key, client, prompt_ids=()):
         me = Ticket()
         with self.cv:
+            self.touch()
+            tried = self.woken[0] if self.waking else None  # the load it waits for: it is not tried again for this request
             self.line.append(me)
             self._waiting += 1
             try:
                 while True:
                     if self.closed:
                         raise serving.Stopping()
-                    if not self.workers:  # the last card was taken out while this waited (a server started with no card)
+                    if (self.asleep or not self.workers) and (self.waking or tried is None) and self.rouse():
+                        tried = self.woken[0] if tried is None else tried
+                        self.cv.wait(0.5)
+                        if client is not None and client.gone():
+                            raise serving.Gone()
+                        continue
+                    if tried is not None and self.woken[0] > tried and self.woken[1] and (self.asleep or not self.workers):
+                        raise serving.Stopping(self.woken[1], "model_not_loaded")
+                    if self.asleep or not self.workers:  # the last card was taken out, by hand or for being idle, while this waited
                         raise serving.Stopping("No model is loaded any more, so this request was not served: load it on the web page "
-                                               "or with ./neo load")
+                                               "or with ./neo load", "model_not_loaded")
                     # Only the first in the line picks, or the first after those that wait for their own card although another is
                     # free: that is what keeps the order the requests arrived in.
                     if next((t for t in self.line if not t.holding or t is me), None) is me:
@@ -393,6 +450,7 @@ class Pool:
         with self.cv:
             w.busy -= 1
             w.used = time.time()
+            self.touch()
             if w.busy == 0:
                 w.key = None
                 w.before, w.prompt = w.prompt, ()

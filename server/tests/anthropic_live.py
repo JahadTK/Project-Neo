@@ -159,7 +159,7 @@ def main():
        (ct.input_tokens, m.usage.input_tokens, m.usage.cache_read_input_tokens))
     # the model list, Anthropic's shape
     ml = C.models.list()
-    ok(len(ml.data) == 1 and ml.data[0].type == "model", "models.list", ml.data[0].id)
+    ok(len(ml.data) in (1, 2) and all(x.type == "model" and C.models.retrieve(x.id).id == x.id for x in ml.data), "models.list", [x.id for x in ml.data])  # 2: with a second model
     s, b = raw("/v1/models", None, {"anthropic-version": "2023-06-01"})
     ok(s == 200 and b["has_more"] is False and "first_id" in b, "GET /v1/models with anthropic-version")
     # errors

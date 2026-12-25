@@ -624,9 +624,10 @@ int g_h2 = -1;
 int g_gn = env_int("NEO_GEMM_N", 1);  // k-paired half2 GEMM (gemmn.cuh); 0 = k_gemmH
 
 // k_gemmC's switches (gemm.h): bit of a type, and the bits that are on
+constexpr bool kq_t(int t) { return t == T_Q4_K || t == T_Q5_K || t == T_Q6_K; }  // halves of experts only (gemm_c_expert)
 constexpr int gc_bit(int t) {
     return t == T_Q4L || t == T_Q5L || t == T_Q6L || t == T_I4L ? 1 : t == T_Q8L ? 2
-         : t == T_I3L || t == T_I3L8 || t == T_2XXL || t == T_2XSL || t == T_2SL || t == T_3XXL || t == T_IQ1_M ? 4 : 0;
+         : t == T_I3L || t == T_I3L8 || t == T_2XXL || t == T_2XSL || t == T_2SL || t == T_3XXL || t == T_IQ1_M || kq_t(t) ? 4 : 0;
 }
 int g_gc = -1;
 int gc_mask() {
@@ -641,7 +642,7 @@ void launchH(const DW& W, const int* xrow, float* Y, int ldy, const int* yrow, c
     Scratch& S = scratch();  // one thread-local lookup per call, not per use
     if constexpr (gh_type<T>()) {
         dim3 grid((unsigned)((W.M + 127) / 128), (unsigned)max_tiles, (unsigned)ks);
-        if (g_gn && ks_ok(W, ks) && bt == ((gc_bit(T) & 4) ? 64 : 128) && (gc_mask() & gc_bit(T))) {
+        if (g_gn && ks_ok(W, ks) && bt == ((gc_bit(T) & 4) ? 64 : 128) && (gc_mask() & gc_bit(T)) && (!kq_t(T) || (yrow && gemm_c_expert(W)))) {
             if constexpr (gc_bit(T) != 0) {
                 launchC<T>(W, S.xh, S.xsinv, S.xs16, xrow, Y, ldy, yrow, tiles, ntiles, max_tiles, mode, st, ks, part, pstride);
                 return;
@@ -898,6 +899,7 @@ bool gemm_h2_takes(const DW& W, int rows) {
     Scratch& S = scratch();
     if (g_h2 < 0) g_h2 = env_int("NEO_GEMM_H2", 1);
     bool ok = false;
+    if (W.type >= 200) return S.xh && (size_t)rows * W.K <= S.xh_cap;
     if (g_h2 && W.K % 256 == 0 && S.xh && (size_t)rows * W.K <= S.xh_cap) {
         NEO_TYPE_SWITCH(W.type, gh_ok, ok);
     }
@@ -923,6 +925,14 @@ void gemm_tiles(const DW& W, const float* X, int ldx, const int* xrow, float* Y,
         }
         if (bt == 8 && gemm_small_ok(W) && xrow && yrow && !mode && ks == 1) {
             gemm_small_launch(W, S.xh, S.xsinv, xrow, Y, ldy, yrow, tiles, ntiles_dev, max_tiles, st);
+            CK(cudaGetLastError());
+            return;
+        }
+        if (W.type >= 200) {  // the IQ2 / IQ3 halves of two cards: k_gemmC only
+            if (bt != 64 && bt != 8) throw std::runtime_error("gemm: halves take tiles of 64");
+#define H_CASE(T) case T + T_HALF: launchC<T + T_HALF>(W, S.xh, S.xsinv, S.xs16, xrow, Y, ldy, yrow, tiles, ntiles_dev, max_tiles, mode, st, ks, part, pstride); break
+            switch (W.type) { H_CASE(T_I3L8); H_CASE(T_2XXL); H_CASE(T_2XSL); H_CASE(T_2SL); H_CASE(T_3XXL); }
+#undef H_CASE
             CK(cudaGetLastError());
             return;
         }
@@ -1047,7 +1057,7 @@ void moe_build_tiles(const int* ids, int T, int n_used, int n_expert, int bt, in
                      cudaStream_t st) {
     if (n_expert != 256) throw std::runtime_error("moe tiles: 256 experts expected");
     static const int old_tiles = env_int("NEO_TILES_OLD", 0);  // 1 = the single-warp-per-expert builder
-    if (old_tiles || T * n_used > 32 * 1024)
+    if (old_tiles)
         k_build_tiles<<<1, 256, T * n_used * sizeof(int), st>>>(ids, T * n_used, n_used, n_expert, bt, pairs, toks, tiles, ntiles);
     else
         k_build_tiles2<<<1, 1024, 0, st>>>(ids, T * n_used, n_used, n_expert, bt, pairs, toks, tiles, ntiles);
@@ -1061,6 +1071,36 @@ void moe_build_tiles_mixed(const int* ids, int T, int n_used, int n_expert, int 
                                         moe_mix_off(T, n_used, n_expert, bt), cut);
 }
 
+namespace {
+// k_moe_combine4 and k_ffn_combine (ops.cu) in one: the shared expert's output times its gate on top. The same results
+template <int NU>
+__global__ void __launch_bounds__(256) k_moe_combine_sh(const float* __restrict__ yp, const float* __restrict__ w, const float* __restrict__ sh,
+                                                        const float* __restrict__ sg, float* __restrict__ moe, int n_embd) {
+    const int t = blockIdx.y, i = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (i >= n_embd) return;
+    float4 y[NU];
+    float wk[NU];
+#pragma unroll
+    for (int k = 0; k < NU; ++k) {
+        y[k] = __ldg((const float4*)(yp + ((size_t)t * NU + k) * n_embd + i));
+        wk[k] = __ldg(w + t * NU + k);
+    }
+    const float4 z = __ldg((const float4*)(sh + (size_t)t * n_embd + i));
+    const float g = 1.0f / (1.0f + expf(-__ldg(sg + t)));
+    float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+    for (int k = 0; k < NU; ++k) {
+        acc.x += y[k].x * wk[k];
+        acc.y += y[k].y * wk[k];
+        acc.z += y[k].z * wk[k];
+        acc.w += y[k].w * wk[k];
+    }
+    *(float4*)(moe + (size_t)t * n_embd + i) = make_float4(acc.x + z.x * g, acc.y + z.y * g, acc.z + z.z * g, acc.w + z.w * g);
+}
+}  // namespace
+void moe_combine_shared(const float* yp, const float* w, const float* sh, const float* sg, float* moe, int T, int n_embd, cudaStream_t st) {
+    k_moe_combine_sh<8><<<dim3((n_embd / 4 + 255) / 256, T), 256, 0, st>>>(yp, w, sh, sg, moe, n_embd);
+}
 void moe_combine(const float* yp, const float* w, float* moe, int T, int n_used, int n_embd, cudaStream_t st) {
     static const int c4 = env_int("NEO_COMBINE4", 1);  // 0: the one-value-per-thread kernel
     if (c4 && n_used == 8 && n_embd % 4 == 0) {
@@ -1110,12 +1150,18 @@ void gemm_set_dbg(int v) { gemmn_set_dbg(v); }
 void gemm_set_c(int mask) { g_gc = mask; }
 bool gemm_c_expert(const DW& W) {
     if (g_h2 < 0) g_h2 = env_int("NEO_GEMM_H2", 1);
-    return g_gn && g_h2 && (gc_mask() & gc_bit((int)W.type) & 4) && (W.K == 2048 || W.K == 512);
+    if (kq_t((int)W.type))  // two cards' halves: 256 rows of 2048, or rows of 256
+        return g_gn && g_h2 && (gc_mask() & 4) && W.row_bytes % 16 == 0 && (W.K == 256 || (W.K == 2048 && W.M == 256 && W.type != T_Q6_K));
+    if (W.type >= 200) return true;
+    return g_gn && g_h2 && (gc_mask() & gc_bit((int)W.type) & 4) && (W.K == 2048 || W.K == 512 || (W.K == 256 && W.type == T_IQ1_M));
 }
+
+// whether prompts are read by k_gemmC, which the halves' layout needs (tests turn it off)
+bool gemm_takes_halves() { return env_int("NEO_GEMM_H2", 1) && env_int("NEO_GEMM_V", 2) != 1 && g_gn && (gc_mask() & 4); }
 
 // NEO_GEMM_H2 (default on): check the d q - m decomposition of every value of a matrix (load time)
 void gemm_h2_check(const DW& W, const char* name) {
-    if (!env_int("NEO_GEMM_H2", 1) || W.K % 256) return;
+    if (!env_int("NEO_GEMM_H2", 1) || W.K % 256 || W.type >= 200) return;
     bool ok = false;
     NEO_TYPE_SWITCH(W.type, gh_ok, ok);
     if (!ok) return;

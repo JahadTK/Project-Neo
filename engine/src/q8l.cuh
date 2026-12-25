@@ -6,6 +6,7 @@
 // scale per lane. A quant becomes a float with one PRMT (0x4B0000uu = 2^23 + u, u = q + 128) and one FADD (exact),
 // then one FFMA with the activation; the lane's 16 products go into two accumulators, times the block scale once.
 #pragma once
+#include <cuda_fp16.h>
 
 namespace neo {
 
@@ -64,6 +65,50 @@ __device__ __forceinline__ void q8l_x(const float* __restrict__ x, int c, int la
         xv[4 * i + 1] = v.y;
         xv[4 * i + 2] = v.z;
         xv[4 * i + 3] = v.w;
+    }
+}
+
+// 16 quants as fp16 pairs, exact: bytes u = quant + 128 under fp16 1024's upper bits are 1024 + u, minus 1152
+__device__ __forceinline__ void q8l_h2(const uint4& q, half2 (&f)[8]) {
+    const uint32_t v[4] = {q.x ^ 0x80808080u, q.y ^ 0x80808080u, q.z ^ 0x80808080u, q.w ^ 0x80808080u}, cu = 0x64806480u;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const uint32_t b = __byte_perm(v[k >> 1], 0x64646464u, k & 1 ? 0x4342 : 0x4140);
+        f[k] = __hsub2(*(const half2*)&b, *(const half2*)&cu);
+    }
+}
+// a warp's 256 activations (8 a lane) as fp16 times a power of two, so that the largest lies in [16, 32) and 8 products with a quant
+// stay below fp16's end; back: its inverse
+__device__ __forceinline__ uint4 q8l_xh(const float4& a, const float4& b, float& back) {
+    float mx = fmaxf(fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(a.z), fabsf(a.w))), fmaxf(fmaxf(fabsf(b.x), fabsf(b.y)), fmaxf(fabsf(b.z), fabsf(b.w))));
+#pragma unroll
+    for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    const int e = mx > 0.f && mx < INFINITY ? min(max(131 - (int)((__float_as_uint(mx) >> 23) & 255), -100), 100) : 0;  // 131 = 127 + 4
+    const float sc = __uint_as_float((uint32_t)(127 + e) << 23);
+    back = __uint_as_float((uint32_t)(127 - e) << 23);
+    const half2 h0 = __floats2half2_rn(a.x * sc, a.y * sc), h1 = __floats2half2_rn(a.z * sc, a.w * sc), h2 = __floats2half2_rn(b.x * sc, b.y * sc),
+                h3 = __floats2half2_rn(b.z * sc, b.w * sc);
+    return make_uint4(*(const uint32_t*)&h0, *(const uint32_t*)&h1, *(const uint32_t*)&h2, *(const uint32_t*)&h3);
+}
+// sum of 16 products of a lane, 8 in each half
+__device__ __forceinline__ float q8l_dot_h(const half2 (&f)[8], const uint4& a, const uint4& b) {
+    const uint32_t x[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+    half2 t = __hmul2(f[0], *(const half2*)&x[0]);
+#pragma unroll
+    for (int k = 1; k < 8; ++k) t = __hfma2(f[k], *(const half2*)&x[k], t);
+    return __low2float(t) + __high2float(t);
+}
+// reduce-scatter: 2 H values summed over the lanes that differ in bits O, O / 2, .., 1, each step leaving a lane half of them
+template <int H, int O, int G>
+__device__ __forceinline__ void rs_stage(float (&w)[G], int lane) {
+    if constexpr (H >= 1 && O >= 1) {
+        const bool up = lane & O;
+#pragma unroll
+        for (int i = 0; i < H; ++i) {
+            const float send = up ? w[i] : w[i + H], keep = up ? w[i + H] : w[i];
+            w[i] = keep + __shfl_xor_sync(0xffffffffu, send, O);
+        }
+        rs_stage<H / 2, O / 2>(w, lane);
     }
 }
 

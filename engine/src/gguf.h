@@ -30,6 +30,7 @@ struct GTensor {
     const uint8_t* data = nullptr;  // into the mmap
     size_t nbytes = 0;
     int file = 0;
+    const uint8_t* iq1s = nullptr;  // the file's IQ1_S blocks of a tensor that is loaded as IQ1_M (type, nbytes: those of IQ1_M)
     int64_t nelem() const { return ne[0] * ne[1] * ne[2] * ne[3]; }
 };
 
@@ -57,6 +58,8 @@ private:
         size_t size = 0;
     };
     std::vector<Map> maps_;
+    void open_all(const std::string& path);
+    void close_all();
     void open_one(const std::string& path, int idx);
 };
 

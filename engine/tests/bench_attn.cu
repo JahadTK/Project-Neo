@@ -52,7 +52,7 @@ int main(int argc, char** argv) {
         kv.k = dev(hk), kv.v = dev(hv);
     } else {  // blocks below lo: odd ones in the cache, even ones staged, in scrambled slots
         kv.ring = ring, kv.lo = std::max(0, (ctx - ring + 3) / 4 * 4);
-        const int nb = kv.lo / 4, H = KVS_HALF;
+        const int nb = kv.lo / 4, H = 2 * KVS_HEAD;
         std::vector<uint8_t> rk((size_t)ring * 544), rv(rk.size()), ck((size_t)(nb + 1) * H), cv(ck.size()), sk(ck.size()), sv(ck.size());
         std::vector<int> slot(ctx / 4 + 2, -1), perm(nb);
         for (int i = 0; i < nb; ++i) perm[i] = i;

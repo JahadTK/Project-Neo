@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import time
 
 from . import conf, engine, proc, system as S, ui
 from .ui import Stop
@@ -67,6 +68,77 @@ def fresh(*a):
     return subprocess.call([sys.executable, "-B", os.path.join(conf.HOME, "setup/neo_cli.py"), *a])
 
 
+# ---- from the web page: the same update, with its progress in .neo/update-page.json, which every server of this installation shows ----------
+
+LOG = os.path.join(conf.STATE, "update.log")
+STEPS = {"looking": "Looking for the new version", "getting": "Downloading the new version", "waiting": "Waiting for the answers in progress",
+         "testing": "Testing the new version on the card", "starting": "Starting the server"}
+_page = {}  # what is written there; empty: the update was started in a terminal
+
+
+def step(name, **more):
+    if _page:
+        _page.update(step=name, **more)
+        conf.save_state("update-page", _page)
+
+
+def page_state():
+    """What the page shows: {"running", "step", "steps", "from", "to", "ok", "message", "finished", "previous"}."""
+    u = dict(conf.state("update-page") or {})
+    if u.get("running") and not proc.alive(u):  # it ended without a word: the computer was switched off, or it was killed
+        u.update(running=False, ok=False, message="The update was interrupted. ./neo status says what is installed and running.")
+    return dict({k: u.get(k) for k in ("running", "step", "from", "to", "ok", "message", "finished", "back")}, steps=STEPS,
+                previous=(conf.state("previous") or {}).get("version"))
+
+
+def cannot():
+    """Why this installation cannot update itself from the page, or "". Quick, and changes nothing."""
+    try:
+        check_repo()
+    except Stop as e:
+        return " ".join([str(e), *e.todo])
+    return ""
+
+
+def from_page(back=False):
+    """./neo update --page: what the web page's button runs, in a process of its own that outlives the server."""
+    old = conf.version(conf.HOME)
+    pid = os.getpid()
+    _page.update({"pid": pid, "started": proc.started_at(pid), "boot": proc.boot(), "running": True, "from": old, "to": None, "ok": None,
+                  "message": "", "back": back})
+    step("looking")
+    ok, says = False, ""
+    try:
+        rc = rollback() if back else update()
+        now = conf.version(conf.HOME)
+        ok = not rc
+        says = (f"Version {now} is installed." if now != old else f"Version {now} is the newest; nothing was changed.") if ok else \
+            f"Version {now} is installed, but the server does not start: see ./neo logs."
+    except Stop as e:
+        says = "\n".join([str(e), *e.todo])
+    except BaseException as e:  # noqa: BLE001 - the page must hear of it
+        says = f"{type(e).__name__}: {e}"
+        raise
+    finally:
+        _page.update(running=False, ok=ok, message=says[-1500:], finished=time.time())
+        conf.save_state("update-page", _page)
+    return 0 if ok else 1
+
+
+def quiet_moment(seconds=600):
+    """Before the server stops for the test: waits until no answer is being written, so none is cut off, but not for ever."""
+    if not _page:
+        return
+    step("waiting")
+    c, end = conf.load(quiet=True), time.time() + seconds
+    while time.time() < end:
+        ws = proc.workers()
+        st, p = proc.call(ws[0], "/neo/restart-plan", key=c["api_key"]) if ws else (0, None)
+        if st != 200 or not p["running"] + p["queued"]:
+            return
+        time.sleep(1)
+
+
 def update():
     check_repo()
     u = conf.state("update")
@@ -90,6 +162,7 @@ def update():
     if git("merge-base", "--is-ancestor", cur, new, ok=False)[0]:
         raise Stop("This clone has commits of its own, so neo cannot update it.", f"Merge by hand:  git pull {remote} {branch}  then ./neo setup")
     vnew = show(new, "VERSION") or new[:8]
+    step("getting", to=vnew)
     ui.head(f"Version {vold} is installed; {vnew} is available.")
     ui.say(news(vold, show(new, "CHANGELOG.md")) or git("log", "--format=- %s", f"{cur}..{new}", "-n", "20"))
     ui.say()
@@ -116,8 +189,11 @@ def update():
                 ui.say(f"Version {vold} stays. Run ./neo update again when the server may stop; the downloads are kept.")
                 return 0
             if was:
+                quiet_moment()
+                step("testing")
                 proc.stop()
                 stopped = True
+            step("testing")
             if staged("_try"):
                 raise Stop(f"Version {vnew} did not pass its test on this computer.", f"Nothing was replaced; version {vold} stays.")
         keep = {engine.folder(conf.HOME), engine.folder(STAGE)}
@@ -132,6 +208,7 @@ def update():
         conf.drop_state("update")
         shutil.rmtree(STAGE, ignore_errors=True)
         if stopped:
+            step("starting")
             ui.say(f"Starting version {vold} again.")
             try:
                 proc.start()
@@ -141,6 +218,7 @@ def update():
     conf.drop_state("update")
     shutil.rmtree(STAGE, ignore_errors=True)
     ui.ok(f"version {vnew} is installed")
+    step("starting")
     if was and fresh("start"):
         ui.say(f"The new version does not start here. Going back to {vold}.")
         go_back(cur)
@@ -169,8 +247,13 @@ def rollback():
         return 0
     was = bool(proc.workers())
     if was:
+        quiet_moment()
+        step("starting", to=p["version"])
         proc.stop()
     go_back(p["commit"])
+    if os.path.exists(conf.BEFORE) and int(p["version"].split(".")[0] or 0) < 1:  # it knows one model only, with the settings of that time
+        os.replace(conf.CONF, os.path.join(conf.STATE, "neo.conf.1.0"))
+        os.replace(conf.BEFORE, conf.CONF)
     conf.drop_state("previous")
     conf.drop_state("update")
     ui.ok(f"version {p['version']} is installed")

@@ -10,6 +10,32 @@ P100 = {"15f8": "Tesla P100-PCIE-16GB", "15f9": "Tesla P100-SXM2-16GB", "15f7": 
 DRIVER_MIN, DRIVER_LAST = 525, 580  # CUDA 12.x needs 525 or newer; 580 is the last branch with Pascal cards
 # MiB of VRAM a server takes, by context, at its smallest prompt batch (512)
 VRAM_MIN = {65536: 15500, 98304: 15920}
+VRAM_MIN_SMALL = 11600  # the same for a 12 GB P100, which takes what there is and streams the other experts
+TEST_VRAM = [int(x or 0) for x in (os.environ.get("NEO_TEST_VRAM") or "").split(",")]  # tests: the cards have only so many MiB (engine/src/mem.cpp)
+
+
+def vram_min(x):
+    """MiB that must be free on card x (of smi) to start."""
+    return VRAM_MIN_SMALL if x["small"] else VRAM_MIN[65536]
+
+
+_SMALL = _KNOWN = None
+
+
+def known():
+    """The cards of this computer as nvidia-smi listed them the first time (asked once: cards do not change while a program runs)."""
+    global _KNOWN
+    if _KNOWN is None:
+        _KNOWN = smi()[0]
+    return _KNOWN
+
+
+def small_cards():
+    """The numbers of the 12 GB P100s here (asked once: cards do not change while a program runs)."""
+    global _SMALL
+    if _SMALL is None:
+        _SMALL = frozenset(x["index"] for x in smi()[0] if x["small"])
+    return _SMALL
 
 
 def run(cmd, timeout=30, **kw):
@@ -102,8 +128,11 @@ def smi():
         num = lambda x: int(float(x)) if re.fullmatch(r"[\d.]+", x) else 0
         c = {"index": num(v[0]), "name": v[1], "total": num(v[2]), "free": num(v[3]), "used": num(v[4]), "driver": v[5],
              "width": num(v[6]), "width_max": num(v[7]), "gen": num(v[8]), "bus": v[9], "dev": v[10][2:6].lower(), "uuid": v[11]}
+        lim = TEST_VRAM[0] if len(TEST_VRAM) == 1 else TEST_VRAM[c["index"]] if c["index"] < len(TEST_VRAM) else 0
+        if 0 < lim < c["total"]:
+            c.update(total=lim, free=max(0, lim - (c["total"] - c["free"])))
         c["p100"] = c["dev"] in P100 or "P100" in c["name"]
-        c["small"] = c["p100"] and 0 < c["total"] < 15000
+        c["small"] = c["p100"] and 0 < c["total"] < 15000  # the 12 GB card: it holds a part of the experts (engine/src/experts.h)
         cards.append(c)
     return cards, ""
 

@@ -456,7 +456,7 @@ def sha256(p):
     return h.hexdigest()
 
 
-GATE_CHECKS = ["installed", "version", "test", "page", "stats"]
+GATE_CHECKS = ["installed", "version", "test", "page", "stats", "names"]
 # the clean-image tests; {} are filled in by Release.gate. Every check prints CHECK NAME PASS|FAIL DETAIL.
 GATE = r"""
 set -u
@@ -517,12 +517,20 @@ try:
     d = json.load(urllib.request.urlopen(u + "/neo/stats?requests=3"))
     srv = d["server"]
     ok = d["ready"] and srv["version"] == v
-    print("CHECK", tag + "-stats", "PASS" if ok else "FAIL", "version", srv["version"], "images", srv["images"], "cards", [c["gpu"] for c in d["cards"]])
+    print("CHECK", tag + "-stats", "PASS" if ok else "FAIL", "version", srv["version"], "images", srv.get("images"), "cards", [c["gpu"] for c in d["cards"]])
+    names = [m["id"] for m in json.load(urllib.request.urlopen(u + "/v1/models"))["data"]]
+    got = []
+    for n in (names[0], "qwen4-35b-a3b"):  # the model by its own name, and by the one that apps of before 1.0 use
+        b = json.dumps(dict(model=n, messages=[dict(role="user", content="17 + 25? Only the number.")], max_tokens=20, temperature=0, reasoning_effort="off")).encode()
+        r = json.load(urllib.request.urlopen(urllib.request.Request(u + "/v1/chat/completions", b, dict([("Content-Type", "application/json")]))))
+        got.append(r["model"] + ": " + r["choices"][0]["message"]["content"].strip())
+    print("CHECK", tag + "-names", "PASS" if all("42" in x for x in got) else "FAIL", names, got)
 except Exception as e:
     print("CHECK", tag + "-page", "FAIL", e)
     print("CHECK", tag + "-stats", "FAIL", e)
+    print("CHECK", tag + "-names", "FAIL", e)
 PY
-./neo status | head -9
+./neo status | head -12
 ./neo stop | tail -1
 # the packed engine starts and answers at every context size that is offered: the largest one leaves no room for an engine
 # that has grown by a megabyte or two

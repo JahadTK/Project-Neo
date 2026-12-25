@@ -24,6 +24,24 @@ struct RowPen {
 };
 void penalize_rows(float* logits, int rows, int V, const RowPen& p, cudaStream_t st);
 
+// A request's penalties and logit_bias. One entry a token that any of them touches (host memory the card reads in place: nothing of
+// it takes VRAM, and nothing runs for a request without them). Row r of a window follows the drafts d[0..r-1], which count as
+// written there, so a token is chosen by the same rule with drafts and without. Order: the repetition penalty divides (or, below
+// zero, multiplies) the logit, then frequency * count and presence are subtracted and the bias added.
+struct AdjEntry {
+    int tok;
+    float bias;
+    int count;  // times in the answer so far
+    int flags;  // ADJ_*
+};
+enum { ADJ_PROMPT = 1, ADJ_CONTROL = 2 };  // in the prompt (for the repetition penalty); a control token (only its bias applies)
+struct AdjPar {
+    int n = 0;  // entries: every token of d is among them
+    float presence = 0, frequency = 0, repetition = 1;
+    int d[31];
+};
+void adjust_rows(float* logits, int rows, int V, const AdjEntry* e, const AdjPar& p, cudaStream_t st);
+
 // Log-probabilities (the API's logprobs): per row, the log-softmax at temperature 1 of the logits as they were sampled
 // (loop guard penalty included, no top-k/top-p/min-p), for the row's token and the k most likely tokens (ties: lower id
 // first). Runs only for requests that ask for it. chosen: device, one token per row. rows <= LP_ROWS, k <= LP_TOP.

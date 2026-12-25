@@ -11,8 +11,10 @@
 #include <stdexcept>
 #include <chrono>
 
-#include <cuda_runtime.h>
 #include <unistd.h>  // environ
+
+#ifndef NEO_CPU_ONLY  // the tests of the files' readers (tests/test_files.cpp) build without CUDA
+#include <cuda_runtime.h>
 
 #define CK(x)                                                                                        \
     do {                                                                                             \
@@ -23,6 +25,7 @@
             abort();                                                                                 \
         }                                                                                            \
     } while (0)
+#endif
 
 namespace neo {
 

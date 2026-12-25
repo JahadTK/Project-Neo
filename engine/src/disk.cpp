@@ -87,6 +87,17 @@ struct Reader {
 
 }  // namespace
 
+// Whether a file in the folder is one of ours: exactly the names write() gives (neo-, 16 hex digits, .idx, .dat or .tmp), and a plain file.
+// The folder is the user's choice, and may hold anything else
+bool DiskStore::ours(const std::string& dir, const std::string& n) {
+    if (n.size() != 24 || n.compare(0, 4, "neo-")) return false;
+    for (int i = 4; i < 20; ++i)
+        if (!strchr("0123456789abcdef", n[i])) return false;
+    const std::string ext = n.substr(20);
+    struct stat sb;
+    return (ext == ".idx" || ext == ".dat" || ext == ".tmp") && !lstat((dir + "/" + n).c_str(), &sb) && S_ISREG(sb.st_mode);
+}
+
 DiskStore::DiskStore(SlabStore& s, const std::string& dir, size_t limit, const std::string& fp, size_t page_bytes, size_t snap_bytes)
     : s_(s), dir_(dir), fp_(fp), limit_(limit), page_(page_bytes), snap_(snap_bytes) {
     struct stat sb;
@@ -98,8 +109,8 @@ DiskStore::DiskStore(SlabStore& s, const std::string& dir, size_t limit, const s
     std::vector<std::string> idx, dat;
     for (dirent* e; d && (e = readdir(d));) {
         const std::string n = e->d_name;
-        if (n.rfind("neo-", 0)) continue;
-        const std::string ext = n.size() > 4 ? n.substr(n.size() - 4) : "", base = dir + "/" + n.substr(0, n.size() - 4);
+        if (!ours(dir, n)) continue;
+        const std::string ext = n.substr(n.size() - 4), base = dir + "/" + n.substr(0, n.size() - 4);
         if (ext == ".idx") idx.push_back(base);
         else if (ext == ".dat") dat.push_back(base);
         else if (ext == ".tmp") unlink((dir + "/" + n).c_str());
@@ -221,8 +232,15 @@ bool DiskStore::room(size_t n, const DiskConv* keep) {
     return st_.bytes + n <= limit_;
 }
 
+void DiskStore::set_limit(size_t n) {
+    std::lock_guard<std::mutex> l(mu_);
+    limit_ = n;
+    room(0, nullptr);
+}
+
 void DiskStore::write(DiskJob& j) {
     const double t0 = now_s();
+    if (j.conv && access((j.conv->name + ".idx").c_str(), F_OK)) j.conv.reset(), j.same_pages = 0;  // its files are gone (forget, room): all of it again
     const bool fresh = !j.conv;
     auto c = fresh ? std::make_shared<DiskConv>() : std::make_shared<DiskConv>(*j.conv);
     if (fresh) {
@@ -388,9 +406,9 @@ DiskStore::Found DiskStore::read_index(const std::string& name, DiskConv& c) {
     const int fd = open((name + ".idx").c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return BAD;
     struct stat sb;
-    fstat(fd, &sb);
-    std::string b((size_t)std::max<off_t>(0, sb.st_size), 0);
-    const bool got = b.size() > sizeof MAGIC + 16 && b.size() < ((size_t)1 << 30) && pread(fd, &b[0], b.size(), 0) == (ssize_t)b.size();
+    std::string b;
+    if (!fstat(fd, &sb) && sb.st_size > (off_t)sizeof MAGIC + 16 && sb.st_size < ((off_t)1 << 30)) b.resize((size_t)sb.st_size);
+    const bool got = !b.empty() && pread(fd, &b[0], b.size(), 0) == (ssize_t)b.size();
     close(fd);
     if (!got || b.size() % 8 || memcmp(b.data(), MAGIC, sizeof MAGIC)) return BAD;
     uint64_t s;
@@ -405,11 +423,13 @@ DiskStore::Found DiskStore::read_index(const std::string& name, DiskConv& c) {
     if (!r.ok) return BAD;
     if (std::string(fp.begin(), fp.end()) != fp_ || pg != page_ || sn != snap_) {
         c.bytes = space(name + ".dat");
+        c.used = (double)sb.st_mtime;
         return OTHER;
     }
     r.vec(c.seq);
     r.raw(c.last);
     r.raw(c.used);
+    c.used = std::max(c.used, (double)sb.st_mtime);  // read back since (load)
     r.vec(c.page_slot);
     r.vec(c.page_sum);
     r.vec(c.snaps);
@@ -453,8 +473,20 @@ bool DiskStore::load(const DiskConv& c, const std::vector<int>& pages, const std
     std::lock_guard<std::mutex> l(mu_);
     st_.read += got;
     st_.last_read_s = now_s() - t0;
-    if (ok) st_.loaded++;
-    else st_.bad++;
+    if (ok) {
+        st_.loaded++;
+        utimensat(AT_FDCWD, (c.name + ".idx").c_str(), nullptr, AT_SYMLINK_NOFOLLOW);  // used now, for forget() after a restart too
+        for (size_t i = 0; i < list.size(); ++i)
+            if (list[i]->name == c.name) {
+                auto x = list[i];
+                x->used = wall();
+                list.erase(list.begin() + i);
+                list.push_back(x);
+                break;
+            }
+    } else {
+        st_.bad++;
+    }
     return ok;
 }
 
@@ -467,6 +499,41 @@ void DiskStore::erase(std::shared_ptr<DiskConv> c) {
             break;
         }
     remove_files(*c);
+}
+
+void DiskStore::forget(double older_s, bool dry, long& n, size_t& bytes) {
+    if (older_s <= 0) drain();  // what was just set aside is written first, and then deleted
+    std::lock_guard<std::mutex> l(mu_);
+    const double t = older_s > 0 ? wall() - older_s : 1e300;
+    for (size_t i = 0; i < list.size();) {
+        // whoever goes on with a stored conversation, reads it back or writes it has taken its pointer, from this list and under this lock
+        if (list[i].use_count() > 1 || list[i]->used > t) {
+            ++i;
+            continue;
+        }
+        ++n, bytes += list[i]->bytes;
+        if (dry) {
+            ++i;
+            continue;
+        }
+        st_.bytes -= std::min(st_.bytes, list[i]->bytes);
+        remove_files(*list[i]);
+        list.erase(list.begin() + i);
+    }
+    for (size_t i = 0; i < others_.size();) {
+        if (others_[i].used > t) {
+            ++i;
+            continue;
+        }
+        ++n, bytes += others_[i].bytes;
+        if (dry) {
+            ++i;
+            continue;
+        }
+        st_.bytes -= std::min(st_.bytes, others_[i].bytes);
+        remove_files(others_[i]);
+        others_.erase(others_.begin() + i);
+    }
 }
 
 void DiskStore::clear() {

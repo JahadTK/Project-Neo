@@ -92,7 +92,11 @@ int main(int argc, char** argv) {
         m.use_seq(q);
         m.save_state(snap[0]);
         CK(cudaDeviceSynchronize());
-        return fnv(snap[0], m.state_bytes() - (size_t)V * 4);
+        // without the logits, which end every card's part
+        const size_t part = m.state_bytes() / m.page_parts() - (size_t)V * 4;
+        uint64_t h = fnv(snap[0], part);
+        if (m.page_parts() > 1) h = h * 31 + fnv((const uint8_t*)snap[0] + m.state_bytes() / 2, part);
+        return h;
     };
     // logits rows of conversation q's last window (through the sampler's logprobs would hide bits: the raw rows)
     const std::vector<std::vector<int>> plans = {{2, 3, 4, 2, 5}, {4, 2, 2, 3}, {3, 3, 2}, {2, 4, 3, 2, 2}};
@@ -154,7 +158,7 @@ int main(int argc, char** argv) {
             const uint64_t want = fnv(snap[0], m.state_bytes());
             read(W, pos0[W]);
             int p = pos0[W], i = 0, diff = 0;
-            m.on_layer = [&] {
+            m.set_on_layer([&] {
                 if (i >= steps) return;
                 m.use_seq(W);
                 const int k = plans[W][i % plans[W].size()], keep = 1 + (i * 7 + W) % k;
@@ -165,11 +169,11 @@ int main(int argc, char** argv) {
                 m.mtp_catchup(conv(W) + p, keep, p);
                 p += keep;
                 ++i;
-            };
+            });
             const double t0 = now_s();
             read(R, n);
             const double t1 = now_s();
-            m.on_layer = nullptr;
+            m.set_on_layer(nullptr);
             m.save_state(snap[0]);
             CK(cudaDeviceSynchronize());
             check(fmt("depth %d: a prompt of %d tokens read with %d steps of another conversation between its layers (%.2f s)", depth, n, i, t1 - t0),

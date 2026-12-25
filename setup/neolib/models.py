@@ -6,6 +6,7 @@ files downloaded there on request.
 
 More than one model file is known (VARIANTS). They share the n-gram table byte for byte, so a variant is only its
 weights, and the table is taken from the release that carries it under its plain name whichever variant is chosen."""
+import copy
 import glob
 import os
 import time
@@ -20,6 +21,11 @@ NGRAM_SIZE = 40960917696
 NGRAM_SHA = "7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49"
 NGRAM_REPO = "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF"
 NGRAM_REV = "5ad37d0645bfce69cab202c1077fad1243e25bed"
+# The same table in Q8_0, about half the size and rounded (the setting ngram_table = small)
+NGRAM_Q8 = "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf"
+NGRAM_Q8_SIZE = 21760487616
+NGRAM_Q8_SHA = "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"
+TABLES = {"full": NGRAM, "small": NGRAM_Q8}  # the setting ngram_table: which file
 # The image projector (image input, optional): the vision tower as released, BF16, the same file for every variant. It comes
 # from the release that carries the n-gram table, at the same pinned revision.
 PROJECTOR = "mmproj-Qwen4-35B-A3B-BF16.gguf"
@@ -28,28 +34,50 @@ PROJECTOR_SHA = "93d26db1c905ea7fe0635cd85ff7622c477b94dc5d6fbe3f9926a14ad123d69
 PROJECTOR_RAM = 1e9  # bytes of memory the image encoder takes: its file; on the processor 1.8 GB more, its weights widened to fp32
 
 
+def cap(text):
+    """The text with a capital first; the names in it stay as they are."""
+    return text[:1].upper() + text[1:]
+
+
 class Variant:
     """One known model file: the repository its weights come from, and how to recognise them.
 
     `split2` is the name the engine expects the n-gram table to have beside split 1. It is not downloaded under that
     name (the table comes from NGRAM_REPO, which carries it as NGRAM); it is only linked to."""
 
-    def __init__(self, key, title, note, label, repo, rev, model, split2, size, sha, draft_set="draft_set_qwen4.txt"):
+    def __init__(self, key, title, note, label, repo, rev, model, split2, size, sha, draft_set="draft_set_qwen4.txt", folder="",
+                 own=None, pair=False):
         self.key, self.title, self.note, self.label = key, title, note, label
         self.repo, self.rev = repo, rev
         self.model, self.split2 = model, split2
         self.draft_set = draft_set  # in engine/data: the tokens this model generates most, for MTP drafting
-        self.size = {model: size, NGRAM: NGRAM_SIZE}
-        self.sha = {model: sha, NGRAM: NGRAM_SHA}
+        self.size = {model: size, NGRAM: NGRAM_SIZE, NGRAM_Q8: NGRAM_Q8_SIZE}
+        self.sha = {model: sha, NGRAM: NGRAM_SHA, NGRAM_Q8: NGRAM_Q8_SHA}
+        self.table = NGRAM  # which of TABLES it runs with (with_table)
+        self.folder = folder  # in the repository
+        self.own = own is not None  # its split 2 is a table of its own: (size, SHA-256)
+        self.pair = pair  # larger than one card: meant for two that work as one (gpus = 0+1); on one it streams experts, at under half the speed
+        if own:
+            self.table, self.size, self.sha = split2, {model: size, split2: own[0]}, {model: sha, split2: own[1]}
+
+    SHORT = {"ista": ("Qwen4 35B", "IQ3_XXS", "The original. Fits on one card."), "swift": ("Swift Qwen4 35B", "IQ3_XXS", "A fine-tune that thinks for fewer tokens. Fits on one card."),
+             "iq2s": ("Qwen4 35B", "IQ2_S", "The smallest, a little less accurate. Room for the longest contexts."),
+             "q4": ("Qwen4 35B", "Q4_K_XL", "The most accurate. Made for two cards; on one it is less than half as fast.")}
+    short, quant, about = (property(lambda self, i=i: self.SHORT[self.key][i]) for i in range(3))  # for the page
+
+    def with_table(self, name):
+        v = copy.copy(self)
+        v.table = self.table if self.own else name
+        return v
 
     def files(self):
         """The two files this variant needs."""
-        return (self.model, NGRAM)
+        return (self.model, self.table)
 
     def url(self, name):
         """Where to download one of its files from."""
-        repo, rev = (NGRAM_REPO, NGRAM_REV) if name in (NGRAM, PROJECTOR) else (self.repo, self.rev)
-        return f"{os.environ.get('HF_ENDPOINT') or 'https://huggingface.co'}/{repo}/resolve/{rev}/{name}"
+        repo, rev = (NGRAM_REPO, NGRAM_REV) if name in (NGRAM, NGRAM_Q8, PROJECTOR) else (self.repo, self.rev)
+        return f"{os.environ.get('HF_ENDPOINT') or 'https://huggingface.co'}/{repo}/resolve/{rev}/{self.folder if repo == self.repo and name in (self.model, self.split2) else ''}{name}"
 
 
 VARIANTS = {v.key: v for v in (
@@ -65,6 +93,19 @@ VARIANTS = {v.key: v for v in (
             "ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF", "e7d39139c8de44ba535ae9b10c56bfa34870f160",
             "Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf", "Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf",
             15537914080, "f16bc2bd2fec98d1b9157920e7d02cd7aa7aa5f6d7fa950d97e5a02ca3ec1a8c"),
+    Variant("iq2s", "Qwen4-35B-A3B, GSQ-RCO, IQ2_S (ISTA-DASLab)",
+            "the original in fewer bits: 2.1 GB smaller on the card, and less accurate",
+            "the IQ2_S model",
+            "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF", "5ad37d0645bfce69cab202c1077fad1243e25bed",
+            "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf", "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00002-of-00002.gguf",
+            13386391840, "d7d93422aa6c6dc9b98aec2e641f4d623c01345e51a7252056694c794e09af11"),
+    Variant("q4", "Qwen4-35B-A3B, UD-Q4_K_XL (Unsloth)",
+            "Unsloth's larger one, more accurate: for two cards that work as one (gpus = 0+1); on one card less than half as fast. It has its own n-gram table, 11.5 GB",
+            "the Q4 model",
+            "unsloth/Qwen4-35B-A3B-GGUF", "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+            "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+            24719106144, "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6", folder="UD-Q4_K_XL/",
+            own=(11520258240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"), pair=True),
 )}
 DEFAULT = "ista"
 
@@ -74,17 +115,17 @@ SPLIT1, SPLIT2 = VARIANTS[DEFAULT].model, VARIANTS[DEFAULT].split2
 BOTH = (SPLIT1, NGRAM)
 SIZE = {n: s for v in VARIANTS.values() for n, s in v.size.items()} | {PROJECTOR: PROJECTOR_SIZE}
 SHA = {n: s for v in VARIANTS.values() for n, s in v.sha.items()} | {PROJECTOR: PROJECTOR_SHA}
-NAME = {v.model: v.label for v in VARIANTS.values()} | {NGRAM: "the n-gram table", PROJECTOR: "the image projector"}
+NAME = {v.model: v.label for v in VARIANTS.values()} | {NGRAM: "the n-gram table", NGRAM_Q8: "the small n-gram table", PROJECTOR: "the image projector"} | {v.split2: "the Q4 model's n-gram table" for v in VARIANTS.values() if v.own}
 SPLIT2_NAMES = {v.split2 for v in VARIANTS.values()}
-# file name on disk: which file it is (split 2 of any variant is the n-gram table)
-FOUND_AS = {**{v.model: v.model for v in VARIANTS.values()}, **{v.split2: NGRAM for v in VARIANTS.values()}, BARE: NGRAM}
+# file name on disk: which file it is (split 2 of a variant is the n-gram table, its own one or the shared one)
+FOUND_AS = {**{v.model: v.model for v in VARIANTS.values()}, **{v.split2: v.table for v in VARIANTS.values()}, BARE: NGRAM, os.path.basename(NGRAM_Q8): NGRAM_Q8}
 MARGIN = 10**9
 SKIP = ("proc", "sys", "dev", "run", "snap", "lost+found", "node_modules", "__pycache__")
 
 
 def variant_of(c):
-    """The configured variant; the default when the setting is empty or names one that is gone."""
-    return VARIANTS.get((c or {}).get("variant") or DEFAULT, VARIANTS[DEFAULT])
+    """The configured variant (with the configured n-gram table); the default when the setting is empty or names one that is gone."""
+    return VARIANTS.get((c or {}).get("variant") or DEFAULT, VARIANTS[DEFAULT]).with_table(TABLES.get((c or {}).get("ngram_table") or "full", NGRAM))
 
 
 def both(c):
@@ -129,8 +170,9 @@ def files(c):
     if not m:
         return {}
     d = os.path.dirname(m)
-    near = [c["ngram_file"]] if c["ngram_file"] else [os.path.join(d, x) for x in (split2_for(m), NGRAM, BARE)]
-    return {variant_of(c).model: m, NGRAM: next((p for p in near if good(p, NGRAM)), near[0])}
+    v = variant_of(c)
+    near = [c["ngram_file"]] if c["ngram_file"] else [os.path.join(d, x) for x in (split2_for(m), v.table, os.path.basename(v.table))]
+    return {v.model: m, v.table: next((p for p in near if good(p, v.table)), near[0])}
 
 
 def status(c):
@@ -154,13 +196,14 @@ def where(c):
 def engine_path(c):
     """The path to give the engine: split 1 with split 2 beside it, through links in .neo/model where needed."""
     f = files(c)
-    model, split2 = variant_of(c).model, split2_for(f[variant_of(c).model])
+    v = variant_of(c)
+    model, split2 = v.model, split2_for(f[v.model])
     beside = os.path.join(os.path.dirname(f[model]), split2)
-    if os.path.basename(f[model]) == model and good(beside, NGRAM) and os.path.samefile(beside, f[NGRAM]):
+    if os.path.basename(f[model]) == model and good(beside, v.table) and os.path.samefile(beside, f[v.table]):
         return f[model]
     d = os.path.join(conf.STATE, "model")
     os.makedirs(d, exist_ok=True)
-    for name, target in ((model, f[model]), (split2, f[NGRAM])):
+    for name, target in ((model, f[model]), (split2, f[v.table])):
         p = os.path.join(d, name)
         if not (os.path.islink(p) and os.readlink(p) == target):
             if os.path.lexists(p):
@@ -170,6 +213,27 @@ def engine_path(c):
 
 
 TABLE = 42e9  # bytes in memory: the table and the token embedding
+EXPERTS = {"iq2s": 10.6e9, "q4": 23.0e9}  # bytes of system memory a 12 GB card's experts take (once for all cards): these files, and
+EXPERTS_ELSE = 12.6e9       # the others
+
+
+def streams(c):
+    """Whether a card of this model holds only a part of its experts: a 12 GB card, or a single one with a model larger than a card."""
+    if not c or not c.get("gpus"):
+        return False
+    return bool(S.small_cards() & set(conf.gpus(c))) or variant_of(c).pair and not conf.paired(c)
+
+
+def experts_ram(c):
+    """System memory that stays reserved for the experts: only when a card is used that cannot hold them all."""
+    return EXPERTS.get(variant_of(c).key, EXPERTS_ELSE) if streams(c) else 0
+
+
+def table_bytes(c):
+    """What the configured n-gram table takes in memory, with the token embedding."""
+    return TABLE - NGRAM_SIZE + SIZE[variant_of(c).table]
+
+
 SPARE = 7e9  # for the server itself and the system
 
 
@@ -181,26 +245,48 @@ def mem(n):
 def table_place(c, available=None):
     """('ram' or 'drive', why) for the setting ngram = auto, ram or drive."""
     if available is None:
-        available = S.ram()[1]
-    fits = available >= TABLE + SPARE + ((PROJECTOR_RAM + (1.8e9 if c.get("image_encoder") == "processor" else 0)) if c.get("images") == "on" else 0)
+        available = max(0, S.ram()[1] - experts_ram(c))
+    need = table_bytes(c) + SPARE
+    fits = available >= need + ((PROJECTOR_RAM + (1.8e9 if c.get("image_encoder") == "processor" else 0)) if c.get("images") == "on" else 0)
     if c["ngram"] == "auto":
         return ("ram", f"it fits: {mem(available)} of memory are free") if fits else (
-            "drive", f"{mem(available)} of memory are free, and keeping it there needs about {mem(TABLE + SPARE)}")
+            "drive", f"{mem(available)} of memory are free, and keeping it there needs about {mem(need)}")
     if c["ngram"] == "ram" and not fits:
         return "ram", f"as set; but only {mem(available)} of memory are free, so much of it is read from the drive anyway, and less well than with 'drive'"
     return c["ngram"], "as set in neo.conf"
 
 
+def place_beside(d, others=()):
+    """table_place for model d (a view) next to others that run: models with the same table share one copy of it."""
+    free = max(0, S.ram()[1] - experts_ram(d))
+    for name, size in {variant_of(o).table: table_bytes(o) for o in others if o["ngram"] != "drive"}.items():
+        if name != variant_of(d).table:
+            free -= size
+    return table_place(d, max(0, free))
+
+
+def fetch(c, m, check=True):
+    """The settings with model m's files set up: they are looked for here, and downloaded after asking if they are nowhere."""
+    base = conf.main(c) if c[f"{conf.main(c)}.model"] else next(iter(conf.there(c)), None)
+    if base is None:
+        raise Stop("No model is set up yet.", "Run ./neo setup")
+    return conf.put(c, switch(conf.view(c, m if c[f"{m}.model"] else base), m, check=check))
+
+
 # ---- image input -----------------------------------------------------------------------------------------------------
 
-def projector_places(c, looked=None):
+def projector_places(c, looked=None):  # c: a view
     """Where the projector may be: the setting, beside the model, beside the n-gram table and in the folder above it (the
     other variant's, when its table is shared), and the folders a quick look finds."""
     out = [c["projector_file"]] if c.get("projector_file") else []
     if c.get("model"):
-        t = files(c).get(NGRAM)
+        t = files(c).get(variant_of(c).table)
         real = os.path.dirname(os.path.realpath(t)) if t else None
         out += [os.path.dirname(c["model"])] + ([os.path.dirname(t), real, os.path.dirname(real)] if t else [])
+    for m in conf.MODELS:  # one for all models: it may be beside another one, or beside that one's table
+        if c.get(f"{m}.model") and m != c.get("variant"):
+            t = files(conf.view(c, m)).get(VARIANTS[m].table)
+            out += [os.path.dirname(c[f"{m}.model"])] + ([os.path.dirname(os.path.realpath(t)), os.path.dirname(os.path.dirname(os.path.realpath(t)))] if t else [])
     out += [e["dir"] for e in looked or []]
     out = [p if p.endswith(".gguf") else os.path.join(p, PROJECTOR) for p in out]
     return list(dict.fromkeys(out))
@@ -275,13 +361,15 @@ def scan(top, depth=3, end=None, tick=None, seen=None):
         if tick:
             tick(d)
         if "ngram" in sub and os.path.islink(os.path.join(d, "ngram")):  # a linked folder, which os.walk does not enter
-            names = names + [os.path.join("ngram", BARE)]
+            names = names + [os.path.join("ngram", os.path.basename(t)) for t in TABLES.values()]
         for f in names:
             part = f.endswith(".part")
             n = FOUND_AS.get(os.path.basename(f[:-5] if part else f))
             if not n:
                 continue
             p = os.path.join(d, f)
+            if n == NGRAM and good(p, NGRAM_Q8):  # split 2 of a folder made for the small table
+                n = NGRAM_Q8
             home = os.path.dirname(d) if os.path.basename(d) == "ngram" and d != top else d
             e = out.setdefault(home, {"dir": home, "files": {}, "part": {}})
             if part:
@@ -416,14 +504,15 @@ def from_folder(folder):
     return got[0]
 
 
-def given_ngram(text):
+def given_ngram(text, table=NGRAM):
     """--ngram FILE_OR_DIR: (path of the file, or None; folder to download it to)"""
     p = clean(text)
     if os.path.isfile(p):
-        if not good(p, NGRAM):
-            raise Stop(f"{p} is not the n-gram table this version needs (the size differs).", f"The right file is {BARE}, {ui.size(SIZE[NGRAM])}.")
+        if not good(p, table):
+            raise Stop(f"{p} is not the n-gram table this version needs (the size differs).",
+                       f"The right file is {os.path.basename(table)}, {ui.size(SIZE[table])}.")
         return p, None
-    f = from_folder(p)["files"].get(NGRAM) if os.path.isdir(p) else None
+    f = from_folder(p)["files"].get(table) if os.path.isdir(p) else None
     return f, None if f else p
 
 
@@ -458,7 +547,7 @@ def ask_variant(c):
     keys = list(VARIANTS)
     cur = variant_of(c).key
     ui.head("Model")
-    ui.say("  Two builds of the same model are known. They need the same engine and the same n-gram table;")
+    ui.say("  These builds of the model are known. They need the same engine and the same n-gram table;")
     ui.say("  only the weights differ.")
     w = max(len(v.title) for v in VARIANTS.values())
     for i, k in enumerate(keys, 1):
@@ -525,19 +614,19 @@ def make_plan(e, places, ngram, v=None):
     have, get = {n: p for n, p in e["files"].items() if n in need}, {}
     to = None
     if ngram is not None:
-        path, to = given_ngram(ngram)
-        have.pop(NGRAM, None)
+        path, to = given_ngram(ngram, v.table)
+        have.pop(v.table, None)
         if path:
-            have[NGRAM] = path
+            have[v.table] = path
     for n in need:
         if n in have:
             ui.ok(f"{NAME[n]}: {conf.tilde(have[n])}")
     for n in need:
-        if n in have or (n == NGRAM and to):
+        if n in have or (n == v.table and to):
             continue
         other = next((x["files"][n] for x in places if n in x["files"]), None)
         if other:
-            ui.say(f"  {NAME[n].capitalize()} is not there, but there is a copy: {conf.tilde(other)}")
+            ui.say(f"  {cap(NAME[n])} is not there, but there is a copy: {conf.tilde(other)}")
             if ui.yes("Use that one from where it is?", True):
                 have[n] = other
     if len(have) == 2:
@@ -547,7 +636,7 @@ def make_plan(e, places, ngram, v=None):
                    ["Leave --no-download out to download it, or say where it is:", "./neo setup --models DIR --ngram FILE_OR_DIR"])
     for n in need:
         if n not in have:
-            get[n] = os.path.join(to, BARE) if n == NGRAM and to else os.path.join(e["dir"], n)
+            get[n] = os.path.join(to, os.path.basename(n)) if n == v.table and to else os.path.join(e["dir"], n)
 
     def left(n):
         p = get[n] + ".part"
@@ -555,7 +644,7 @@ def make_plan(e, places, ngram, v=None):
     if len(get) == 2 and not to and S.drive(e["dir"])["free"] < sum(map(left, get)) + MARGIN and S.drive(e["dir"])["free"] > left(v.model) + MARGIN \
             and ui.interactive():
         ui.warn(f"Both files do not fit there ({ui.size(S.drive(e['dir'])['free'])} free), but the model alone does.")
-        a = ui.ask(f"Another folder for the n-gram table ({ui.size(SIZE[NGRAM])})? A path, or 'no'", "no")
+        a = ui.ask(f"Another folder for the n-gram table ({ui.size(SIZE[v.table])})? A path, or 'no'", "no")
         if a.lower() not in ("no", "n"):
             return make_plan(e, places, a, v)
     ui.say("  To download from Hugging Face (" + v.repo + "):")
@@ -576,7 +665,7 @@ def make_plan(e, places, ngram, v=None):
             return None
         if d["kind"] in ("hard disk", "network drive"):
             ui.warn(f"That is a {d['kind']}. Loading takes minutes, and it is only usable at all if the n-gram table fits into memory "
-                    "(about 46 GB free). An SSD is better.")
+                    f"(about {(SIZE[v.table] + 5e9) / 1e9:.0f} GB free). An SSD is better.")
         if not os.access(S.existing(p), os.W_OK):
             msg = f"You cannot write to {conf.tilde(S.existing(p))}."
             if not ui.interactive():
@@ -616,7 +705,7 @@ def verify(path, name):
     bar.update(SIZE[name], True)
     bar.done()
     if got != SHA[name]:
-        raise Stop(f"{NAME[name].capitalize()} is damaged or another version: {path}",
+        raise Stop(f"{cap(NAME[name])} is damaged or another version: {path}",
                    ["Its size is right, but its contents are not (SHA-256).",
                     "Move or delete that file, then run ./neo setup again to download a good copy."])
     remember(path, name)
@@ -642,9 +731,9 @@ def carry_out(plan, check=True, v=None, names=None):
     if v.model in plan["get"]:  # our own download: the link there makes the folder complete for other programs, too
         beside = os.path.join(os.path.dirname(have[v.model]), v.split2)
         if not os.path.lexists(beside):
-            local = os.path.join(os.path.dirname(have[v.model]), NGRAM)
-            near = os.path.exists(local) and os.path.samefile(have[NGRAM], local)
-            os.symlink(NGRAM if near else os.path.realpath(have[NGRAM]), beside)
+            local = os.path.join(os.path.dirname(have[v.model]), v.table)
+            near = os.path.exists(local) and os.path.samefile(have[v.table], local)
+            os.symlink(v.table if near else os.path.realpath(have[v.table]), beside)
     for n in names or (*v.files(), *([PROJECTOR] if PROJECTOR in have else [])):
         if check:
             verify(have[n], n)
@@ -656,36 +745,91 @@ def switch(c, key, check=True):
 
     They are looked for beside the current model and in the usual places. Where they are not, only they are downloaded
     (15.5 GB), into the current model's folder: the n-gram table is the same file for every variant and stays where it is."""
-    v = VARIANTS[key]
+    v = VARIANTS[key].with_table(TABLES.get(c["ngram_table"], NGRAM))
     c = dict(c)
     if variant_of(c).key == key and c["model"] and good(c["model"], v.model):
         return c
-    table = files(c).get(NGRAM)
-    table = table if table and good(table, NGRAM) else None
+    table = files(c).get(v.table)
+    table = table if table and good(table, v.table) else None
+    if table is None and c["model"] and v.table != variant_of(c).table:  # to or from a model file with a table of its own
+        c["ngram_file"] = ""
+        known = [p for p in conf.state("verified", {}) if good(p, v.table)] + [e["files"][v.table] for e in look(c) if v.table in e["files"]]
+        table = known[0] if known else os.path.join(os.path.dirname(c["model"]), os.path.basename(v.table))
+        if not known:
+            get_table(c, v, table, check)
     here = os.path.dirname(c["model"]) if c["model"] else ""
     got = os.path.join(here, v.model) if here and good(os.path.join(here, v.model), v.model) else None
     if not got:
         got = next((e["files"][v.model] for e in look(c) if v.model in e["files"]), None)
     if not got:
         if not here or not table:
-            raise Stop(f"{v.label.capitalize()} is not here, and the setup is not complete.", f"Set it up:  ./neo setup --variant {key}")
+            raise Stop(f"{cap(v.label)} is not here, and the setup is not complete.", f"Set it up:  ./neo setup --variant {key}")
         dest = os.path.join(here, v.model)
         need = SIZE[v.model] - (os.path.getsize(dest + ".part") if os.path.exists(dest + ".part") else 0)
         free = S.drive(here)["free"]
         if free < need + MARGIN:
-            raise Stop(f"{v.label.capitalize()} needs {ui.size(need)} and {conf.tilde(here)} has {ui.size(free)} free.",
+            raise Stop(f"{cap(v.label)} needs {ui.size(need)} and {conf.tilde(here)} has {ui.size(free)} free.",
                        f"Download it somewhere else:  ./neo setup --variant {key} --models DIR")
-        ui.say(f"  {v.label.capitalize()} is not here. Only it is missing: the n-gram table is shared and stays where it is.")
+        ui.say(f"  {cap(v.label)} is not here. Only it is missing: the n-gram table is there and stays where it is.")
         if NO_DOWNLOAD or not ui.yes(f"Download it ({ui.size(need)}, from Hugging Face, {v.repo}) to {conf.tilde(here)}?", True, scripted=False):
-            raise Stop(f"{v.label.capitalize()} was not downloaded; the setting is unchanged.",
+            raise Stop(f"{cap(v.label)} was not downloaded; the setting is unchanged.",
                        [f"To download it:  ./neo config variant {key}  (in a terminal), or  ./neo setup --variant {key}",
                         "If it is already somewhere:  ./neo config model DIR"])
-        got = carry_out({"have": {NGRAM: table}, "get": {v.model: dest}}, check=check, v=v)[v.model]
+        got = carry_out({"have": {v.table: table}, "get": {v.model: dest}}, check=check, v=v)[v.model]
     elif check:
         verify(got, v.model)
+    eye = projector(c)
     c["model"], c["variant"] = got, key
+    if eye and not projector(c):  # the image projector is the same for every variant, and stays where it is
+        c["projector_file"] = os.path.realpath(eye)
     if table and not c["ngram_file"] and status(c)["missing"]:  # the table is not beside the new file: point at it
         c["ngram_file"] = os.path.realpath(table)
+    return c
+
+
+def get_table(c, v, dest, check):
+    """Downloads the n-gram table of v to dest, after asking."""
+    need = SIZE[v.table] - (os.path.getsize(dest + ".part") if os.path.exists(dest + ".part") else 0)
+    room = need + (0 if any(v.model in e["files"] for e in look(c)) else SIZE[v.model])
+    free = S.drive(os.path.dirname(dest))["free"]
+    if free < room + MARGIN:
+        raise Stop(f"{cap(v.label)} needs {ui.size(room)} and {conf.tilde(os.path.dirname(dest))} has {ui.size(free)} free.",
+                   f"Download it somewhere else:  ./neo setup --variant {v.key} --models DIR")
+    if NO_DOWNLOAD or not ui.yes(f"Download {NAME[v.table]} ({ui.size(need)}, from Hugging Face) to {conf.tilde(os.path.dirname(dest))}?", True, scripted=False):
+        raise Stop(f"{cap(NAME[v.table])} was not downloaded; the setting is unchanged.",
+                   f"To download it:  ./neo config variant {v.key}  (in a terminal), or  ./neo setup --variant {v.key}")
+    carry_out({"have": {}, "get": {v.table: dest}}, check=check, v=v, names=(v.table,))
+
+
+def switch_table(c, key, check=True):
+    """./neo config ngram_table KEY: the settings with the other n-gram table: found beside the current files or in the usual places, or
+    downloaded beside the model, after asking. The one used before is left where it is."""
+    old, c = c, dict(c, ngram_table=key)
+    if variant_of(c).own:  # it has its own table; the setting is for the other model files
+        return c
+    name = TABLES[key]
+    if not c["model"] or not good(c["model"], variant_of(c).model):
+        raise Stop("The model is not set up yet, and the table goes beside it.", "Set it up:  ./neo setup")
+    here = os.path.dirname(c["model"])
+    was = files(old)[variant_of(old).table]
+    near = [was, *(os.path.join(d, x) for d in dict.fromkeys((here, os.path.dirname(was), os.path.dirname(os.path.realpath(was)))) for x in (name, os.path.basename(name)))]
+    got = next((p for p in near if good(p, name)), None) or next((e["files"][name] for e in look(c) if name in e["files"]), None)
+    if not got:
+        dest = os.path.join(here, name)
+        need = SIZE[name] - (os.path.getsize(dest + ".part") if os.path.exists(dest + ".part") else 0)
+        free = S.drive(here)["free"]
+        if free < need + MARGIN:
+            raise Stop(f"{cap(NAME[name])} needs {ui.size(need)} and {conf.tilde(here)} has {ui.size(free)} free.",
+                       ["Free some room there, then try again", f"Or download {os.path.basename(name)} yourself and set:  ./neo config ngram_file FILE"])
+        if NO_DOWNLOAD or not ui.yes(f"Download {NAME[name]} ({ui.size(need)}, from Hugging Face, {NGRAM_REPO}) to {conf.tilde(here)}?", True, scripted=False):
+            raise Stop(f"{cap(NAME[name])} was not downloaded; the setting is unchanged.",
+                       [f"To download it:  ./neo config ngram_table {key}  (in a terminal)"])
+        got = carry_out({"have": {}, "get": {name: dest}}, check=check, v=variant_of(c), names=(name,))[name]
+    elif check:
+        verify(got, name)
+    c["ngram_file"] = ""
+    if status(c)["missing"] or not os.path.samefile(files(c)[name], got):
+        c["ngram_file"] = os.path.realpath(got)
     return c
 
 

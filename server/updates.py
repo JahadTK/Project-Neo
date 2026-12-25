@@ -1,8 +1,8 @@
 """The web page's "Check for updates" button: GitHub's latest release against the installed version.
 
 The server asks GitHub only when the button is clicked (POST /neo/update-check, under the API key like every /neo/ path);
-it never checks by itself, and it never updates: the page shows the command (./neo update), which does the checks and the
-test on the card. Standard library only.
+it never checks by itself. The page's "Update now" runs ./neo update (monitor.Monitor.update, setup/neolib/update.py), which does the checks
+and the test on the card. Standard library only.
 
 NEO_UPDATE_API: another address for the latest release's JSON (tests and stand-ins).
 """

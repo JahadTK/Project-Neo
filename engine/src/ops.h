@@ -1,5 +1,6 @@
 // Project Neo: the model's non-matmul kernels. All take T tokens laid out token-major.
 #pragma once
+#include <functional>
 #include <cstdint>
 #include <cuda_runtime.h>
 #include "matvec.h"
@@ -21,7 +22,7 @@ void hc_post(float* res, const float* out, const float* inject, int T, int n_emb
 // hc_post, then hc_norm of the updated residual into xn (one launch, same values). prep: the mixer that reads xn next;
 // if the half2 prompt GEMM runs it, xn's fp16 form is made in the same launch (NEO_HC_NORM_PREP)
 void hc_post_norm(float* res, const float* out, const float* inject, const float* w, float* xn, int T, int n_embd,
-                  int hc, float eps, cudaStream_t st, const DW* prep = nullptr);
+                  int hc, float eps, cudaStream_t st, const DW* prep = nullptr, const float* out2 = nullptr);
 
 // gated delta net
 void gdn_conv(const float* qkvz, int ld, float* conv_state, const float* w, float* out, int T, int channels, bool commit,
@@ -29,7 +30,8 @@ void gdn_conv(const float* qkvz, int ld, float* conv_state, const float* w, floa
 void gdn_gates(const float* ba, const float* dt, const float* a, float* beta, float* g, int T, int nvh,
                cudaStream_t st);
 void gdn_delta(const float* qkv, float* state, const float* beta, const float* g, float* out, int T, int nkh, int nvh, bool commit,
-               float eps, cudaStream_t st, float* kq = nullptr);  // kq: 2 T nkh 128 floats of scratch, for T >= 17
+               float eps, cudaStream_t st, float* kq = nullptr,
+               float* blk = nullptr);  // blk (T * nkh * 272 floats): eight tokens at a time (k_gdn_delta8)  // kq: 2 T nkh 128 floats of scratch, for T >= 17
 void gdn_out_norm(const float* o, const float* z, int ldz, const float* w, float* out, int T, int nvh, float eps,
                   cudaStream_t st);
 
@@ -43,7 +45,7 @@ void qsa_prep(const float* qf, const float* kin, const float* vin, const float* 
 // dpos: device position of the first token; pos0 (host) sizes the grid unless nch_force > 0.
 void qsa_attend(const float* q, KVView kv, float* out, float* part, int pos0, const int* dpos, int T, int n_head,
                 int n_kv, float scale, cudaStream_t st, const int* cells = nullptr, const int* ncell = nullptr,
-                int lmax = 0, int nch_force = 0, int t1 = 0, int t2 = 0);
+                int lmax = 0, int nch_force = 0, int t1 = 0, int t2 = 0, int last = -1);  // last: this group combines the chunk (-1: the one that ends it)
 // t1, t2 (t2 > 0; cells lists, T > 16): only the tokens [t1, t2) of the chunk
 void qsa_set_c(int on);  // prompt attention in k_qsa_attend_c (attnc.cu): 1, 0 k_qsa_attend_s, -1 NEO_ATTN_C (default 1). Same results
 
@@ -51,20 +53,26 @@ void qsa_set_c(int on);  // prompt attention in k_qsa_attend_c (attnc.cu): 1, 0 
 // the members' raw keys)) at the block's first position; a token at p sees floor((p+1)/4) blocks plus its
 // (p+1)%4-cell tail; when it sees more than top_blocks blocks it attends to the top_blocks best plus the tail.
 // kraw [T][128]: raw keys of this chunk; ring [4][128]: raw keys of the not yet pooled cells; pk [blocks][128].
-// kst: floats between groups of 1,024 blocks in pk
+// kst: bytes between groups of 1,024 blocks in pk; the keys are stored with pk_bits() bits (pkfmt.h)
 // dpos: four positions per token (t, h, w, sequential), one block of max_T each; sect: the rope sections (M-RoPE)
 // dpos_all: the four positions per sequence position (max_ctx each), for a pooled block whose first member is older
-void idx_pool(const float* kraw, float* ring, float* pk, size_t kst, const float* k_norm, const int* dpos, int T, float eps,
+void idx_pool(const float* kraw, float* ring, uint8_t* pk, size_t kst, const float* k_norm, const int* dpos, int T, float eps,
               float rope_base, int n_rot, int max_T, const int* dpos_all, int max_ctx, const int* sect, cudaStream_t st);
 // q [T][heads][128] normalized+roped in place; cells [T][lmax], ncell [T]. scores: scratch of score_cap floats; the tokens are
 // scored in as many groups as fit. pos0 < 0: not known to the host (graph capture), the whole context is covered
-void idx_select(float* q, const float* q_norm, const float* pk, size_t kst, float* scores, size_t score_cap, int nvmax, int* cells, int* ncell,
+void idx_select(float* q, const float* q_norm, const uint8_t* pk, size_t kst, float* scores, size_t score_cap, int nvmax, int* cells, int* ncell,
                 const int* dpos, int pos0, int T, int heads, int top_blocks, int lmax, float eps, float rope_base, int n_rot,
                 int max_T, const int* sect, cudaStream_t st);
 void gate_sigmoid_mul(float* o, const float* qf, int T, int n_head, int head_dim, cudaStream_t st);
 
 // MoE
 void router_topk(const float* logits, int* ids, float* w, int T, int n_expert, int n_used, cudaStream_t st);
+bool moe_halves(const DW& g, const DW& d);  // halves of K-quant experts (two cards): moe_gate_up and moe_down have kernels for windows too
+// wide windows on two cards: the pairs of tokens and experts grouped by expert (kqwin.cuh); yp[pair][2048], for moe_combine
+struct GTile;
+bool moe_window_ok(const DW& g, const DW& u, const DW& d, int T, int n_used);
+void moe_window(const DW& g, const DW& u, const DW& d, const float* x, const int* ids, float* h, float* yp, int T, int* order, GTile* tiles,
+                int* ntiles, cudaStream_t st);
 void moe_gate_up(const DW& g, const DW& u, const float* x, const int* ids, float* h, int T, int n_used,
                  cudaStream_t st);
 void moe_down(const DW& d, const float* h, const int* ids, const float* w, float* y, int T, int n_used,
@@ -75,11 +83,14 @@ void ffn_combine(float* moe, const float* sh, const float* sg, int T, int n_embd
 // PLE: gate, the gated value, the normalized conv input; then the dilated conv and the residual update
 void ple_apply(float* res, const float* key, const float* value, const float* nk, const float* nq,
                const float* nc, const float* conv_w, float* hist, float* scratch, int T, int n_embd, int hc,
-               int kern, int dil, float eps, cudaStream_t st, bool commit = true);
+               int kern, int dil, float eps, cudaStream_t st, bool commit = true,
+               const std::function<void()>& before_conv = {});
 void ple_commit(const float* B, const float* conv_w, float* hist, int n, int C, cudaStream_t st);
 
 // misc
 void bf16_rows_to_f32(const uint16_t* src, float* dst, int n, cudaStream_t st);
+void iq4nl_rows_to_f32(const uint8_t* src, float* dst, int n, cudaStream_t st);  // IQ4_NL blocks, n a multiple of 32
+void q8_rows_to_f32(const uint8_t* src, float* dst, int n, cudaStream_t st);  // Q8_0 blocks, n a multiple of 32
 
 }  // namespace neo
 
@@ -106,10 +117,12 @@ namespace neo {
 // hc mixer tail (hc_lo + up-projection + hc_mix) in one launch, for small windows
 uint32_t i3l_repack(uint8_t* d, int64_t K, int64_t nrows, cudaStream_t st);
 uint32_t d2l_repack(uint32_t type, uint8_t* d, int64_t K, int64_t nrows, cudaStream_t st);
+uint32_t half_repack(uint32_t type, uint8_t* d, size_t rb, int64_t nrows, cudaStream_t st);  // two cards' "down" halves (half.cuh)
 // round 7: hc_post_norm (mode 2) / hc_norm (mode 1) / nothing (mode 0) + down_inject matvec + hc_up_mix in one
 // persistent launch (hctail.cuh); Q8L di (K = 4 n_embd, M = 256 or 260) and up (K = 256), T <= 8. False if not usable.
 bool hc_tail(const DW& di, const DW& up, float* res, const float* out, const float* inject_in, const float* nw,
-             float* xn, float* mixed, float* inject_out, int mode, int T, int n_embd, float eps, cudaStream_t st);
+             float* xn, float* mixed, float* inject_out, int mode, int T, int n_embd, float eps, cudaStream_t st,
+             const struct DuoMail* mail = nullptr);  // mail: out is this card's half of a sum, the other's comes there (duo.h)
 void hc_tail_init();      // its scratch (allocated once)
 size_t hc_tail_vram();    // bytes hc_tail_init takes
 void hc_up_mix(const DW& up, const float* part, int P, int nr, bool has_inject, const float* xn, float* mixed, float* inject,
@@ -118,7 +131,12 @@ void hc_up_mix(const DW& up, const float* part, int P, int nr, bool has_inject, 
 namespace neo {
 // GDN core for small windows in one launch: beta/alpha from W_ba (BF16), gates, delta rule, gated RMS norm;
 // writes beta and g (for the deferred-commit replay) and the normalized outputs
-void gdn_fused(const float* qkv, const float* x, const uint16_t* wba, const float* dt, const float* a, float* state,
+struct GdnKeep {
+    static constexpr int N = 4;
+    float* p[N] = {};  // where the state after token t goes
+};
+void gdn_fused(const float* qkv, const float* x, const DW& ba, const float* dt, const float* a, float* state,
                const float* z, int ldz, const float* nw, float* out, int T, int nkh, int nvh, int K, float eps,
-               bool commit, float* beta_out, float* g_out, cudaStream_t st);
+               bool commit, float* beta_out, float* g_out, cudaStream_t st, const GdnKeep* keep = nullptr);
+void gdn_conv_commit(float* state, const float* x, int layers, int stride, int n, int C, cudaStream_t st);
 }

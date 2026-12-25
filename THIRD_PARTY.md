@@ -37,6 +37,7 @@ Not included, used at run time:
 
 - The model files, from [ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) (Apache 2.0).
 - The Swift model file (optional, chosen in setup), from [ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF) (Apache 2.0); it uses the n-gram table of the ISTA-DASLab release.
+- The UD-Q4_K_XL model file (optional), from [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (Apache 2.0), with its own n-gram table.
 - The image projector (optional, for image input), `mmproj-Qwen4-35B-A3B-BF16.gguf` from the same ISTA-DASLab release
   (Apache 2.0); the Swift release ships the identical file.
 - `bench.py` from upstream [Megla123/Scream-P100](https://github.com/Megla123/Scream-P100) (`BENCH_PY`), and the

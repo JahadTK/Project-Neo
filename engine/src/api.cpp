@@ -1,4 +1,5 @@
 // Project Neo: C API for the server (one model per card; one conversation at a time, or several: neo_open_slots).
+#include "pkfmt.h"
 #include "constrain.h"
 #include "gate.h"
 #include "gen.h"
@@ -149,6 +150,7 @@ static std::string fingerprint(const std::string& model, const ModelOptions& mo,
         probe = g_arith.empty() ? "none" : g_arith;
     }
     std::string s = fmt("arith %d probe %s batch %d kv8 %d mtp %d\n", NEO_ARITH, probe.c_str(), batch, mo.kv_int8, mo.load_mtp);
+    if (mo.duo >= 0) s += "two cards as one\n";  // a page then holds two halves
     struct stat st;
     const bool there = stat(model.c_str(), &st) == 0;
     s += fmt("%s %lld %lld\n", model.c_str(), there ? (long long)st.st_size : -1LL, there ? (long long)st.st_mtime : -1LL);
@@ -158,12 +160,12 @@ static std::string fingerprint(const std::string& model, const ModelOptions& mo,
     // does any name that looks like a secret, since the fingerprint is written in plain text next to stored conversations
     static const char* harmless[] = {"NEO_PARK", "NEO_KV_", "NEO_SLOT", "NEO_SNAP", "NEO_LOG", "NEO_MEM_LOG", "NEO_NGRAM", "NEO_VRAM_MARGIN",
                                      "NEO_CALIBRATE", "NEO_BATCH", "NEO_LOOP", "NEO_DRAFT", "NEO_MTP_MAX", "NEO_MTP_GATE", "NEO_PROF",
-                                     "NEO_GEN", "NEO_DUMP", "NEO_WARMUP", "NEO_ACC", "NEO_COST", "NEO_STOP", "NEO_SEL_CHECK"};
+                                     "NEO_GEN", "NEO_DUMP", "NEO_WARMUP", "NEO_ACC", "NEO_COST", "NEO_STOP", "NEO_SEL_CHECK", "NEO_TEST_VRAM", "NEO_EXPERT"};
     static const char* not_engine[] = {"NEO_API_KEY", "NEO_BALANCE", "NEO_CHART_OUT", "NEO_CTX", "NEO_DATA", "NEO_GPUS", "NEO_IMAGE_CACHE_MB",
                                        "NEO_IMAGE_FETCH", "NEO_IMAGE_MAX_MB", "NEO_INSTALL", "NEO_JOBS", "NEO_LIB", "NEO_MMPROJ",
                                        "NEO_MODEL", "NEO_OUT", "NEO_PID", "NEO_POOL_DEBUG", "NEO_PREVIEW", "NEO_PROMPT_ORDER", "NEO_PYTHON",
                                        "NEO_RELEASE_BASE", "NEO_RETRY_WAIT", "NEO_ROOT_OK", "NEO_SERVER_LOG", "NEO_UPDATE_API",
-                                       "NEO_WAIT", "NEO_YES"};
+                                       "NEO_WAIT", "NEO_YES", "NEO_PART"};
     std::vector<std::string> v;
     for (char** e = environ; *e; ++e) {
         if (strncmp(*e, "NEO_", 4)) continue;
@@ -248,9 +250,16 @@ static std::string arith_probe(Model& m, const std::string& path) {
     const std::vector<int> pages = m.park_seq(N);
     if (!pages.empty()) {
         const uint8_t* pg = m.store->ptr(pages[0]);
-        hash_bytes(h, pg, (size_t)(N / 4) * n_attn * KVS_BLOCK);
-        const size_t keys = (size_t)PAGE_BLOCKS * n_attn * KVS_BLOCK;
-        for (int ai = 0; ai < n_attn; ++ai) hash_bytes(h, pg + keys + (size_t)ai * PAGE_BLOCKS * 512, (size_t)(N / 4) * 512);
+        const int parts = m.page_parts(), blk = kvs_block(m.hp.n_kv);
+        for (int c = 0; c < parts; ++c, pg += m.store->slab_bytes(SlabStore::PAGE) / parts) {
+            hash_bytes(h, pg, (size_t)(N / 4) * n_attn * blk);
+            const size_t keys = (size_t)PAGE_BLOCKS * n_attn * blk;
+            for (int ai = 0; ai < n_attn; ++ai) {
+                const uint8_t* g = pg + keys + (size_t)ai * pk_group_bytes(pk_bits());
+                hash_bytes(h, g, (size_t)(N / 4) * pk_key_bytes(pk_bits()));
+                if (pk_bits() == 8) hash_bytes(h, g + PK_SCALES, (size_t)(N / 4) * 4);
+            }
+        }
     }
     for (int id : pages) m.store->unref(id);
     m.reset();
@@ -268,7 +277,8 @@ extern "C" {
 // model makes its own, which is what one card does
 // slots: conversations at once on this card, each with a context of ctx tokens; the context returned is the first one's, neo_slot
 // makes the others
-void* neo_open_slots(const char* path, int ctx, int batch, int mtp, int lookup, int device, void* store, int slots) {
+// second: another card, for a model whose halves are on two cards that work as one (duo.h); -1: none
+void* neo_open_pair(const char* path, int ctx, int batch, int mtp, int lookup, int device, int second, void* store, int slots) {
     std::lock_guard<std::mutex> load(g_load_mu);
     try {
         auto c = std::make_unique<NeoCtx>();
@@ -279,6 +289,7 @@ void* neo_open_slots(const char* path, int ctx, int batch, int mtp, int lookup, 
         mo.max_batch = batch;
         mo.load_mtp = mtp != 0;
         mo.device = device;
+        mo.duo = second;
         // The caller (the pool) owns the store and keeps it alive for the whole run; this context only borrows it.
         if (store) mo.store = std::shared_ptr<SlabStore>((SlabStore*)store, [](SlabStore*) {});
         mo.logit_rows = 16;
@@ -316,7 +327,7 @@ void* neo_open_slots(const char* path, int ctx, int batch, int mtp, int lookup, 
             double b = -1;
             if (const char* v = getenv("NEO_PARK_GB")) b = atof(v);
             if (b < 0) {
-                const double free = mem_available() / GB, table = (getenv("NEO_NGRAM") && !strcmp(getenv("NEO_NGRAM"), "ssd")) ? 2 : 43;
+                const double free = mem_available() / GB, table = (getenv("NEO_NGRAM") && !strcmp(getenv("NEO_NGRAM"), "ssd")) ? 2 : 2 + c->m->ple_table->nbytes / GB;
                 const double own = c->m->kv_host_bytes() / GB;
                 b = std::max(0.0, (free - table - own - 8) / 2);
                 if (b < 2)
@@ -352,6 +363,9 @@ void* neo_open_slots(const char* path, int ctx, int batch, int mtp, int lookup, 
     }
 }
 
+void* neo_open_slots(const char* path, int ctx, int batch, int mtp, int lookup, int device, void* store, int slots) {
+    return neo_open_pair(path, ctx, batch, mtp, lookup, device, -1, store, slots);
+}
 void* neo_open_dev(const char* path, int ctx, int batch, int mtp, int lookup, int device, void* store) {
     return neo_open_slots(path, ctx, batch, mtp, lookup, device, store, 1);
 }
@@ -419,7 +433,8 @@ void* neo_open(const char* path, int ctx, int batch, int mtp, int lookup) {
 const char* neo_fingerprint(const char* path, int batch, int mtp) {
     ModelOptions mo;
     mo.max_batch = batch;
-    mo.load_mtp = mtp != 0;
+    mo.load_mtp = (mtp & 1) != 0;
+    if (mtp & 2) mo.duo = 0;  // for two cards that work as one (any number says so)
     static std::string s;
     s = fingerprint(path, mo, batch);
     return s.c_str();
@@ -455,10 +470,30 @@ void neo_request(void* h, const int* stop, int n_stop, int budget, const int* ma
     g->budget = budget < 0 || !cut ? -1 : std::max(0, budget - 1);  // the first token comes from neo_prefill
     g->turn_mark.assign(mark, mark + n_mark);
 }
+// penalties and logit_bias for the next requests (gen.h, Adjust); all neutral and no bias: off. control: the tokens that no penalty touches
+void neo_adjust(void* h, float presence, float frequency, float repetition, const int* bias_tok, const float* bias, int n_bias, const int* control,
+                int n_control, int out_from) {
+    auto& a = ((NeoCtx*)h)->g->adjust;
+    a.on = presence != 0.f || frequency != 0.f || repetition != 1.f || n_bias > 0;
+    if (!a.on) return;
+    a.presence = presence, a.frequency = frequency, a.repetition = repetition, a.out_from = out_from;
+    a.bias.clear();
+    for (int i = 0; i < n_bias; ++i) a.bias.push_back({bias_tok[i], bias[i]});
+    if (a.control.empty())
+        for (int i = 0; i < n_control; ++i) {
+            if (control[i] >= (int)a.control.size()) a.control.resize(control[i] + 1);
+            a.control[control[i]] = 1;
+        }
+}
 // drafting for the next requests (the output does not depend on it beyond fp32 rounding)
 void neo_draft(void* h, int on) { ((NeoCtx*)h)->g->draft = on != 0; }
 // K/V streaming: window (tokens per layer in VRAM, 0 = off), newest tokens among them, pinned bytes; blocks since the last new
 // sequence: fetched by decode steps, read from system memory for lack of a slot, found in the cache, staged for prompts
+// expert streaming: out[0] experts of each layer on the card (0: all of them, no streaming), out[1..16] Model::expert_stats
+void neo_expert_stats(void* h, long long* out) {
+    out[0] = ((NeoCtx*)h)->m->opt.expert_slots;
+    ((NeoCtx*)h)->with_card([&] { ((NeoCtx*)h)->m->expert_stats(out + 1); }, true);
+}
 void neo_kv_stats(void* h, long* s) {
     Model::KvStats k{};
     neo_set_device(h);  // asked from the threads of /stats and the web page, which have no card yet: CUDA would take card 0
@@ -477,6 +512,32 @@ void neo_park_stats(void* h, long* s) {
     const auto& p = c->g->park_stats;
     s[0] = (long)v.size(), s[1] = tok, s[2] = (long)c->m->store->used(), s[3] = (long)c->m->store->pinned(), s[4] = (long)c->m->store->budget();
     s[5] = p.hits, s[6] = p.partial, s[7] = p.misses, s[8] = p.parked, s[9] = p.evicted, s[10] = (long)(p.park_ms * 1e3), s[11] = (long)(p.resume_ms * 1e3);
+}
+// Conversations this context's card holds and that serve no request, last used older_s seconds ago or earlier (0: all), are dropped (Generator::forget):
+// call it for every slot of every card, then neo_forget_stored for what is on the drive. dry: only count. out: how many, bytes (added)
+int neo_forget(void* h, double older_s, int dry, long* out) {
+    auto* c = (NeoCtx*)h;
+    try {
+        neo_set_device(h);
+        long n = 0;
+        size_t b = 0;
+        c->with_card([&] { c->g->forget(older_s, dry != 0, n, b); }, true);
+        out[0] += n, out[1] += (long)b;
+        return 0;
+    } catch (const std::exception& e) {
+        fprintf(stderr, "neo_forget: %s%c", e.what(), 10);
+        return -1;
+    }
+}
+// The same for the stored ones. disk: neo_disk_new's handle (no card needs to have the model), or null: the storage of context h
+int neo_forget_stored(void* disk, void* h, double older_s, int dry, long* out) {
+    DiskStore* d = disk ? ((std::shared_ptr<DiskStore>*)disk)->get() : h ? ((NeoCtx*)h)->g->disk.get() : nullptr;
+    if (!d) return -1;
+    long n = 0;
+    size_t b = 0;
+    d->forget(older_s, dry != 0, n, b);
+    out[0] += n, out[1] += (long)b;
+    return 0;
 }
 void neo_drop_parked(void* h) { ((NeoCtx*)h)->g->drop_parked(); }
 
@@ -541,9 +602,10 @@ void* neo_store_new(long page_bytes, long snap_bytes) {
 void neo_store_free(void* store) { delete (SlabStore*)store; }
 // the store's slab sizes a model file needs, without loading it: page, snapshot, attention layers. -1 on error (see
 // neo_open_error). The pool makes the one store from this before any card loads.
+// mtp & 2: for two cards that work as one, whose pages and snapshots hold both halves
 int neo_store_sizes(const char* path, int mtp, long* out) {
     try {
-        const Model::StoreSizes s = Model::store_sizes(path, mtp != 0);
+        const Model::StoreSizes s = Model::store_sizes(path, (mtp & 1) != 0, (mtp & 2) != 0);
         out[0] = (long)s.page;
         out[1] = (long)s.snap;
         out[2] = s.n_attn;
@@ -862,6 +924,11 @@ void neo_store_all(void* h) {
     } catch (const std::exception& e) {
         fprintf(stderr, "neo_store_all: %s%c", e.what(), 10);
     }
+}
+
+// the limit of this card's storage from now on (several models share the drive space). Nothing without storage
+void neo_disk_limit(void* h, long bytes) {
+    if (auto* g = ((NeoCtx*)h)->g.get(); g->disk && bytes >= 0) g->disk->set_limit((size_t)bytes);
 }
 
 // stored conversations: how many, bytes, limit, bytes written and read since the start, stored, loaded, evicted, refused, damaged; the last

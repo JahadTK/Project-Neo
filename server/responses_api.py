@@ -47,7 +47,8 @@ REFUSED = {
     "moderation": "this server has no moderation model",
     "context_management": "the server does not compact a conversation; summarize it in the client, or use truncation: \"auto\"",
 }
-PASSED = ("temperature", "top_p", "top_k", "min_p", "seed", "stop", "loop_guard", "draft")  # the same in the chat request
+PASSED = ("temperature", "top_p", "top_k", "min_p", "seed", "stop", "loop_guard", "draft", "presence_penalty", "frequency_penalty",
+          "repetition_penalty", "logit_bias")  # the same in the chat request
 OWN = "messages|response_format|reasoning_effort|tool_choice|tools"
 
 
@@ -94,6 +95,20 @@ class Store:
         self.items = {}  # id(item) -> [item, size, responses that hold it]
         self.named = {}  # an item's id -> item
         self.bytes = 0
+
+    def clear(self):
+        """Everything it keeps is given up (./neo forget). Returns how many responses."""
+        with self.lock:
+            n = len(self.by_id)
+            self.by_id.clear()
+            self.items.clear()
+            self.named.clear()
+            self.bytes = 0
+            return n
+
+    def has(self, i):
+        with self.lock:
+            return i in self.by_id
 
     def resize(self, mb):
         with self.lock:
@@ -572,7 +587,7 @@ class Client(serving.Client):
     alive = None
     failed = None  # Events.fail
 
-    def cut(self, msg):
+    def cut(self, msg, code="stopping"):
         if self.failed:
             self.failed("server_error", msg)
         self.end()
@@ -753,7 +768,7 @@ def serve(S, h, path, body=None):
             return create(S, h, body)
         if how == "POST" and rid == "input_tokens" and not sub:
             p, _ = to_chat(body)
-            loaded(S)
+            loaded(S, count=True)
             return h._json(200, {"object": "response.input_tokens", "input_tokens": len(S.chat_prompt(p)[0])})
         if how == "POST" and rid == "compact" and not sub:
             raise ApiError("This server does not compact conversations: ask for a summary with a normal request, and go on from it.",
@@ -795,8 +810,9 @@ def fail(h, status, msg, code=None, param=None):
     return h._json(status, serving.error(msg, "server_error" if status >= 500 else "invalid_request_error", code, param))
 
 
-def loaded(S):
-    if not S.ready():
+def loaded(S, count=False):
+    """count: only tokens are counted, which needs no card and loads none."""
+    if not (S.can_count() if count and hasattr(S, "can_count") else S.for_request() if hasattr(S, "for_request") else S.ready()):
         msg, code = S.not_ready() if hasattr(S, "not_ready") else ("The model is still loading; try again in a moment.", "model_loading")
         raise ApiError(msg, code=code, status=503)
     if S.POOL.closed:
@@ -818,7 +834,7 @@ def input_items(items, q):
 def prompt(S, p, auto):
     """chat_prompt's result. auto (truncation): the oldest turns are left out until the prompt fits, with room for an answer."""
     got = S.chat_prompt(p)
-    n_ctx = S.POOL.workers[0].engine.n_ctx
+    n_ctx = S.context_length()
     if not auto or len(got[0]) <= n_ctx - S.CTX_RESERVE - 1:
         return got
     room = n_ctx - S.CTX_RESERVE - min(p.get("max_tokens") or 4096, n_ctx // 4)
@@ -841,7 +857,7 @@ def create(S, h, body):
     S.check_fields(p)
     ids, p["_in_think"], tools, choice = prompt(S, p, body.get("truncation") == "auto")
     key = S.conversation_key(ids, p.get("_sys_end") or 0, h.headers.get("X-Conversation-Id"))
-    S.check_length(ids, S.POOL.workers[0].engine.n_ctx)
+    S.check_length(ids, S.context_length())
     S.loop_settings(p)
     if o["tools"].left_out:
         h.log_message("left out tools this server does not have: %s", ", ".join(o["tools"].left_out))

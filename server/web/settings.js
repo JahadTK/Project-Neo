@@ -17,8 +17,8 @@ window.onStats = (d) => {
   // back: a new process that serves, or one started with no model (load_at_start = off), which never becomes ready by itself
   if (restartWatch && (d.ready || d.empty) && !d.restarting && d.up < (Date.now() / 1000 - restartWatch)) {
     restartWatch = null;
-    $("banner").innerHTML = `<div class="banner">The server is back: ${esc(d.server.variant === "swift" ? "Swift" : "ISTA")}, ${ktok(d.server.context)} context, ` +
-      (d.empty ? "no model loaded (Load it on the Monitor).</div>" : `cards ${esc(d.server.gpus.join(", "))}.</div>`);
+    const on = d.library.filter((m) => ["ready", "loading"].includes(m.state));
+    $("banner").innerHTML = `<div class="banner">The server is back${on.length ? `: ${on.map((m) => `${esc(m.short)} ${esc(m.quant)} ${m.state === "ready" ? "is loaded" : "is loading"}`).join(", ")}` : ", with no model loaded"}.</div>`;
     setTimeout(() => { $("banner").innerHTML = ""; }, 8000);
     if (tab === "advanced") loadAdvanced();
   } else if (d.restarting) {
@@ -28,47 +28,46 @@ window.onStats = (d) => {
 
 // ======================================================================= Advanced
 const OPTS = {
-  variant: [["ista", "ISTA (the original)"], ["swift", "Swift (UkisAI's fine-tune)"]],
-  context: [["65536", "64K"], ["131072", "128K"], ["262144", "256K"], ["524288", "512K"], ["786432", "768K"], ["1048576", "1M"]],
   ngram: [["auto", "automatic"], ["ram", "in memory"], ["drive", "from the drive"]],
+  ngram_table: [["full", "full (41 GB)"], ["small", "small (22 GB)"]],
   reasoning: [["off", "off"], ["low", "low"], ["high", "high"], ["xhigh", "extra high"]],
   loop_guard: [["off", "off"], ["report", "report only"], ["nudge", "nudge"], ["end_reasoning", "end the reasoning"], ["stop", "stop the answer"]],
   image_encoder: [["card", "the card"], ["processor", "the processor"]],
-  slots: [["1", "1: the others wait"], ["2", "2"], ["3", "3"], ["4", "4"]],
+  load_on_request: [["off", "off"], ["last", "on the cards it had last"], ["first", "on the first free cards"]],
+  after_unload: [["wait", "requests wait for Load"], ["load", "a request loads it again"]],
   balance: [["writing", "writing first"], ["balanced", "balanced"], ["reading", "reading first"]],
   prompt_order: [["shortest", "shortest first"], ["turns", "take turns"], ["order", "in order"]],
   batch: [["auto", "automatic"], ["2048", "2,048 tokens"], ["1024", "1,024 tokens"], ["512", "512 tokens"]],
 };
-// the most context each slot count fits (conf.SLOT_CONTEXT), offered between the sizes above, and a size of one's own
-const SLOT_MAX = [["191488", "187K (the most with 4 slots)"], ["289792", "283K (the most with 3 slots)"], ["478208", "467K (the most with 2 slots)"]];
-OPTS.context = [...OPTS.context, ...SLOT_MAX].sort((a, b) => +a[0] - +b[0]).concat([["custom", "custom…"]]);
+
 const SWITCHES = new Set(["images", "service", "load_at_start", "draft_mtp", "draft_lookup", "ngram_warm", "image_fetch"]);
-const NUMBERS = new Set(["port", "loop_escalate", "stop_grace", "image_max_mb", "image_cache_mb", "image_max_tokens", "responses_mb"]);
-const WIDE = new Set(["conversations_folder", "alias", "model", "ngram_file", "projector_file", "extra_args"]);
-const LABEL = {variant: "Model file", gpus: "Cards", load_at_start: "Load the model at start", context: "Context", ngram: "N-gram table", images: "Images", reasoning: "Default reasoning",
-               slots: "At once on each card", balance: "When one reads and others write", prompt_order: "When several prompts wait",
-               conversations_ram: "Parked in memory", conversations_disk: "Parked on the drive", conversations_folder: "Folder on the drive",
+const NUMBERS = new Set(["port", "loop_escalate", "stop_grace", "image_max_mb", "image_cache_mb", "image_max_tokens", "responses_mb", "idle_unload", "conversations_days"]);
+const WIDE = new Set(["conversations_folder", "projector_file", "extra_args"]);
+const LABEL = {load_at_start: "Load at the start what was loaded", idle_unload: "Unload when idle after", load_on_request: "Load for a request", after_unload: "After unloading by hand", ngram: "N-gram table", ngram_table: "N-gram table size (IQ3, IQ2)", images: "Images", reasoning: "Default reasoning",
+               balance: "When one reads and others write", prompt_order: "When several prompts wait",
+               conversations_ram: "Parked in memory", conversations_disk: "Parked on the drive", conversations_folder: "Folder on the drive", conversations_days: "Delete when unused for",
                responses_mb: "Kept for apps to continue",
                host: "Open to the network", port: "Port", api_key: "API key", service: "Start with the computer",
                draft_mtp: "MTP drafting", draft_lookup: "N-gram drafting", loop_guard: "Loop guard", loop_escalate: "End a loop after",
-               batch: "Prompt tokens per step", alias: "Model name for apps", stop_grace: "Time to finish at a stop", ngram_warm: "Load the n-gram table at start",
+               batch: "Prompt tokens per step", stop_grace: "Time to finish at a stop", ngram_warm: "Load the n-gram table at start",
                image_fetch: "Fetch images from addresses", image_max_mb: "Largest image file", image_cache_mb: "Memory for recent images",
                image_max_tokens: "Most tokens per image", image_threads: "Threads for images", image_encoder: "Pictures are encoded on",
-               model: "Where the model is", ngram_file: "Where the n-gram table is", projector_file: "Where the image projector is", extra_args: "Extra server options"};
-const UNIT = {loop_escalate: "tokens", stop_grace: "s", image_max_mb: "MB", image_cache_mb: "MB", image_max_tokens: "tokens", responses_mb: "MB", conversations_ram: "GB", conversations_disk: "GB"};
+               projector_file: "Where the image projector is", extra_args: "Extra server options"};
+const UNIT = {conversations_days: "days", idle_unload: "min", loop_escalate: "tokens", stop_grace: "s", image_max_mb: "MB", image_cache_mb: "MB", image_max_tokens: "tokens", responses_mb: "MB", conversations_ram: "GB", conversations_disk: "GB"};
 const TIP = {
-  variant: "Which model file the engine runs: ISTA, the original, or Swift, UkisAI's fine-tune that reasons for fewer tokens. Swift is downloaded (15.5 GB) the first time.",
-  gpus: "Which cards serve requests. Each card holds the whole model, so the cards add up. A card is added or taken off while the others keep serving.",
-  load_at_start: "On: the model loads on the cards when the server starts. Off: the server starts with no model, answers requests with an error, and leaves the cards free until you press Load on a card here or run ./neo load (./neo unload takes it off again). Takes effect at the next start.",
-  context: "The longest conversation, in tokens. A longer context uses more memory, not more time. Custom takes any size in K up to 1024K; with several slots, each slot has the whole context, so the list shows the most that fits with 2, 3 and 4.",
-  ngram: "Where the 41 GB n-gram table is read from. In memory is fastest; from the drive saves the memory. Answers are the same.",
+  load_at_start: "On: the models that were loaded last are loaded on the same cards when the server starts. Off: it starts with none, and the cards stay free until you load one.",
+  idle_unload: "A model that gets no request for so many minutes is unloaded, so that its cards are free. 0: never. The other models are not touched.",
+  conversations_days: "Conversations that nobody went on with for so many days are deleted, in memory and on the drive. 0: never. One in use is never deleted. Your apps keep their own chats; one that goes on later is read again from its start.",
+  load_on_request: "When a request names a model that is not loaded, the model is loaded and the request waits, usually 10 to 60 seconds. Only on cards that nothing else uses: a request never takes a card from another model. Off: such requests get an error.",
+  after_unload: "Only with Load for a request. After you unload a model by hand, requests for it wait for you to load it again (the default), or load it themselves.",
+  ngram: "Where the n-gram table is read from. In memory is fastest; from the drive saves the memory. Answers are the same.",
+  ngram_table: "For the IQ3_XXS and IQ2_S models, which share one table. Q4_K_XL always uses its own (11.5 GB). Full is the table as released. Small is the same table rounded to 8 bits: about half the memory and half the drive space, for computers that cannot hold the full one. Answers can differ a little. If the other file is not here yet, run ./neo config ngram_table small (or full) in a terminal once: it downloads it, after asking; conversations stored on the drive are read again.",
   images: "Lets requests include PNG, JPEG and WebP pictures. The first time, the 0.9 GB image projector is downloaded.",
   reasoning: "How much the model reasons before answering, when a request doesn't say.",
-  slots: "How many conversations a card serves at the same time. With more than one nobody waits for a free card, but each conversation is slower while others run. Each has the whole context, so a long context may not fit several times.",
   balance: "With several at once: how much of the card's time the writing conversations keep while another one's prompt is read.",
   prompt_order: "With several at once. Take turns: a part of each in turn, so every prompt moves on and all finish late. Shortest first: the prompt with the least left goes next, so a short question waits a few seconds and a long one waits for it. In order: one after the other, so a later prompt waits for all the earlier ones. Answers being written go on in every case, and no answer changes.",
-  conversations_ram: "Memory for conversations set aside between turns, in GB. Automatic (auto) uses half of what is free; 0 turns it off.",
-  conversations_disk: "Drive space, in GB, for conversations that no longer fit in memory. These also survive a restart. 0 is off.",
+  conversations_ram: "Memory for conversations set aside between turns, in GB, shared by the loaded models. Automatic (auto) uses half of what is free; 0 turns it off.",
+  conversations_disk: "Drive space for all models together, in GB, for conversations that no longer fit in memory. These also survive a restart. 0 is off.",
   conversations_folder: "Where conversations on the drive are kept. An SSD is best.",
   responses_mb: "Apps that use OpenAI's Responses API can continue a conversation by naming the last response instead of sending everything again. Those responses are kept in this much memory, the oldest given up first, and never on the drive. 0 keeps none.",
   host: "Off: only this computer can use the server. On: every device on your network can, at this computer's address.",
@@ -79,7 +78,6 @@ const TIP = {
   loop_guard: "What happens when the model starts repeating itself: nothing, a note in the response, a nudge out of it, ending the reasoning, or stopping the answer.",
   loop_escalate: "With nudge: if the loop goes on this many tokens after the nudge, the reasoning is ended. 0: never.",
   batch: "How many prompt tokens are read in one step. Smaller leaves more VRAM for context but reads prompts more slowly.",
-  alias: "The model name apps see in the API.",
   stop_grace: "How long a running answer may finish when the server stops or restarts.",
   ngram_warm: "Reads the n-gram table into memory in the background right after the start, so the first answers draft at full speed.",
   image_fetch: "Lets requests give images as web addresses, which the server then downloads. Off accepts only images sent with the request.",
@@ -88,19 +86,18 @@ const TIP = {
   image_max_tokens: "Larger images are scaled down to this many tokens. Fewer reads faster; more keeps more detail.",
   image_threads: "How many processor threads work on images. Automatic uses one per core.",
   image_encoder: "Where pictures are encoded. On the card a photo takes about 0.6 seconds, in memory the card has anyway; its other conversations wait that long. On the processor it takes 5 to 7 seconds with AVX2 and minutes without, and other conversations go on.",
-  model: "Where the model file is. Changing it here does not move the file.",
-  ngram_file: "Where the n-gram table is, if it is not next to the model.",
   projector_file: "Where the image projector is, if it is not next to the model.",
   extra_args: "Options passed as they are to the server (see server/neo_server.py --help). For testing; most people leave it empty.",
   api_key: "A password that apps and this page must give. Changing it takes effect at once.",
 };
-const GROUPS = [["Model and engine", ["variant", "gpus", "load_at_start", "context", "ngram", "images", "reasoning"]],
-                ["Conversations", ["slots", "balance", "prompt_order", "conversations_ram", "conversations_disk", "conversations_folder", "responses_mb"]],
+const GROUPS = [["Loading and engine", ["load_at_start", "idle_unload", "load_on_request", "after_unload", "ngram", "ngram_table", "images", "reasoning"]],
+                ["Conversations", ["balance", "prompt_order", "conversations_ram", "conversations_disk", "conversations_folder", "conversations_days", "responses_mb"]],
+                ["Names for apps", []],
                 ["Access", ["host", "port", "api_key", "service"]]];
 const MORE = [["Drafting and loops", ["draft_mtp", "draft_lookup", "loop_guard", "loop_escalate"]],
-              ["Prompts and the server", ["batch", "alias", "stop_grace", "ngram_warm"]],
+              ["Prompts and the server", ["batch", "stop_grace", "ngram_warm"]],
               ["Images", ["image_encoder", "image_fetch", "image_max_mb", "image_cache_mb", "image_max_tokens", "image_threads"]],
-              ["Files", ["model", "ngram_file", "projector_file", "extra_args"]]];
+              ["Files", ["projector_file", "extra_args"]]];
 
 async function loadAdvanced() {
   const v = $("view-advanced");
@@ -108,15 +105,15 @@ async function loadAdvanced() {
   if (settings.error) { v.innerHTML = `<div class="box">${esc(settings.error)}</div>`; return; }
   original = {...settings.values}; edits = {};
   v.innerHTML = `<div class="grid g3" style="grid-template-columns:repeat(auto-fit,minmax(330px,1fr))">${GROUPS.map(([title, keys]) =>
-      `<div class="box"><h3>${esc(title)}</h3>${keys.map(row).join("")}</div>`).join("")}</div>
+      `${title === "Names for apps" ? `<div class="stack">` : ""}<div class="box"${title === "Conversations" ? ' id="box-conv"' : ""}><h3>${esc(title)}</h3>${keys.map(row).join("")}${title === "Conversations" ? FORGET_ROW : title === "Names for apps" ? nameRows() : ""}</div>${title === "Access" ? "</div>" : ""}`).join("")}</div>
     <details class="box more" id="more"${localStorage.getItem("neo.more") === "1" ? " open" : ""}><summary><h3 style="display:inline-flex;margin:0">More engine options</h3>
       <span class="muted small"> drafting, loops, prompt reading, images, files</span></summary>
       <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(330px,1fr));margin:10px 0 0">${MORE.map(([title, keys]) =>
         `<div class="box inner"><h3>${esc(title)}</h3>${keys.map(row).join("")}</div>`).join("")}</div></details>
     ${settings.managed ? "" : `<div class="banner">This server was not started by ./neo, so the page can save settings but not restart it.</div>`}
     <div class="box" style="margin-top:10px">
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap"><h3 style="margin:0">Updates ${info("Asks GitHub for the latest release when you click, and only then. Project Neo never looks for updates by itself, and the page does not update: ./neo update does, after testing the new version on your card.")}</h3>
-        <button class="btn" id="update-check">Check for updates</button></div>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap"><h3 style="margin:0">Updates ${info("Asks GitHub for the latest release when you click, and only then. Project Neo never looks for updates by itself. A new version is tested on your card before it replaces this one, and you can go back.")}</h3>
+        <span style="display:flex;gap:8px"><button class="btn" id="update-back" hidden></button><button class="btn" id="update-check">Check for updates</button></span></div>
       <div id="update-result" class="muted small" style="margin-top:6px">Installed: version ${esc(settings.version || "?")}.</div></div>
     <div class="box" style="margin-top:10px">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap"><h3 style="margin:0">Server log ${info("What the server writes to .neo/server.log, the same as ./neo logs. Prompts and answers are not in it.")}</h3>
@@ -126,8 +123,9 @@ async function loadAdvanced() {
       <pre class="log" id="log"></pre></div>
     <div class="applybar box" id="applybar" hidden><span id="apply-what"></span><span><button class="btn" id="discard">Discard</button> <button class="btn primary" id="apply">Apply</button></span></div>`;
   for (const k of Object.keys(LABEL)) if ($(`set-${k}`)) bind(k);
-  $("set-slots").addEventListener("change", slotRows);
-  slotRows();
+  bindNames();
+  afterRow();
+  $("set-load_on_request").addEventListener("change", afterRow);
   $("more").addEventListener("toggle", () => localStorage.setItem("neo.more", $("more").open ? "1" : "0"));
   $("discard").addEventListener("click", loadAdvanced);
   $("log-n").addEventListener("change", () => loadLog(true));
@@ -135,6 +133,34 @@ async function loadAdvanced() {
   loadLog(true);
   $("apply").addEventListener("click", apply);
   $("update-check").addEventListener("click", checkUpdates);
+  updateRow();
+  $("forget").addEventListener("click", askForget);
+}
+
+// "Delete now": asks on the box itself, as "Unload the model" does on its card; says how many and how much first
+const FORGET_ROW = `<div class="setting"><span class="name">Delete all now ${info("Deletes every conversation that no request is using, in memory, on the cards and on the drive, and the responses kept for apps to continue. The same as ./neo forget.")}</span><button class="btn" id="forget" type="button">Delete conversations…</button></div>
+  <div id="forget-done" class="muted small" hidden></div>`;
+async function askForget() {
+  const box = $("box-conv"), gb = (x) => `${(x / 1e9).toFixed(1)} GB`;
+  let r;
+  $("forget").disabled = true;
+  try { r = await api("/neo/forget", {dry: true}); } catch (e) { if (e.message !== "key") flash(e.message, true); return; } finally { $("forget").disabled = false; }
+  const parts = [r.stored ? `${r.stored} on the drive (${gb(r.stored_bytes)})` : "", r.memory ? `${r.memory} in memory and on the cards` : "", r.responses ? `${r.responses} responses kept for apps` : ""].filter(Boolean);
+  const say = (t) => { $("forget-done").hidden = false; $("forget-done").textContent = t; };
+  if (!parts.length) return say("There are no conversations to delete" + (r.running ? `; ${r.running} in use stay.` : "."));
+  box.classList.add("asking");
+  box.insertAdjacentHTML("beforeend", `<div class="card-ask" role="alertdialog" aria-labelledby="forget-q" aria-describedby="forget-d">
+    <div class="card-ask-q"><h3 id="forget-q">Delete the conversations?</h3><p class="muted" id="forget-d">${parts.join(", ")}.${r.running ? ` ${r.running} that a request is using stay${r.running === 1 ? "s" : ""}.` : ""}
+      Your apps keep their own chats; one that goes on is read again from its start. This cannot be undone.</p></div>
+    <div class="card-ask-btns"><button class="btn danger" id="forget-yes">Delete</button><button class="btn" id="forget-no">Cancel</button></div></div>`);
+  const close = () => { box.classList.remove("asking"); const a = box.querySelector(".card-ask"); if (a) a.remove(); $("forget").focus(); };
+  $("forget-no").addEventListener("click", close);
+  $("forget-yes").addEventListener("click", async () => {
+    $("forget-yes").disabled = $("forget-no").disabled = true;
+    try { r = await api("/neo/forget", {dry: false}); close(); say(`Deleted: ${r.stored} on the drive (${gb(r.stored_bytes)}), ${r.memory} in memory.`); }
+    catch (e) { close(); if (e.message !== "key") flash(e.message, true); }
+  });
+  $("forget-no").focus();
 }
 
 // "Check for updates": the server asks GitHub's API once per click (POST /neo/update-check); nothing is installed from here
@@ -148,53 +174,109 @@ async function checkUpdates() {
   const when = d.published ? ` (${esc(new Date(d.published).toLocaleDateString())})` : "";
   const head = d.newer
     ? `<div class="banner" style="margin:8px 0">Version ${esc(d.latest)} is available; version ${esc(d.installed)} is installed.
-         To update, run this in the Project Neo folder: <code>${esc(d.command)}</code>. It shows what is new, tests the new version on your card first, and keeps your models and settings.</div>`
+         ${d.cannot ? `It cannot be installed from here: ${esc(d.cannot)}<br>In a terminal, in the Project Neo folder: <code>${esc(d.command)}</code>`
+           : `<div style="margin-top:8px"><button class="btn primary" id="update-now">Update to ${esc(d.latest)}</button></div>`}</div>`
     : d.newer === false ? `<div style="margin:6px 0">Version ${esc(d.installed)} is installed, and it is the newest (the latest release is ${esc(d.latest)}).</div>`
     : `<div style="margin:6px 0">Installed: ${esc(d.installed)}. Latest release: ${esc(d.latest)}.</div>`;
   out.innerHTML = head + `<div>${esc(d.name)}${when}${d.url ? ` · <a href="${esc(d.url)}" target="_blank" rel="noopener noreferrer">on GitHub</a>` : ""}</div>
     <pre class="log" id="update-notes" style="max-height:260px"></pre>`;
   $("update-notes").textContent = d.notes || "(no release notes)";
+  if ($("update-now")) $("update-now").addEventListener("click", () => askUpdate(d.latest, false));
+}
+
+// "Update now" and "Go back": asked first, then ./neo update runs on the server's computer and this page follows it, also while the server is off
+function askUpdate(version, back) {
+  window.openPop("dialog");
+  $("pop-title").textContent = back ? `Go back to version ${version}?` : `Update to version ${version}?`;
+  $("pop-panel").className = "panel narrow";
+  $("pop-body").innerHTML = `<p>${back ? "The version from before the last update is put back and started. Models and settings stay as they are."
+      : "The new version is downloaded while the server goes on. Then the server stops for a few minutes, and the new version is tested on your card. It replaces this one only if the test goes well; otherwise this one starts again. Models and settings stay as they are."}</p>
+    <p class="muted">Answers in progress are finished first (for up to ten minutes). ${+original.conversations_disk > 0 ? "Conversations are kept on the drive." : "Conversations are read again afterwards, because \"Parked on the drive\" is off."}
+      ${original.load_at_start === "off" ? "The model is not loaded afterwards, because \"Load the model at start\" is off." : ""}</p>
+    <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px"><button class="btn" id="up-no">Cancel</button><button class="btn primary" id="up-yes">${back ? "Go back" : "Update"}</button></div>`;
+  $("up-no").addEventListener("click", closePop);
+  $("up-yes").addEventListener("click", async () => {
+    $("up-yes").disabled = true;
+    try { await api("/neo/update", {back}); } catch (e) { closePop(); if (e.message !== "key") flash(e.message, true); return; }
+    closePop();
+    followUpdate(Date.now());
+  });
+  $("up-no").focus();
+}
+let following = false;
+async function followUpdate(since) {
+  if (following) return;
+  following = true;
+  const show = (html) => { const el = $("update-result"); if (el) el.innerHTML = html; };
+  let u = null;
+  for (;;) {
+    let off = false;
+    try { u = await api("/neo/update"); } catch (e) { off = true; if (e.message === "key") break; }
+    if (u && !off && !u.running && (u.finished || 0) * 1000 > since - 5000) break;
+    const keys = u ? Object.keys(u.steps).filter((k) => u.back ? ["waiting", "starting"].includes(k) : true) : [], at = u ? keys.indexOf(u.step) : -1;
+    show(`<div class="banner" style="margin:8px 0">${u && u.to ? `${u.back ? "Going back" : "Updating"} to version ${esc(u.to)}` : "Updating"}. You can leave this page open or come back later.
+      <ol style="margin:8px 0 0;padding-left:20px">${keys.map((k, i) => `<li${i === at ? ' style="color:var(--ink);font-weight:600"' : ' class="muted"'}>${esc(u.steps[k])}${i < at ? " ✓" : i === at ? "…" : ""}</li>`).join("")}</ol>
+      ${off ? `<div class="muted small" style="margin-top:6px">The server is off for a moment.</div>` : ""}</div>`);
+    if (u && !off && !u.running && Date.now() - since > 60000) break;  // it never began
+    await new Promise((r) => setTimeout(r, 2000));
+  }
+  following = false;
+  if (u) updateEnded(u);
+}
+function updateEnded(u) {
+  const el = $("update-result");
+  if (!el || !u.finished) return;
+  el.innerHTML = `<div class="banner" style="margin:8px 0">${u.ok ? "" : `<span class="bad">${u.back ? "Going back" : "The update"} did not work.</span> `}<span id="update-says" style="white-space:pre-wrap"></span>
+    ${u.ok ? ` <button class="btn" id="update-reload">Reload the page</button>` : ""}</div>`;
+  $("update-says").textContent = u.message || "";
+  if ($("update-reload")) $("update-reload").addEventListener("click", () => location.reload());
+}
+// on opening the tab: an update that runs, or ended a short while ago, and the way back
+async function updateRow() {
+  let u;
+  try { u = await api("/neo/update"); } catch (e) { return; }
+  if (u.running) return followUpdate(Date.now());
+  if (u.finished && Date.now() / 1000 - u.finished < 900) updateEnded(u);
+  if (u.previous && $("update-back")) { $("update-back").hidden = false; $("update-back").textContent = `Go back to ${u.previous}`; $("update-back").onclick = () => askUpdate(u.previous, true); }
 }
 
 function row(k) {
   const v = settings.values[k], live = settings.live.includes(k);
   let ctl;
-  if (k === "context") {  // a size from the list, or one's own in K (./neo config checks it, and that it fits with the slots)
-    const mine = !OPTS.context.some(([val]) => val === String(v));
-    ctl = `<span style="display:flex;gap:8px;align-items:center"><select id="set-context">${OPTS.context.map(([val, t]) =>
-      `<option value="${val}"${(mine ? val === "custom" : val === String(v)) ? " selected" : ""}>${esc(t)}</option>`).join("")}</select>` +
-      `<span id="set-context-own" ${mine ? "" : "hidden"}><input type="number" id="set-context-k" min="1" max="1024" step="1" ` +
-      `value="${mine ? Math.round(+v / 1024) : ""}" style="width:90px;min-width:0" aria-label="Context in K"> K</span></span>`;
-  } else if (OPTS[k]) ctl = `<select id="set-${k}">${OPTS[k].map(([val, t]) => `<option value="${val}"${val === String(v) ? " selected" : ""}>${esc(t)}</option>`).join("")}</select>`;
+  if (OPTS[k]) ctl = `<select id="set-${k}">${OPTS[k].map(([val, t]) => `<option value="${val}"${val === String(v) ? " selected" : ""}>${esc(t)}</option>`).join("")}</select>`;
   else if (SWITCHES.has(k)) ctl = sw(`set-${k}`, v === "on", LABEL[k]);
   else if (k === "host") ctl = sw(`set-${k}`, !["127.0.0.1", "localhost", "::1"].includes(v), LABEL[k]);
-  else if (k === "gpus") {
-    const on = String(v).split(",");
-    ctl = `<span id="set-gpus" style="display:flex;gap:10px;flex-wrap:wrap">${(settings.cards.length ? settings.cards : on.map((i) => ({index: +i, name: ""}))).map((c) =>
-      `<label class="muted" title="${esc(c.name)}"><input type="checkbox" value="${c.index}"${on.includes(String(c.index)) ? " checked" : ""}> ${c.index}</label>`).join("")}</span>`;
-  } else if (k === "api_key") ctl = `<span><span class="muted" id="key-state">${v ? "set" : "none"}</span> <button class="btn" id="set-api_key" type="button">${v ? "Change" : "Set"}</button></span>`;
+  else if (k === "api_key") ctl = `<span><span class="muted" id="key-state">${v ? "set" : "none"}</span> <button class="btn" id="set-api_key" type="button">${v ? "Change" : "Set"}</button></span>`;
   else ctl = `<span><input type="${NUMBERS.has(k) ? "number" : "text"}" id="set-${k}" value="${esc(v)}" ${k === "conversations_folder" ? 'placeholder=".neo/conversations"' : ""}${k === "extra_args" ? 'placeholder="none"' : ""} style="width:${WIDE.has(k) ? 220 : 110}px;min-width:0">${UNIT[k] ? ` <span class="muted small">${UNIT[k]}</span>` : ""}</span>`;
   return `<div class="setting" id="row-${k}"><span class="name">${esc(LABEL[k])} ${info(TIP[k])} <span class="tag${live ? " live" : ""}" hidden>${live ? "applies now" : "restart"}</span></span>${ctl}</div>`;
 }
 
 // balance and prompt order say who waits when a card serves several conversations: with one at a time they do nothing
-function slotRows() {
-  const one = value("slots") === "1";
-  for (const k of ["balance", "prompt_order"]) {
-    $(`row-${k}`).style.opacity = one ? 0.45 : "";
-    $(`set-${k}`).disabled = one;
-    $(`row-${k}`).title = one ? "Only with two or more at once on each card" : "";
-  }
+// after_unload means something only with load on request
+function afterRow() {
+  const off = value("load_on_request") === "off";
+  $("row-after_unload").style.opacity = off ? 0.45 : "";
+  $("set-after_unload").disabled = off;
+  $("row-after_unload").title = off ? "Only with Load when a request comes on" : "";
+}
+
+// the name each model has for apps: they choose the model by it
+function nameRows() {
+  return `<p class="muted small" style="margin:0 0 6px">Apps choose a model by its name. Each tells them its own context, abilities and reasoning.</p>` + settings.models.map((m) =>
+    `<div class="setting names" id="row-${m.key}"><span class="name">${esc(m.short)} ${quant(m)}</span><input type="text" id="name-${m.key}" value="${esc(settings.values[`${m.key}.alias`] || "")}" placeholder="${esc(m.name)}" aria-label="Name of ${esc(m.short)} ${esc(m.quant)} for apps"></div>`).join("");
+}
+function bindNames() {
+  for (const m of settings.models) $(`name-${m.key}`).addEventListener("input", (e) => {
+    const k = `${m.key}.alias`, now = e.target.value.trim();
+    if (now === (original[k] || "")) delete edits[k]; else edits[k] = now;
+    $(`row-${m.key}`).classList.toggle("changed", k in edits);
+    applyBar();
+  });
 }
 
 function value(k) {
   if (SWITCHES.has(k)) return isOn(`set-${k}`) ? "on" : "off";
   if (k === "host") return isOn("set-host") ? "0.0.0.0" : "127.0.0.1";
-  if (k === "gpus") return [...$("set-gpus").querySelectorAll("input:checked")].map((x) => x.value).join(",");
-  if (k === "context" && $("set-context").value === "custom") {
-    const n = parseInt($("set-context-k").value, 10);
-    return n > 0 ? String(n * 1024) : String(original.context);  // nothing typed yet: no change
-  }
   return $(`set-${k}`).value.trim();
 }
 
@@ -211,23 +293,14 @@ function bind(k) {
   };
   el.addEventListener("change", on);
   el.addEventListener("input", on);
-  if (k === "context") {
-    el.addEventListener("change", () => {
-      const own = el.value === "custom";
-      $("set-context-own").hidden = !own;
-      if (own) { const box = $("set-context-k"); if (!box.value) box.value = Math.round(+original.context / 1024); box.focus(); on(); }
-    });
-    $("set-context-k").addEventListener("input", on);
-  }
 }
 
-function needsRestart() { return Object.keys(edits).some((k) => !settings.live.includes(k)); }
+const needsRestart = () => Object.keys(edits).some((k) => !settings.live.includes(k));
 function applyBar() {
   const n = Object.keys(edits).length, restart = needsRestart();
   $("applybar").hidden = !n;
   $("apply-what").innerHTML = `${n} change${n > 1 ? "s" : ""}` + (restart ? ` · <span class="w">the server restarts to use ${n > 1 ? "them" : "it"}</span>` : "");
   $("apply").textContent = restart ? "Apply and restart" : "Apply";
-  if (edits.gpus === "") $("apply-what").innerHTML += ` · <span class="bad">pick at least one card</span>`;
   if (edits.host === "0.0.0.0" && !original.api_key) $("apply-what").innerHTML += ` · <span class="warn">no API key: anyone on the network can use it</span>`;
 }
 
@@ -248,18 +321,6 @@ window.applyChanges = async (changes, what) => {
 let applyTitle = null;
 
 async function apply() {
-  if (edits.gpus === "") return;
-  if ("gpus" in edits && settings.live.includes("gpus") && !settings.empty) {  // cards change while the server runs, one at a time;
-    // with no model loaded the setting is only saved: it is what ./neo load loads
-    const was = String(original.gpus).split(",").map(Number), want = edits.gpus.split(",").map(Number);
-    try {
-      for (const g of want.filter((x) => !was.includes(x))) await api("/neo/cards", {action: "load", gpu: g});
-      for (const g of was.filter((x) => !want.includes(x))) await api("/neo/cards", {action: "unload", gpu: g});
-      flash("The cards are changing; the Monitor shows the progress.");
-    } catch (e) { flash(e.message, true); }
-    delete edits.gpus;
-    if (!Object.keys(edits).length) { loadAdvanced(); return; }
-  }
   if (!needsRestart()) {
     try { await save(); loadAdvanced(); flash("Saved; it applies now."); } catch (e) { flash(e.message, true); }
     return;

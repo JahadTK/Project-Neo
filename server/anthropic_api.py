@@ -556,7 +556,7 @@ class Client(serving.Client):
     def send(self, obj):
         self.write(b"event: " + obj["type"].encode() + b"\ndata: " + json.dumps(obj).encode() + b"\n\n")
 
-    def cut(self, msg):
+    def cut(self, msg, code="stopping"):
         self.send(error(529, msg))
         self.end()
 
@@ -646,9 +646,9 @@ def capabilities(vision):
             "effort": {"supported": True, **{e: yes for e in EFFORTS}}}
 
 
-def models(alias, room=None, vision=False):
+def models(alias, room=None, vision=False, title=None):
     """GET /v1/models in Anthropic's shape. room: the longest prompt, in tokens."""
-    m = {"type": "model", "id": alias, "display_name": alias, "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(0)),
+    m = {"type": "model", "id": alias, "display_name": title or alias, "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(0)),
          "lifecycle": "active", "max_input_tokens": room, "max_tokens": room, "capabilities": capabilities(vision)}
     return {"data": [m], "has_more": False, "first_id": alias, "last_id": alias}
 

@@ -13,14 +13,17 @@
 
 namespace neo {
 
-// K/V bytes of one block (4 tokens x 2 heads x 272) for K, and the same for V. In system memory a block is K then V.
-constexpr int KVS_HALF = 2176, KVS_BLOCK = 2 * KVS_HALF;
+// K/V bytes of one block (4 tokens x 272) of one head for K, and the same for V. In system memory a block is K of all heads, then V.
+// A card has both K/V heads, or one of them (two cards as one, duo.h)
+constexpr int KVS_HEAD = 4 * 272;
+__host__ __device__ constexpr int kvs_block(int n_kv) { return 2 * n_kv * KVS_HEAD; }
 constexpr int KVS_STAGE = 1 << 28;  // slot values: an index into the prompt's staging area instead of the cache
 
 struct KVView {
     void* k = nullptr;
     void* v = nullptr;
     bool int8 = true;
+    int half = 2 * KVS_HEAD;     // bytes of a block's K
     // streaming (ring > 0): k / v hold the ring's rows, position p at p % ring
     int ring = 0;
     int lo = 0;                  // cells below lo are no longer in the ring
@@ -58,7 +61,7 @@ void kvs_fetch(const KVView& kv, const KvsCache& c, const int* cells, const int*
 void kvs_stage_plan(const KVView& kv, const KvsCache& c, const int* cells, int T, int t1, int lmax, int top, int cap, int* first,
                     int* stage_of, int* list, int* empties, int stamp, int* res, cudaStream_t st);
 // index keys of blocks [b0, b1) of one layer between the pool (pk, kst: see idx.cu) and the pages (at koff in each)
-void kvs_keys(float* pk, size_t kst, uint8_t* const* pages, size_t koff, int b0, int b1, bool out, cudaStream_t st);
+void kvs_keys(uint8_t* pk, size_t kst, uint8_t* const* pages, size_t koff, int b0, int b1, bool out, cudaStream_t st);
 // system memory -> ring, blocks [b0, b1)
 void kvs_read_in(const KVView& kv, int b0, int b1, cudaStream_t st);
 // forget the cached blocks from b0 on (their tokens are about to change)

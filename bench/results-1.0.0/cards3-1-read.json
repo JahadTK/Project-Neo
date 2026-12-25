@@ -1,0 +1,10 @@
+{
+ "summary": {
+  "cards": 3,
+  "case": "read",
+  "read_per_prompt": 1091.198798846001,
+  "sum_read": 3273.6162695519147,
+  "window_total_s": 112.41499042510986,
+  "all_same_text": true
+ }
+}

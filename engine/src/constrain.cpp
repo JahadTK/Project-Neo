@@ -15,11 +15,29 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
-#include <functional>
 #include <stdexcept>
 #include <unordered_set>
 
 namespace neo {
+
+namespace {
+// Grammars come from requests. What follows keeps one that is broken or made to be slow from taking the server with it: it ends
+// with a message instead. Real ones stay far below all of it.
+constexpr size_t MAX_TEXT = (size_t)32 << 20;  // bytes of a grammar
+constexpr int MAX_NEST = 1000;                 // parentheses in parentheses (the parser and the compiler call themselves)
+constexpr int MAX_POSTFIX = 8;                 // * + ? {m,n} one after the other
+constexpr size_t MAX_EDGES = 10000000;
+constexpr size_t MAX_SPLITS = 32;              // a few MB each
+constexpr double MAX_SECONDS = 20;             // to compile one, or to find the tokens that may come next
+
+struct Deadline {
+    std::chrono::steady_clock::time_point end = std::chrono::steady_clock::now() + std::chrono::milliseconds((long)(MAX_SECONDS * 1e3));
+    unsigned n = 0;
+    void check() {
+        if ((++n & 1023) == 0 && std::chrono::steady_clock::now() > end) throw std::runtime_error("the grammar takes too long to follow; make it simpler");
+    }
+};
+}  // namespace
 
 // ---------------------------------------------------------------------------------------------------------------- Vocab
 
@@ -83,11 +101,14 @@ void Vocab::build(Trie& t, const std::vector<int>& ids_in) const {
     }
 }
 
-const Vocab::Split& Vocab::split(const Class& cls) {
+std::shared_ptr<const Vocab::Split> Vocab::split(const Class& cls) {
     std::lock_guard<std::mutex> l(mu_);
-    for (auto& s : splits_)
-        if (s.first == cls) return *s.second;
-    auto sp = std::make_unique<Split>();
+    for (size_t i = splits_.size(); i-- > 0;)
+        if (splits_[i].first == cls) {
+            std::rotate(splits_.begin() + i, splits_.begin() + i + 1, splits_.end());
+            return splits_.back().second;
+        }
+    auto sp = std::make_shared<Split>();
     sp->inside.assign((n_vocab_ + 31) / 32, 0);
     std::vector<int> rest;
     for (int i = 0; i < (int)toks_.size() && i < n_vocab_; ++i) {
@@ -117,8 +138,9 @@ const Vocab::Split& Vocab::split(const Class& cls) {
         else rest.push_back(i);
     }
     build(sp->rest, rest);
+    if (splits_.size() >= MAX_SPLITS) splits_.erase(splits_.begin());
     splits_.emplace_back(cls, std::move(sp));
-    return *splits_.back().second;
+    return splits_.back().second;
 }
 
 // -------------------------------------------------------------------------------------------------------------- Grammar
@@ -200,6 +222,7 @@ public:
     std::vector<std::pair<std::string, Node>> rules;
 
     void parse() {
+        std::unordered_set<std::string> names;
         skip();
         while (i < s.size()) {
             const int ln = line;
@@ -210,8 +233,7 @@ public:
             i += 3;
             Node e = alt();
             e.line = ln;
-            for (auto& r : rules)
-                if (r.first == name) fail("the rule '" + name + "' is defined twice");
+            if (!names.insert(name).second) fail("the rule '" + name + "' is defined twice");
             rules.emplace_back(name, std::move(e));
             skip();
         }
@@ -220,7 +242,7 @@ public:
 private:
     const std::string& s;
     size_t i = 0;
-    int line = 1;
+    int line = 1, nest = 0;
 
     [[noreturn]] void fail(const std::string& m) const { throw std::runtime_error("grammar line " + std::to_string(line) + ": " + m); }
 
@@ -273,7 +295,11 @@ private:
             case '0': return 0;
             case 'x': return hexn(2);
             case 'u': return hexn(4);
-            case 'U': return hexn(8);
+            case 'U': {
+                const uint32_t v = hexn(8);
+                if (v > 0x10FFFF) fail("\\U above 0010FFFF is no character");  // its bytes would be those that stand for control tokens
+                return v;
+            }
             default: return (unsigned char)e;  // \\ \" \' \] \[ \- \^ and the like: the character itself
             }
         }
@@ -375,7 +401,9 @@ private:
         }
         if (c == '(') {
             ++i;
+            if (++nest > MAX_NEST) fail("parentheses are nested too deeply");
             Node e = alt();
+            --nest;
             skip();
             if (i >= s.size() || s[i] != ')') fail("')' was expected");
             ++i;
@@ -390,8 +418,9 @@ private:
     }
     Node postfix() {
         Node a = atom();
-        while (true) {
+        for (int many = 0;; ++many) {
             if (i >= s.size()) return a;
+            if (many > MAX_POSTFIX) fail("too many repetitions of one expression");
             const char c = s[i];
             int mn, mx;
             if (c == '*') mn = 0, mx = -1, ++i;
@@ -425,7 +454,11 @@ private:
             n.ch.push_back(postfix());
         }
         if (n.ch.empty()) return Node{Node::Empty};
-        return n.ch.size() == 1 ? std::move(n.ch[0]) : n;
+        if (n.ch.size() == 1) {
+            Node one = std::move(n.ch[0]);  // ("? :" would copy it, at every level again)
+            return one;
+        }
+        return n;
     }
     Node alt() {
         Node n{Node::Alt};
@@ -437,7 +470,11 @@ private:
                 n.ch.push_back(seq());
             } else break;
         }
-        return n.ch.size() == 1 ? std::move(n.ch[0]) : n;
+        if (n.ch.size() == 1) {
+            Node one = std::move(n.ch[0]);
+            return one;
+        }
+        return n;
     }
 };
 
@@ -445,6 +482,7 @@ struct Compiler {
     Grammar& g;
     std::unordered_map<std::string, int> ids;
     size_t budget = 2000000;  // NFA states at most (bounded repetition expands)
+    size_t edges = 0;
 
     int add() {
         if (g.st.size() >= budget) throw std::runtime_error("the grammar is too large (bounded repetitions expand into too many states)");
@@ -481,6 +519,7 @@ struct Compiler {
             // ranges of one byte each straight from a to b (classes are long alternatives of ranges)
             for (const Node& c : n.ch) {
                 if (c.kind == Node::Range) {
+                    if (++edges > MAX_EDGES) throw std::runtime_error("the grammar is too large (long character classes in bounded repetitions)");
                     g.st[a].e.push_back({c.lo, c.hi, b});
                     continue;
                 }
@@ -539,8 +578,10 @@ struct Compiler {
 }  // namespace
 
 std::shared_ptr<const Grammar> Grammar::compile(const std::string& text) {
+    if (text.size() > MAX_TEXT) throw std::runtime_error("the grammar is too large (more than 32 MB of text)");
     Parser p(text);
     p.parse();
+    Deadline limit;
     auto g = std::make_shared<Grammar>();
     Compiler c{*g};
     for (size_t k = 0; k < p.rules.size(); ++k) {
@@ -566,6 +607,7 @@ std::shared_ptr<const Grammar> Grammar::compile(const std::string& text) {
         std::unordered_set<int> seen(work.begin(), work.end());
         bool end = false;
         while (!work.empty()) {
+            limit.check();
             const int s = work.back();
             work.pop_back();
             const Grammar::State& S = g->st[s];
@@ -589,16 +631,23 @@ std::shared_ptr<const Grammar> Grammar::compile(const std::string& text) {
     std::vector<std::vector<int>> first(R);
     for (int r = 0; r < R; ++r) reach(r, &first[r]);
     std::vector<int> color(R, 0);
-    std::function<void(int)> dfs = [&](int r) {
+    std::vector<std::pair<int, size_t>> path;  // depth first: a rule, and which of its calls is next
+    for (int r = 0; r < R; ++r) {
+        if (color[r]) continue;
+        path.push_back({r, 0});
         color[r] = 1;
-        for (int q : first[r]) {
+        while (!path.empty()) {
+            const int at = path.back().first;
+            if (path.back().second == first[at].size()) {
+                color[at] = 2;
+                path.pop_back();
+                continue;
+            }
+            const int q = first[at][path.back().second++];
             if (color[q] == 1) throw std::runtime_error("the rule '" + g->rule_name[q] + "' is left-recursive (it can call itself before reading anything)");
-            if (color[q] == 0) dfs(q);
+            if (color[q] == 0) color[q] = 1, path.push_back({q, 0});
         }
-        color[r] = 2;
-    };
-    for (int r = 0; r < R; ++r)
-        if (!color[r]) dfs(r);
+    }
     return g;
 }
 
@@ -608,6 +657,7 @@ namespace {
 constexpr int MAX_CFG = 200000;    // configurations one constraint may meet
 constexpr int MAX_THREADS = 4096;  // pairs in one configuration
 constexpr int MAX_DEPTH = 4096;    // nesting
+constexpr size_t MAX_PAIRS = (size_t)16 << 20;  // pairs in all configurations, and return stacks: a few hundred MB
 constexpr size_t MASK_CACHE = 32;
 inline bool is_ws(unsigned char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
 }  // namespace
@@ -666,7 +716,8 @@ int Constraint::closure(std::vector<uint64_t>& seeds) {
     key += accept ? '1' : '0';
     auto it = cfg_ids_.find(key);
     if (it != cfg_ids_.end()) return it->second;
-    if ((int)cfg_.size() >= MAX_CFG) throw std::runtime_error("the constraint met too many states (the grammar is too large for this answer)");
+    pairs_ += out.size();
+    if ((int)cfg_.size() >= MAX_CFG || pairs_ > MAX_PAIRS || stk_.size() > MAX_PAIRS) throw std::runtime_error("the constraint met too many states (the grammar is too large for this answer)");
     Cfg c;
     c.th = std::move(out);
     c.accept = accept;
@@ -773,18 +824,21 @@ void Constraint::fill(int c, uint32_t* bits) {
         } else cfg_[c].loop = -1;
     }
     const int loop = cfg_[c].loop;
+    std::shared_ptr<const Vocab::Split> sp;
     const Vocab::Trie* t = &v_->trie();
     if (loop >= 0) {
-        const Vocab::Split& sp = v_->split(loops_[loop]);
-        memcpy(bits, sp.inside.data(), sp.inside.size() * 4);
-        t = &sp.rest;
+        sp = v_->split(loops_[loop]);
+        memcpy(bits, sp->inside.data(), sp->inside.size() * 4);
+        t = &sp->rest;
     }
     // depth-first over the trie with the configuration reached at each node
     std::vector<std::pair<int, int>> work = {{0, c}};
+    Deadline limit;
     while (!work.empty()) {
         const auto [node, cc] = work.back();
         work.pop_back();
         for (int k = t->cbeg[node]; k < t->cbeg[node + 1]; ++k) {
+            limit.check();
             const int nc = step(cc, t->cbyte[k]);
             if (nc < 0) continue;
             const int ch = t->cnode[k];

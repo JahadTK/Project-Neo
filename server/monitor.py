@@ -10,10 +10,13 @@ neo_server calls in here; nothing in here touches a request's answer.
 The page and its files are public (they hold no data); everything under /neo/ needs the API key when one is set.
 """
 import collections
+import ctypes
 import hashlib
 import json
 import mimetypes
 import os
+import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -35,20 +38,32 @@ except Exception:  # noqa: a server started from a tree without setup/
 
 HISTORY = 100          # requests kept for the page's table
 TIMELINE_S = 3600      # the timeline's longest period
+ENOUGH_W, ENOUGH_R = 64, 1024  # tokens written (over a second or more) and read, before a speed can be a record: a short burst is none
 SERIES_S = 3600        # one reading a second, for the graphs
 HARDWARE = "http://127.0.0.1:18089"  # neo_hardware.py, the root helper (sudo ./neo hardware enable)
+DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # it is on this computer: never through a proxy
 
 # settings the page can change without a restart; every other one restarts the server
-LIVE = {"reasoning", "api_key", "alias", "loop_guard", "loop_escalate", "image_fetch", "image_max_mb", "image_encoder", "balance", "prompt_order",
-        "responses_mb"}
+LIVE = {"reasoning", "api_key", "loop_guard", "loop_escalate", "image_fetch", "image_max_mb", "image_encoder", "balance", "prompt_order",
+        "responses_mb", "idle_unload", "load_on_request", "after_unload", "conversations_days"}
 # settings the page offers (the rest stay with ./neo config)
-OFFERED = ("variant", "gpus", "load_at_start", "context", "ngram", "images", "reasoning", "conversations_ram", "conversations_disk",
-           "conversations_folder", "slots", "balance", "prompt_order", "responses_mb", "host", "port", "api_key",
-           "draft_mtp", "draft_lookup", "loop_guard", "loop_escalate", "batch", "alias", "stop_grace", "ngram_warm",
+OFFERED = ("load_at_start", "idle_unload", "load_on_request", "after_unload", "ngram", "ngram_table", "images", "reasoning", "conversations_ram", "conversations_disk",
+           "conversations_folder", "conversations_days", "balance", "prompt_order", "responses_mb", "host", "port", "api_key",
+           "draft_mtp", "draft_lookup", "loop_guard", "loop_escalate", "batch", "stop_grace", "ngram_warm",
            "image_encoder", "image_fetch", "image_max_mb", "image_cache_mb", "image_max_tokens", "image_threads",
-           "model", "ngram_file", "projector_file", "extra_args")
+           "projector_file", "extra_args")
 LIVE.add("service")  # ./neo service on|off: start with the computer
 LIVE.add("load_at_start")  # read at the next start only: saving it is all, nothing restarts
+
+
+def index_bits():
+    """The precision of the conversations' index this server runs with (setup/neolib/fit.py chose it at the start)."""
+    return int(os.environ.get("NEO_INDEX_BITS") or 32)
+
+
+def second(w):
+    """The other card of a worker whose two cards work as one, or None."""
+    return getattr(w.engine, "second", None)
 
 
 def phys(gpu):
@@ -113,7 +128,8 @@ class Req:
         if v is None or self.phase != "reading" or v[1] != self.n_prompt:
             return
         if self.seen is None:
-            self.seen = [v[0] if v[0] < v[1] else 0, v[0], self.t_start]
+            if v[0] < v[1]:  # all of it at the first look: that is still the last request's, whose prompt was as long
+                self.seen = [v[0], v[0], self.t_start]
         elif v[0] > self.seen[1]:
             self.seen[1:] = v[0], time.time()
 
@@ -132,6 +148,10 @@ class Req:
         end = self.t_end or time.time()
         return max(self.n_gen - 1, 0) / max(end - self.t_read, 1e-6) if self.n_gen > 1 else None
 
+    def steady(self):
+        """Its writing speed once enough was written to tell, else 0."""
+        return (self.rate() or 0) if self.n_gen >= ENOUGH_W and self.t_read and (self.t_end or time.time()) - self.t_read >= 1 else 0
+
     def row(self):
         read_s = (self.t_read - self.t_start) if self.t_read and self.t_start else None
         pure = max(read_s - self.encode_ms / 1e3, 1e-3) if read_s is not None else None  # reading, image encoding left out
@@ -143,6 +163,16 @@ class Req:
                 "images": self.images, "images_encoded": self.images_encoded, "encode_ms": round(self.encode_ms),
                 "drafted": self.drafted, "accepted": self.accepted,
                 "total_s": (self.t_end or time.time()) - self.t_queued}
+
+
+def read_total(spans):
+    """Tokens a second over the time in which anything was read. spans: [(from, to, tokens)], of any number of conversations, cards and models."""
+    busy, end = 0.0, 0.0
+    for a, b, _ in sorted(spans):
+        busy += max(b - max(a, end), 0)
+        end = max(end, b)
+    tokens = sum(n for *_, n in spans)
+    return tokens / max(busy, 1e-3) if tokens else None
 
 
 class Monitor:
@@ -242,7 +272,7 @@ class Monitor:
                 e = engines.get((r.gpu, r.slot))
                 r.progress(e.progress() if e is not None else None)
                 slots[f"{r.gpu}.{r.slot}"] = [0, r.read_rate() or 0]
-        mine = {phys(w.gpu) for w in (self.s.POOL.workers if self.s.POOL else [])}
+        mine = {phys(x) for w in (self.s.POOL.workers if self.s.POOL else []) for x in (w.gpu, second(w)) if x is not None}
         gw = {g["index"]: g.get("power") for g in h.get("gpus") or [] if g.get("power") is not None}
         point = {"t": time.time(), "cpu": h.get("cpu"), "ram": h.get("ram_used"), "write": sum(cards.values()),
                  "cards": cards, "slots": slots, "gpus": {g["index"]: g.get("util") for g in h.get("gpus") or []},
@@ -253,16 +283,29 @@ class Monitor:
         self.series.append(point)
         self.last = h
 
+    def spans(self, now):
+        """The prompts read in the last minute: when (image encoding left out), and how many tokens."""
+        with self.lock:
+            rs = [*self.reqs, *self.live.values()]
+        return [(min(r.t_start + r.encode_ms / 1e3, r.t_read), r.t_read, r.computed) for r in rs if r.t_start and r.t_read and r.t_read >= now - 60 and r.computed]
+
+    def speeds(self):
+        """For the records: tokens a second being written now, by requests that have written enough to tell, and the prompts of the last minute."""
+        with self.lock:
+            write = sum(r.steady() for r in self.live.values() if r.phase == "writing")
+        return {"write": write, "read_spans": self.spans(time.time())}
+
     def energy(self):
         """Over the last minute: watts on average, tokens written, and tokens per watt-hour of Neo's cards and the processor."""
         with self.lock:
             pts = [p for p in self.series if p["t"] >= time.time() - 60 and p.get("power")]
         if len(pts) < 2:
             return None
+        cpu = [p["power"]["cpu"] or 0 for p in pts]
         watts = [p["power"]["neo"] + (p["power"]["cpu"] or 0) for p in pts]
         tok = sum(p["write"] for p in pts)  # one reading a second: tokens a second, added up
         wh = sum(watts) / 3600
-        return {"watts": sum(watts) / len(watts), "tokens": tok, "tok_per_wh": tok / wh if wh > 0 and tok > 0 else None,
+        return {"watts": sum(watts) / len(watts), "tokens": tok, "tok_per_wh": tok / wh if wh > 0 and tok > 0 else None, "cpu": sum(cpu) / len(cpu),
                 "since": self.t0}
 
     def log(self, n):
@@ -276,6 +319,12 @@ class Monitor:
             f.seek(max(0, size - 400_000))
             lines = f.read().decode("utf-8", "replace").splitlines()[-n:]
         return {"lines": lines, "path": path}
+
+    def counters(self):
+        with self.lock:
+            live = list(self.live.values())
+            return {"totals": dict(self.totals), "finishes": dict(self.finishes),
+                    "running": sum(r.phase in ("reading", "writing") for r in live), "waiting": sum(r.phase == "queued" for r in live)}
 
     # ---- the page's figures --------------------------------------------------------------------------
     def stats(self, query):
@@ -339,22 +388,20 @@ class Monitor:
             top = next((x for x in slots if x["phase"] == "writing"), None) or next((x for x in slots if x["phase"] == "reading"), slots[0])
             rates = [x["rate"] for x in slots if x["rate"] is not None]
             cards.append({
-                "gpu": g, "busy": sum(w.busy for w in ws), "served": sum(w.served for w in ws),
+                "gpu": g, "second": second(ws[0]), "busy": sum(w.busy for w in ws), "served": sum(w.served for w in ws),
                 "phase": top["phase"], "conv": top["conv"],
-                "context": top["context"], "n_ctx": e.n_ctx if e is not None else None,
+                "context": top["context"], "n_ctx": e.n_ctx if e is not None else None, "experts": getattr(e, "on_card", None),
                 "rate": sum(rates) if rates else None,
                 "read_rate": sum(x["read_rate"] or 0 for x in slots) or None,
                 "read_progress": top["read_progress"],
                 "parked_here": park.get("parked", 0) if park else 0,
                 "last_conv": last.conv if last else None, "last_end": last.t_end if last else None,
                 "slots": slots, "shared": e.slot_stats() if len(ws) > 1 and e is not None else None,
-                "hw": gpus_tel.get(g),
+                "hw": gpus_tel.get(g), "hw2": gpus_tel.get(second(ws[0])),
             })
         # totals: writing summed now; prompt reading over the requests read in the last minute; drafting over the window
         writing = sum(c["rate"] or 0 for c in cards)
-        recent = [r for r in done if r.t_read and r.t_read >= now - 60 and r.computed]
-        read_tok = sum(r.computed for r in recent)
-        read_s = sum(max(r.t_read - r.t_start - r.encode_ms / 1e3, 1e-3) for r in recent)
+        spans = self.spans(now)
         win = [r for r in done if r.t_end >= now - window]
         drafted = sum(r.drafted for r in win)
         accepted = sum(r.accepted for r in win)
@@ -367,11 +414,14 @@ class Monitor:
                 kind = "read" if r.phase == "reading" else "write"
                 rows.setdefault(r.gpu, []).append([kind, max(r.t_read or r.t_start, now - window), now, r.conv])
         timeline = [{"gpu": g, "segments": v} for g, v in sorted(rows.items())]
+        others = [self.other_card(g) for i, g in sorted(gpus_tel.items()) if i not in {x for c in cards for x in (c["gpu"], c["second"])}]
+        info = self.server_info()
+        empty = bool(s.empty()) if hasattr(s, "empty") else False
         out = {
             "now": now, "up": now - self.t0, "ready": ready,
-            "server": self.server_info(),
+            "server": info,
             "restarting": self.restarting,
-            "totals": {"writing": writing, "reading": read_tok / read_s if read_s > 0 else None,
+            "totals": {"writing": writing, "reading": read_total(spans), "read_spans": spans,
                        "draft": accepted / drafted if drafted else None, "drafted": drafted,
                        "parked_ram": parked_total, "stored": stored},
             "queue": [{"conv": r.conv, "waiting_s": now - r.t_queued, "images": r.images} for r in live if r.phase == "queued"],
@@ -380,17 +430,23 @@ class Monitor:
             "series": [{"t": p["t"], "cpu": p["cpu"], "ram": p["ram"], "write": p["write"],
                         "cards": p["cards"], "slots": p["slots"], "gpus": p["gpus"], "disks": p["disks"], "power": p.get("power")} for p in series],
             "energy": self.energy(),
+            **({"counters": self.counters()} if query.get("counters") else {}),  # for /metrics
             "requests": [r.row() for r in reversed(live)] + [r.row() for r in reversed(done)][:max(0, nreq - len(live))],
             "requests_kept": len(done),
             "timeline": timeline[:16], "window": window,
             "warnings": self.warnings(h, cards, stored),
-            "other_cards": [self.other_card(g) for i, g in sorted(gpus_tel.items()) if i not in {c["gpu"] for c in cards}],
+            "other_cards": others,
             # cards being loaded or taken off while the server runs (the several-card server's cards_state())
             "card_changes": [x for x in (self.s.cards_state() if hasattr(self.s, "cards_state") else []) if x.get("state") != "ready"],
             "live_cards": hasattr(self.s, "add_card"),
             # no card has the model and none is loading (load_at_start = off): nothing loads until a Load button or ./neo load
-            "empty": bool(self.s.empty()) if hasattr(self.s, "empty") else False,
-            "can_empty": bool(getattr(self.s, "EMPTY_OK", False)),  # the last card can be taken off too
+            "empty": empty,
+            "can_empty": bool(self.s.may_empty() if hasattr(self.s, "may_empty") else getattr(self.s, "EMPTY_OK", False)),  # the last card can be taken off too
+            # taken off after so many minutes without requests, and when; and the running limit (0: never)
+            "idle_off": getattr(self.s, "IDLE_OFF", None), "idle_unload": getattr(getattr(self.s, "ARGS", None), "idle_unload", 0),
+            # whether a request loads the model when no card has it: off, first, cards by number, or paused (unloaded by hand)
+            "load_on_request": "paused" if getattr(self.s, "PAUSED", False) and getattr(self.s.ARGS, "load_on_request", "off") != "off"
+                               else getattr(self.s.ARGS, "load_on_request", "off"),
         }
         return out
 
@@ -400,10 +456,11 @@ class Monitor:
         c = conf.load(quiet=True) if conf else None
         version = conf.version() if conf else "?"
         model = os.path.basename(getattr(a, "model", "") or "")
-        variant = (c or {}).get("variant") or ("swift" if "Swift" in model else "ista")
+        variant = next((k for k, mark in (("swift", "Swift"), ("q4", "UD-Q4_K_XL"), ("iq2s", "IQ2_S")) if mark in model), "ista")  # what runs, by its file
         return {"version": version, "variant": variant, "model": model,
                 "context": s.POOL.workers[0].engine.n_ctx if s.POOL and s.POOL.workers and s.POOL.workers[0].engine else getattr(a, "ctx", None),
-                "gpus": sorted({phys(w.gpu) for w in s.POOL.workers}) if s.POOL else [], "slots": getattr(a, "slots", 1),
+                "gpus": sorted({phys(w.gpu) for w in s.POOL.workers}) if s.POOL else [],
+                "card_names": [f"{a}+{b}" if b is not None else str(a) for a, b in sorted({(phys(w.gpu), second(w)) for w in s.POOL.workers})] if s.POOL else [], "slots": getattr(a, "slots", 1), "index_bits": index_bits(),
                 "balance": getattr(a, "balance", None), "prompt_order": getattr(a, "prompt_order", None), "images": getattr(s, "VISION", None) is not None,
                 "host": getattr(a, "host", None), "port": getattr(a, "port", None), "key": bool(getattr(a, "api_key", None)),
                 "managed": self.managed(), "hardware": self.hardware_ok()}
@@ -452,17 +509,16 @@ class Monitor:
         free = (g.get("mem_total") or 0) - (g.get("mem_used") or 0)
         p100 = "P100" in (g.get("name") or "")
         return {"gpu": g["index"], "hw": g, "p100": p100,
-                "loadable": p100 and free > 15 * 2 ** 30 and (g.get("util") or 0) < 5}
+                "loadable": p100 and free > (11.3 if (g.get("mem_total") or 0) < 14 * 2 ** 30 else 15) * 2 ** 30 and (g.get("util") or 0) < 5}
 
     def warnings(self, h, cards, stored):
         """[{id, text}]: the id stays the same while the warning means the same thing, so the page can hide it for good."""
         out = []
-        for c in cards:
-            g = c.get("hw") or {}
+        for n, g in [(c[a], c.get(b) or {}) for c in cards for a, b in (("gpu", "hw"), ("second", "hw2")) if c.get(a) is not None]:
             if g.get("temp") and g.get("temp_slowdown") and g["temp"] >= g["temp_slowdown"] - 5:
-                out.append({"id": f"hot-{c['gpu']}", "text": f"Card {c['gpu']} is at {g['temp']} °C, near its slowdown point ({g['temp_slowdown']} °C)."})
+                out.append({"id": f"hot-{n}", "text": f"Card {n} is at {g['temp']} °C, near its slowdown point ({g['temp_slowdown']} °C)."})
             if g.get("reasons") and any("thermal" in x or "hardware slowdown" in x for x in g["reasons"]):
-                out.append({"id": f"slow-{c['gpu']}", "text": f"Card {c['gpu']} is slowed down: {', '.join(g['reasons'])}."})
+                out.append({"id": f"slow-{n}", "text": f"Card {n} is slowed down: {', '.join(g['reasons'])}."})
         if h.get("ram_total") and h.get("ram_used") and h["ram_used"] > 0.95 * h["ram_total"]:
             out.append({"id": "ram", "text": "Memory is nearly full; parked conversations may be dropped."})
         if h.get("swap_used") and h["swap_used"] > 1 << 30:
@@ -487,6 +543,7 @@ class Monitor:
             return {"error": "This server was not set up by ./neo, so its settings are not here."}
         c = conf.load(quiet=True) or {}
         vals = {k: c.get(k, conf.KEYS[k][0]) for k in OFFERED}
+        vals.update({f"{m}.alias": c.get(f"{m}.alias", "") for m in conf.MODELS})
         vals["api_key"] = "set" if c.get("api_key") else ""
         try:
             from neolib import proc
@@ -502,10 +559,17 @@ class Monitor:
                 cards.append({"index": int(i), "name": n, "mib": int(m), "width": wdt})
         except Exception:  # noqa
             pass
-        live = sorted(LIVE | ({"gpus"} if hasattr(self.s, "add_card") else set()))
+        live = sorted(LIVE)
         return {"values": vals, "help": {k: conf.KEYS[k][1] for k in OFFERED}, "live": live, "version": conf.version(),
-                "managed": self.managed(), "cards": cards, "hardware": self.hardware_ok(),
+                "index_bits": index_bits(),
+                "managed": self.managed(), "cards": cards, "models": self.model_names(c), "hardware": self.hardware_ok(),
                 "empty": bool(self.s.empty()) if hasattr(self.s, "empty") else False}
+
+    @staticmethod
+    def model_names(c):
+        """The models and the names they have for apps unless one is chosen."""
+        from neolib import models
+        return [{"key": m, "short": models.VARIANTS[m].short, "quant": models.VARIANTS[m].quant, "name": conf.NAMES[m]} for m in conf.MODELS]
 
     def change(self, changes):
         """Saves each change through ./neo config (its checks and downloads); live ones also take effect now."""
@@ -513,8 +577,6 @@ class Monitor:
         neo = os.path.join(ROOT, "neo")
         todo = list(changes.items())
         for i, (k, v) in enumerate(todo):
-            if k in ("slots", "context") and i < len(changes) and len(changes.keys() & {"slots", "context"}) == 2:
-                todo.append((k, v))  # each must fit with the other: what the first try refuses may fit after the other's change
             if k in results and results[k]["ok"]:
                 continue
             if k == "service":
@@ -522,36 +584,88 @@ class Monitor:
                                    timeout=120, stdin=subprocess.DEVNULL)
                 results[k] = {"ok": r.returncode == 0, "message": (r.stdout + r.stderr).strip()[-600:]}
                 continue
-            if k not in OFFERED:
+            if k not in OFFERED and not (conf is not None and k in conf.OF_MODELS and k.endswith(".alias")):
                 results[k] = {"ok": False, "error": f"The page does not change {k}."}
                 continue
-            r = subprocess.run([neo, "config", k, str(v)], cwd=ROOT, capture_output=True, text=True, timeout=3600,
-                               stdin=subprocess.DEVNULL, env=dict(os.environ, NEO_YES="1"))
+            why = "a setting is one text or number" if not isinstance(v, (str, int, float)) else self.not_from_here(k, str(v))
+            if why:
+                results[k] = {"ok": False, "message": why}
+                continue
+            # the key goes through the standard input: every user of the computer can read a command line. "--": a value may begin with a dash
+            r = subprocess.run([neo, "config", "--", k, "-" if k == "api_key" and v else str(v)], cwd=ROOT, capture_output=True, text=True, timeout=3600,
+                               input=str(v) + "\n" if k == "api_key" else "", env=dict(os.environ, NEO_YES="1"))
             text = (r.stdout + r.stderr).strip()
             ok = r.returncode == 0
             results[k] = {"ok": ok, "message": text[-600:]}
-            if ok and k == "api_key":
-                self.s.ARGS.api_key = str(v) or None
-            if ok and k == "reasoning":
-                self.s.ARGS.reasoning_effort = str(v)
-            if ok and k in ("alias", "loop_guard", "loop_escalate"):  # read by every request
-                c = conf.load(quiet=True) or {}
-                setattr(self.s.ARGS, k, int(c[k]) if k == "loop_escalate" else c[k])
-            if ok and k == "balance" and hasattr(self.s, "set_balance"):
-                self.s.set_balance((conf.load(quiet=True) or {})[k])
-            if ok and k == "prompt_order" and hasattr(self.s, "set_prompt_order"):
-                self.s.set_prompt_order((conf.load(quiet=True) or {})[k])
-            if ok and k == "responses_mb" and hasattr(self.s, "responses_api"):
-                self.s.responses_api.STORE.resize(float((conf.load(quiet=True) or {})[k]))
-            if ok and k == "image_encoder" and getattr(self.s, "VISION", None) is not None:
-                self.s.VISION.on_card = (conf.load(quiet=True) or {})[k] == "card"
-            if ok and k in ("image_fetch", "image_max_mb") and getattr(self.s, "IMAGE_OPT", None) is not None:
-                c = conf.load(quiet=True) or {}
-                if k == "image_fetch":
-                    self.s.IMAGE_OPT.fetch = c[k] == "on"
-                else:
-                    self.s.IMAGE_OPT.max_bytes = int(float(c[k]) * (1 << 20))
+            if ok:
+                self.apply_live(k, v)
         return results
+
+    def apply_live(self, k, v):
+        """A setting that was just saved (front.py: also in every model's process)."""
+        self.live_one(k, v)
+
+    def set_live(self, changes):
+        """In a model's process: settings of the whole server that front.py has just saved."""
+        for k, v in changes.items():
+            if k == "storage" and self.s.POOL.workers:
+                self.s.storage_on(str(v[0]), float(v[1]))
+            if k == "park_gb" and self.s.POOL is not None and self.s.POOL.store is not None:  # the memory for conversations is shared by the models
+                self.s.library().L.neo_store_budget(ctypes.c_void_p(self.s.POOL.store), ctypes.c_long(int(float(v) * 1e9)))  # typed: a plain number is cut to 32 bits
+            if k == "disk_gb" and self.s.POOL is not None and self.s.POOL.workers:  # the drive space is shared too
+                e = self.s.POOL.workers[0].engine
+                if hasattr(e.L, "neo_disk_limit"):
+                    e.L.neo_disk_limit(ctypes.c_void_p(e.h), ctypes.c_long(int(float(v) * 1e9)))
+            if k in LIVE and k not in ("idle_unload", "load_on_request", "after_unload") and conf is not None:
+                self.live_one(k, v)
+        return {k: {"ok": True} for k in changes}
+
+    def live_one(self, k, v):
+        """A setting that has just been saved takes effect now, if it can."""
+        if k == "api_key":
+            self.s.ARGS.api_key = (conf.load(quiet=True) or {}).get("api_key") or None  # as it was saved
+        if k == "reasoning":
+            self.s.ARGS.reasoning_effort = str(v)
+        if k in ("loop_guard", "loop_escalate"):  # read by every request
+            c = conf.load(quiet=True) or {}
+            setattr(self.s.ARGS, k, int(c[k]) if k == "loop_escalate" else c[k])
+        if k == "balance" and hasattr(self.s, "set_balance"):
+            self.s.set_balance((conf.load(quiet=True) or {})[k])
+        if k == "prompt_order" and hasattr(self.s, "set_prompt_order"):
+            self.s.set_prompt_order((conf.load(quiet=True) or {})[k])
+        if k == "conversations_days" and hasattr(self.s, "set_forget_days"):
+            self.s.set_forget_days((conf.load(quiet=True) or {})[k])
+        if k == "after_unload" and hasattr(self.s, "set_after_unload"):
+            self.s.set_after_unload((conf.load(quiet=True) or {})[k])
+        if k == "load_on_request" and hasattr(self.s, "set_load_on_request"):
+            c = conf.load(quiet=True) or {}
+            self.s.set_load_on_request("off" if c[k] == "off" else "first")
+        if k == "idle_unload" and hasattr(self.s, "set_idle_unload"):
+            self.s.set_idle_unload((conf.load(quiet=True) or {})[k])
+        if k == "responses_mb" and hasattr(self.s, "responses_api"):
+            self.s.responses_api.STORE.resize(float((conf.load(quiet=True) or {})[k]))
+        if k == "image_encoder" and getattr(self.s, "VISION", None) is not None:
+            self.s.VISION.on_card = (conf.load(quiet=True) or {})[k] == "card"
+        if k in ("image_fetch", "image_max_mb") and getattr(self.s, "IMAGE_OPT", None) is not None:
+            c = conf.load(quiet=True) or {}
+            if k == "image_fetch":
+                self.s.IMAGE_OPT.fetch = c[k] == "on"
+            else:
+                self.s.IMAGE_OPT.max_bytes = int(float(c[k]) * (1 << 20))
+
+    @staticmethod
+    def not_from_here(k, v):
+        """Why the page may not set this, or "". Whoever has the API key, an app on another computer say, could otherwise have the server
+        load a program file of its choice; everything else among the options is a value."""
+        if k != "extra_args" or v == ((conf.load(quiet=True) or {}).get(k) if conf else None):
+            return ""
+        try:
+            words = shlex.split(v)
+        except ValueError as e:
+            return f"extra_args: {e}"
+        if any(w.startswith("--li") for w in words):  # --lib, and as argparse takes it shortened
+            return "The page does not set --lib, the program file the server runs. In a terminal:  ./neo config extra_args '...'"
+        return ""
 
     def restart_plan(self):
         """What a restart would stop and what it could keep: the page's question."""
@@ -573,7 +687,16 @@ class Monitor:
                       if w.engine is not None and not getattr(w, "slot", 0)) if s.POOL else 0  # a card's slots share one list
             parked = ram
         return {"running": len(running), "queued": len(queued), "parked_ram": parked, "too_small": small,
-                "storage": bool(stored), "can_attach": hasattr(s, "storage_on"), "managed": self.managed()}
+                "storage": bool(stored) or bool(os.environ.get("NEO_PARK_DIR")), "can_attach": hasattr(s, "storage_on"), "managed": self.managed()}
+
+    def quiesce(self, when, folder, gb):
+        """Before a restart: no new requests; the answers in progress end (when "after": in their own time); storage goes on if folder is given."""
+        s = self.s
+        s.POOL.drain(3600 if when == "after" else 0)
+        late = s.end_answers()  # "now": the answers being written are cut off
+        if folder and not late:
+            os.makedirs(folder, mode=0o700, exist_ok=True)
+            s.storage_on(folder, float(gb))
 
     def restart(self, when, keep, attach_gb=None):
         s = self.s
@@ -601,14 +724,10 @@ class Monitor:
         s.KEEP_CONVERSATIONS = bool(keep)
 
         def run():
-            s.POOL.drain(3600 if when == "after" else 0)
-            late = s.end_answers()  # "now": the answers being written are cut off
-            if folder and not late:
-                try:
-                    os.makedirs(folder, exist_ok=True)
-                    s.storage_on(folder, float(attach_gb))
-                except Exception as e:  # noqa: the restart goes ahead; the conversations are read again
-                    sys.stderr.write(f"monitor: storage could not be switched on before the restart: {e}\n")
+            try:
+                self.quiesce(when, folder, attach_gb)
+            except Exception as e:  # noqa: the restart goes ahead; the conversations are read again
+                sys.stderr.write(f"monitor: before the restart: {e}\n")
             # ./neo restart stops this process (it stores the conversations on its way out) and starts the new one. Under
             # the systemd service it must run outside the service, or stopping the service would end it too.
             cmd = [os.path.join(ROOT, "neo"), "restart"]
@@ -619,7 +738,7 @@ class Monitor:
         threading.Thread(target=run, daemon=True).start()
         return 200, {"ok": True}
 
-    def card(self, action, gpu):
+    def card(self, action, gpu, second=None):
         """Loads the model on a card, or takes it off, while the server keeps serving."""
         s = self.s
         if not hasattr(s, "add_card"):
@@ -627,9 +746,9 @@ class Monitor:
         try:
             gpu = int(gpu)
             if action == "load":
-                s.add_card(gpu, wait=False)
+                s.add_card(gpu, wait=False, **({} if second is None else {"second": int(second)}))
             elif action == "unload":
-                threading.Thread(target=s.remove_card, args=(gpu,), kwargs={"wait": True}, daemon=True).start()
+                threading.Thread(target=s.remove_card, args=(gpu,), kwargs={"wait": True, "by_hand": True}, daemon=True).start()
             else:
                 return 400, {"error": "action is load or unload"}
         except Exception as e:  # noqa: EngineError and friends carry the reason
@@ -638,21 +757,65 @@ class Monitor:
 
     def update_check(self):
         """The Advanced tab's "Check for updates": GitHub's latest release, asked now (never by itself)."""
-        return updates.check(conf.version() if conf else "?")
+        r = updates.check(conf.version() if conf else "?")
+        if r.get("ok") and r.get("newer") and conf is not None:
+            from neolib import update
+            r["cannot"] = update.cannot() or ("" if self.managed() else "This server was not started by ./neo.")
+        return r
+
+    @staticmethod
+    def update_state():
+        """How far an update from this page is, or how it ended."""
+        if conf is None:
+            return {"running": False}
+        from neolib import update
+        return update.page_state()
+
+    def update(self, back=False):
+        """The page's "Update now" (back: "Go back"): ./neo update in a process of its own. It downloads the new version while this server goes on,
+        waits for the answers in progress, stops the server, tests the new version and replaces the old one only if that went well."""
+        if not self.managed():
+            return 409, {"error": "This server was not started by ./neo, so it cannot update itself. In the Project Neo folder:  ./neo update"}
+        from neolib import update
+        with self.lock:
+            now = update.page_state()
+            if now["running"] or self.restarting or time.time() - getattr(self, "asked", 0) < 5:
+                return 409, {"error": "An update or a restart is already on its way."}
+            self.asked = time.time()
+        why = update.cannot()
+        if why:
+            return 409, {"error": why}
+        if back and not now["previous"]:
+            return 409, {"error": "There is no earlier version to go back to."}
+        cmd = [os.path.join(ROOT, "neo"), "update", "--page", *(["--rollback"] if back else [])]
+        env = dict(os.environ, NEO_YES="1")
+        for k in [k for k in env if k.startswith("NEO_") and k not in ("NEO_YES", "NEO_INSTALL", "NEO_PYTHON", "NEO_ROOT_OK")] + ["CUDA_DEVICE_ORDER"]:
+            env.pop(k, None)  # this server's own settings are not the next one's
+        if os.environ.get("INVOCATION_ID") and shutil.which("systemd-run"):  # outside the service, which the update stops
+            cmd = ["systemd-run", "--user", "--collect", "--quiet", "--property=KillMode=process", f"--working-directory={ROOT}", "--setenv=NEO_YES=1",
+                   f"--property=StandardOutput=append:{update.LOG}", f"--property=StandardError=append:{update.LOG}", *cmd]
+        fd = os.open(update.LOG, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            subprocess.Popen(cmd, cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=fd, stderr=fd, start_new_session=True)
+        finally:
+            os.close(fd)
+        return 200, {"ok": True}
 
     # ---- the hardware helper -------------------------------------------------------------------------
     def hardware_ok(self):
         try:
-            with urllib.request.urlopen(HARDWARE + "/state", timeout=0.5) as r:
+            with DIRECT.open(HARDWARE + "/state", timeout=0.5) as r:
                 return r.status == 200
         except Exception:  # noqa
             return False
 
     def hardware(self, method, path, body=None):
+        if not re.fullmatch(r"/[a-z]+", path):  # it goes into the address: nothing that could name another host
+            return 404, {"error": "no route"}
         req = urllib.request.Request(HARDWARE + path, data=json.dumps(body).encode() if body is not None else None,
                                      method=method, headers={"Content-Type": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=10) as r:
+            with DIRECT.open(req, timeout=10) as r:
                 return r.status, json.loads(r.read() or b"{}")
         except urllib.error.HTTPError as e:
             try:
@@ -677,7 +840,10 @@ def static(handler, path):
     handler.send_header("Content-Length", str(len(data)))
     handler.send_header("Cache-Control", "no-cache")
     handler.send_header("X-Content-Type-Options", "nosniff")
-    handler.send_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:")
+    handler.send_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+                        "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'")
+    handler.send_header("X-Frame-Options", "SAMEORIGIN")  # no other site can show the page inside its own and have it clicked
+    handler.send_header("Referrer-Policy", "no-referrer")
     handler.end_headers()
     handler.wfile.write(data)
     return True

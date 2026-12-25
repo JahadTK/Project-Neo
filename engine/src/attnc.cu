@@ -24,7 +24,7 @@ constexpr int HD = 256, SC = 256, RB = HD / 32 * 34;  // bytes of a cache row: 8
 
 __device__ __forceinline__ float sel(bool c, float a, float b) { return c ? a : b; }
 
-template <bool S_>
+template <bool S_, int NK = 2>  // NK: K/V heads in the cache: 2, or 1 with the heads halved between two cards (duo.h)
 __global__ void __launch_bounds__(64, 4) k_qsa_attend_c(const float* __restrict__ q, KVView kv, float* __restrict__ part,
                                                         const int* __restrict__ dpos, int T, int n_head, float scale,
                                                         const int* __restrict__ cells, const int* __restrict__ ncell, int lmax, int t1) {
@@ -82,11 +82,11 @@ __global__ void __launch_bounds__(64, 4) k_qsa_attend_c(const float* __restrict_
                 const bool ring = p >= kv.lo, stg = s & KVS_STAGE;
                 const int n = ring ? m >> 2 : (s & ~KVS_STAGE);
                 const uint8_t* e = stg ? (val ? kv.sv : kv.sk) : (val ? kv.cv : kv.ck);
-                const int st = !ring && !stg ? (int)kv.cstep : KVS_HALF;  // |cstep| is a block or two
+                const int st = !ring && !stg ? (int)kv.cstep : NK * KVS_HEAD;  // |cstep| is a block or two
                 b = ring ? b : e;
-                off = (long)n * st + ((ring ? m : p) & 3) * (2 * RB);
+                off = (long)n * st + ((ring ? m : p) & 3) * (NK * RB);
             } else {
-                off = (long)p * (2 * RB);
+                off = (long)p * (NK * RB);
             }
             return b + off + kvh * RB;
         };
@@ -250,7 +250,9 @@ __global__ void __launch_bounds__(64, 4) k_qsa_attend_c(const float* __restrict_
 void qsa_attend_c(const float* q, const KVView& kv, float* part, const int* dpos, int T, int n_head, int n_kv, int nch, float scale,
                   const int* cells, const int* ncell, int lmax, int t1, int t2, cudaStream_t st) {
     const dim3 g(n_kv, nch, t2 - t1);
-    if (kv.ring > 0) k_qsa_attend_c<true><<<g, 64, 0, st>>>(q, kv, part, dpos, T, n_head, scale, cells, ncell, lmax, t1);
+    if (kv.ring > 0 && n_kv == 1) k_qsa_attend_c<true, 1><<<g, 64, 0, st>>>(q, kv, part, dpos, T, n_head, scale, cells, ncell, lmax, t1);
+    else if (kv.ring > 0) k_qsa_attend_c<true><<<g, 64, 0, st>>>(q, kv, part, dpos, T, n_head, scale, cells, ncell, lmax, t1);
+    else if (n_kv == 1) k_qsa_attend_c<false, 1><<<g, 64, 0, st>>>(q, kv, part, dpos, T, n_head, scale, cells, ncell, lmax, t1);
     else k_qsa_attend_c<false><<<g, 64, 0, st>>>(q, kv, part, dpos, T, n_head, scale, cells, ncell, lmax, t1);
     CK(cudaGetLastError());
 }

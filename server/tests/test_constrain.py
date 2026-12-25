@@ -11,6 +11,7 @@ import json
 import os
 import random
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
@@ -320,6 +321,34 @@ line: /[^\\n]*/ LF
     only = C.tool_grammar([{"type": "function", "function": dict(t["function"], only=True)} for t in tools[1:]])
     accepts("<tool_call>\n<function=free_tool>\n</function>\n</tool_call>", only, "allowed tools: a tool that may be called")
     refuses(call, only, "allowed tools: refused, another tool of the request")
+    # ---- grammars that are broken, or made to be slow or large: a message, and the server goes on
+    def refused(text, words, name, seconds=5):
+        t0 = time.time()
+        g, err = grammar(text)
+        if g:
+            try:
+                c = make(text)
+                L.neo_constraint_mask(c, MASK, WORDS)
+                err = "taken"
+            except RuntimeError as e:
+                err = str(e)[:300]
+        ok(words in err and time.time() - t0 < seconds, "limits: " + name, f"{err[:120]} ({time.time() - t0:.1f} s)")
+    refused("root ::= " + "(" * 200000 + '"a"' + ")" * 200000, "nested too deeply", "parentheses")
+    refused('root ::= "a"' + "*" * 200000, "too many repetitions", "repetitions of repetitions")
+    refused('root ::= "\\U00200000"', "is no character", "a character that would stand for a control token")
+    refused('root ::= "a"\nroot ::= "b"', "defined twice", "a rule twice")
+    refused("root ::= [" + "".join(chr(0x4E00 + 2 * i) for i in range(5000)) + "]{10000}", "too large", "a long class many times")
+    refused("root ::= r0\n" + "\n".join(f"r{i} ::= r{i + 1}" for i in range(100000)) + "\nr100000 ::= root", "left-recursive", "a very long chain of rules", 40)
+    refused("root ::= r0\n" + "\n".join(f"r{i} ::= r{i + 1}" for i in range(3000)) + '\nr3000 ::= "a"', "taken", "a long chain of rules is fine", 20)
+    accepts("(" * 100 + "x" + ")" * 100, 'root ::= "x" | "(" root ")"', "limits: nesting in the answer")
+    for i in range(80):  # more classes than are kept
+        c = make(f"root ::= [a-z{chr(0x3B1 + i)}]*")
+        L.neo_constraint_mask(c, MASK, WORDS)
+        L.neo_constraint_free(c)
+    accepts("some words", "root ::= [a-z ]*", "limits: classes used before are made again")
+    g, _ = grammar('root ::= "ab"')
+    L.neo_grammar_states.restype, L.neo_grammar_states.argtypes = ctypes.c_long, [ctypes.c_void_p]
+    ok(0 < L.neo_grammar_states(g) < 20, "a grammar's size", L.neo_grammar_states(g))
     # ---- reasoning first: free until </think>
     think = ids_of("Let me think: maybe [1, 2]? No, an object.") + [THINK_END] + ids_of('\n\n{"ok": true}')
     accepts(think, jo, "reasoning is free, the answer after </think> is constrained", in_think=True)

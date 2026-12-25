@@ -1,0 +1,58 @@
+{
+ "index": 16,
+ "client": [
+  {
+   "fresh": 112.41,
+   "edit py": 196.36,
+   "edit md": 207.8,
+   "long read": 1090.62,
+   "long, write": 90.8054
+  },
+  {
+   "fresh": 113.83,
+   "edit py": 196.48,
+   "edit md": 207.73,
+   "long read": 0.0,
+   "long, write": 89.1809
+  }
+ ],
+ "reads": [
+  {
+   "target": 2048,
+   "prompt_n": 2243,
+   "prompt_tok_s": 948.8,
+   "decode_n": 128,
+   "decode_tok_s": 103.97,
+   "wall_s": 3.6,
+   "draft_n": 62,
+   "draft_n_accepted": 56,
+   "steps": 71,
+   "text_hash": "39ef3a11f677"
+  },
+  {
+   "target": 8192,
+   "prompt_n": 7328,
+   "prompt_tok_s": 1067.2,
+   "decode_n": 128,
+   "decode_tok_s": 118.62,
+   "wall_s": 8.0,
+   "draft_n": 93,
+   "draft_n_accepted": 81,
+   "steps": 46,
+   "text_hash": "c179b573bf62"
+  },
+  {
+   "target": 32768,
+   "prompt_n": 33003,
+   "prompt_tok_s": 1091.4,
+   "decode_n": 128,
+   "decode_tok_s": 152.93,
+   "wall_s": 31.1,
+   "draft_n": 103,
+   "draft_n_accepted": 102,
+   "steps": 29,
+   "text_hash": "25b2556d4a30"
+  }
+ ],
+ "seconds": 249
+}

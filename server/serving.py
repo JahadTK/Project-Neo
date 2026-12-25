@@ -1,6 +1,7 @@
 """The server's HTTP side: API key, the queue, clients that leave, streams that stay alive during long reads."""
 import contextlib
 import hmac
+import ipaddress
 import json
 import os
 import select
@@ -8,6 +9,7 @@ import socket
 import sys
 import threading
 import time
+import urllib.parse
 from collections import deque
 
 PING = 10.0  # seconds of silence after which a stream sends a comment, so that clients and proxies do not time out
@@ -31,8 +33,9 @@ class Gone(Exception):
 class Stopping(Exception):
     """The server is ending: an answer is cut off, or a request that waits is not served."""
 
-    def __init__(self, msg="The server is stopping, so this answer was not finished. Ask again when it is back."):
+    def __init__(self, msg="The server is stopping, so this answer was not finished. Ask again when it is back.", code="stopping"):
         super().__init__(msg)
+        self.code = code  # "model_not_loaded": the server goes on, but no card has the model any more
 
 
 def allowed(headers, key):
@@ -50,6 +53,62 @@ def allowed(headers, key):
 
 def is_local(host):
     return host in ("localhost", "::1") or host.startswith("127.")
+
+
+# ---- web pages of other sites -------------------------------------------------------------------------------------------
+# Without an API key, the only thing between this server and any web page its user opens is the browser. A page can send a form to
+# this computer without asking (a cross-site post), or give its own name this computer's address and then read answers too (DNS
+# rebinding). With a key neither works, since such a page does not have it, and nothing here applies.
+
+# names that a site on the internet cannot have, and names without a dot: a computer is called so on its own network
+OWN_NAMES = (".localhost", ".local", ".localdomain", ".lan", ".home", ".home.arpa", ".internal", ".intranet", ".fritz.box", ".ts.net")
+
+
+def host_name(host):
+    """The name or address in a Host header, without the port, in lower case."""
+    host = (host or "").strip().lower()
+    if host.startswith("["):  # [::1]:8094
+        return host[1:].partition("]")[0]
+    return host.rpartition(":")[0] if host.count(":") == 1 else host
+
+
+def known_host(host, more=()):
+    """Whether a page opened under this name can only be this server's own: an address, a name of the local network, or one of `more`."""
+    name = host_name(host).rstrip(".")
+    if not name or "." not in name or name.endswith(OWN_NAMES):  # none at all: a program, since every browser sends one
+        return True
+    if name == socket.gethostname().lower() or name in {str(x).lower().rstrip(".") for x in more}:
+        return True
+    try:
+        ipaddress.ip_address(name.partition("%")[0])
+        return True
+    except ValueError:
+        return False
+
+
+def page_refused(headers, method, path, more=()):
+    """Why a request to a server without an API key is refused, or "": it could come from a web page of another site.
+
+    - The settings, the log and the figures only under a name that known_host takes.
+    - A post from a page (it has an Origin) as JSON: a browser asks this server before it sends JSON to another site, and the server
+      never agrees. To the model's own paths, pages of this computer and network may also send it otherwise."""
+    own = path.startswith("/neo/") or path in ("/stats", "/metrics")
+    if own and not known_host(headers.get("Host"), more):
+        name = host_name(headers.get("Host"))[:100]
+        return (f"This server has no API key, so its settings and figures are not shown under the name {name}: a web page of another site "
+                "could be behind it. Open it by the computer's address, set a key (./neo config api_key KEY), or allow the name "
+                f"(./neo config extra_args '--allowed-host {name}').")
+    origin = headers.get("Origin")
+    if method != "POST" or origin is None or (headers.get("Content-Type") or "").partition(";")[0].strip().lower() == "application/json":
+        return ""
+    try:
+        u = urllib.parse.urlsplit(origin)
+        near = u.scheme not in ("http", "https", "") or (u.scheme != "" and known_host(u.netloc, more))  # else null: a page without a site
+    except ValueError:
+        near = False
+    if near and not own:
+        return ""
+    return "A web page must send its request as JSON (Content-Type: application/json) to a server without an API key."
 
 
 def error(msg, kind="invalid_request_error", code=None, param=None):
@@ -166,7 +225,7 @@ class Client:
     def __exit__(self, kind=None, e=None, tb=None):
         if self.stream and isinstance(e, Stopping) and not self.done.is_set():
             try:
-                self.cut(str(e))
+                self.cut(str(e), e.code)
             except Gone:
                 pass
         self.done.set()
@@ -213,9 +272,9 @@ class Client:
             self.size += len(data)
             self.more.notify_all()
 
-    def cut(self, msg):
+    def cut(self, msg, code="stopping"):
         """The server stops in the middle of this stream: its last chunk says so."""
-        self.send(error(msg, "server_error", "stopping"))
+        self.send(error(msg, "server_error", code))
         self.end()
 
     def _watch(self):

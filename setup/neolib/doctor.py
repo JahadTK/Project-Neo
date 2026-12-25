@@ -31,13 +31,15 @@ def doctor():
     ui.info(f"{cpu['name']}, {cpu['cores']} threads, AVX2: {'yes' if cpu['avx2'] else 'no'} (not needed)")
     total, _ = S.ram()
     gb = total / 2**30
-    place, why = models.table_place(c or {"ngram": "auto"})
+    d = conf.view(c) if c else None
+    place, why = models.table_place(d or {"ngram": "auto"})
+    size = f"{models.SIZE[models.variant_of(d).table] / 1e9:.0f} GB"
     if gb < 7:
         ui.warn(f"{gb:.0f} GB of memory is less than Project Neo is meant for: 8 GB is the minimum, 16 GB or more is better.")
     elif place == "ram":
-        ui.ok(f"{gb:.0f} GB of memory: the 41 GB n-gram table is kept in memory ({why})")
+        ui.ok(f"{gb:.0f} GB of memory: the {size} n-gram table is kept in memory ({why})")
     else:
-        ui.ok(f"{gb:.0f} GB of memory: the 41 GB n-gram table is read from the drive ({why}). On an SSD that costs little speed.")
+        ui.ok(f"{gb:.0f} GB of memory: the {size} n-gram table is read from the drive ({why}). On an SSD that costs little speed.")
 
     ui.head("Cards")
     pci, (cards, err) = S.pci_cards(), S.smi()
@@ -60,9 +62,12 @@ def doctor():
             ui.info(f"{label}: not a P100, not used by Project Neo")
             continue
         if x["small"]:
-            fail(f"{label}: this is the 12 GB model. Project Neo needs the 16 GB one.")
-            continue
-        ui.ok(f"{label}, {x['total']} MiB, {x['free']} MiB free")
+            ui.ok(f"{label}, {x['total']} MiB: the 12 GB model. It holds a part of the experts, the others are sent from system memory")
+            ex = models.EXPERTS.get(models.variant_of(c).key, models.EXPERTS_ELSE)
+            if total < ex + 4e9:
+                fail(f"That needs {ex / 1e9:.1f} GB of system memory that stays reserved, about {(ex + 4e9) / 2**30:.0f} GB with the rest; this computer has {gb:.0f}.")
+        else:
+            ui.ok(f"{label}, {x['total']} MiB, {x['free']} MiB free")
         if x["width_max"] and x["width"] and x["width"] < 8:
             ui.warn(f"card {x['index']} is connected with only {x['width']} PCIe lanes (of {x['width_max']}).",
                     "Loading the model takes longer. Try another slot if you have one.")
@@ -72,38 +77,34 @@ def doctor():
         for pid, name, mib in S.users(x):
             who = "this Project Neo server" if pid in mine else f"another program ({name})"
             ui.info(f"card {x['index']}: {who} holds {mib} MiB")
-        if x["free"] < S.VRAM_MIN[65536] and not any(pid in mine for pid, _, _ in S.users(x)):
-            ui.warn(f"card {x['index']} is in use: Project Neo needs about {S.VRAM_MIN[65536]} MiB free, so nearly all of it.",
+        if x["free"] < S.vram_min(x) and not any(pid in mine for pid, _, _ in S.users(x)):
+            ui.warn(f"card {x['index']} is in use: Project Neo needs about {S.vram_min(x)} MiB free, so nearly all of it.",
                     ["Close the program that holds it, or choose another card.",
                      "A desktop should run on another card or the processor's own graphics."])
     if pci and not any(x["p100"] for x in pci) and not p100:
         fail("No Tesla P100 found. The NVIDIA cards here are other models.",
              "Project Neo is written for the P100 only; no other card works.")
-    elif p100 and all(x["small"] for x in p100):
-        pass
     elif cards and not p100 and any(x["p100"] for x in pci):
         fail("There is a P100 in this computer, but the driver does not see it.",
              ["Look at the driver's messages:  sudo dmesg | grep -i nvrm",
               "The usual causes: the BIOS setting 'Above 4G Decoding' is off, or the power cable is missing."])
-    # several cards on one port (docs/UNITY-PLAN.md): say whether the cards chosen can be used together
-    chosen = conf.gpus(c) if c else []
-    usable = [x["index"] for x in p100 if not x["small"]]
-    if len(chosen) > 1:
-        missing = [g for g in chosen if g not in usable]
+    usable = [x["index"] for x in p100]
+    for m, g in conf.loaded(c) if c else ():
+        missing = [x for x in conf.gpus({"gpus": g}) if x not in usable]
         if missing:
-            fail(f"neo.conf uses cards {c['gpus']}, but {', '.join(map(str, missing))} cannot be used.",
-                 f"The usable P100s here: {', '.join(map(str, usable)) or 'none'}")
+            fail(f"{m} is loaded on {g} at the start, but card {', '.join(map(str, missing))} cannot be used.", [f"The usable P100s here: {', '.join(map(str, usable)) or 'none'}", f"Load it elsewhere:  ./neo load {m} CARDS"])
         else:
-            ui.ok(f"neo.conf uses {len(chosen)} cards on one port: {c['gpus']}. Each keeps a complete copy of the model, so")
-            ui.info("requests run at full speed on one card and the cards add up; a conversation can move between them.")
-            ui.info(f"Memory: about {len(chosen) * 16} GB of VRAM, and the 41 GB n-gram table is shared, counted once.")
+            ui.ok(f"{m} on {'cards' if len(g) > 1 else 'card'} {g}" + (": they work as one, each with half of the model" if "+" in g else ": each has the whole model, and conversations can move between them" if "," in g else ""))
 
     ui.head("Models")
-    if c:
-        ui.info(f"model: {models.which(c)}; ./neo config variant ista|swift changes it")
-    f = models.files(c) if c else {}
-    both = models.both(c) if c else list(models.BOTH)
-    miss = models.status(c)["missing"] if c else list(both)
+    f, miss, both = {}, [], []
+    for x in [conf.view(c, m) for m in conf.there(c)] if c else []:
+        f.update(models.files(x))
+        both += [n for n in models.both(x) if n not in both]
+        miss += [n for n in models.status(x)["missing"] if n not in miss]
+        ui.info(f"{x['variant']}: {models.variant_of(x).title}")
+    if not both:
+        both = miss = list(models.BOTH)
     spots = {}
     for n in both:
         p = f.get(n) or os.path.join(conf.HOME, "models", n)
@@ -112,7 +113,7 @@ def doctor():
         if f and n not in miss:
             ui.ok(f"{models.NAME[n]} is there" + ("" if models.verified(p, n) else " (size right, contents not checked yet)"))
     if c and c.get("images") == "on":
-        pj = models.projector(c)
+        pj = models.projector(conf.view(c))
         if pj:
             ui.ok(f"image input is on; {models.NAME[models.PROJECTOR]} is there" + ("" if models.verified(pj, models.PROJECTOR) else
                                                                                    " (size right, contents not checked yet)"))
@@ -175,7 +176,7 @@ def driver_problem(pci, err, fail):
     mine = [x for x in pci if x["p100"]]
     if not pci:
         return fail("No NVIDIA card found in this computer.",
-                    ["Project Neo needs a Tesla P100 16 GB. If one is installed:",
+                    ["Project Neo needs a Tesla P100 (16 or 12 GB). If one is installed:",
                      "- check that it sits firmly in the slot and has its power cable (an 8-pin CPU type, not PCIe type)",
                      "- turn on 'Above 4G Decoding' in the BIOS; without it many computers do not show the card",
                      "- in a virtual machine or a container, the card has to be passed through"])

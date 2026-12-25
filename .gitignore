@@ -5,6 +5,7 @@ __pycache__/
 bench/charts/out/
 .neo/
 neo.conf
+neo-report.txt
 models/
 VISION-NOTES.md
 .ci/

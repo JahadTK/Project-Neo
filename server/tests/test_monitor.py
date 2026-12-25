@@ -9,12 +9,65 @@ import types
 import unittest
 from unittest import mock
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+sys.path[:0] = [os.path.join(os.path.dirname(os.path.abspath(__file__)), x) for x in ("..", os.path.join("..", "..", "setup"))]
 import monitor  # noqa: E402
 
 
 class Worker:
     index, gpu, slot = 0, 0, 1
+
+
+class Records(unittest.TestCase):
+    def req(self, n, seconds, read=0, read_s=1.0):
+        r = monitor.Req(1, "c", read, 0)
+        r.t_end = time.time()
+        r.t_read = r.t_end - seconds
+        r.t_start, r.n_gen, r.computed = r.t_read - read_s, n, read
+        return r
+
+    def test_a_short_burst_is_no_record(self):
+        self.assertEqual((self.req(10, 0.02).steady(), self.req(100, 0.5).steady()), (0, 0))
+        self.assertAlmostEqual(self.req(201, 2).steady(), 100, delta=1)
+
+    def test_the_last_requests_progress(self):
+        """A prompt as long as the one before: that one's progress, still there at the first look, is not this one's."""
+        r = monitor.Req(1, "c", 19764, 0)
+        r.phase, r.t_start = "reading", time.time() - 0.01
+        r.progress((19764, 19764))
+        self.assertIsNone(r.read_rate())
+        r.t_start = time.time() - 2
+        r.progress((0, 19764))
+        r.progress((4096, 19764))
+        self.assertAlmostEqual(r.read_rate(), 2048, delta=30)
+
+    def test_read_together(self):
+        """Prompts read at the same time add up; the time between two does not count."""
+        self.assertEqual(monitor.read_total([(0, 2, 2000), (0, 2, 2000)]), 2000)
+        self.assertEqual(monitor.read_total([(0, 2, 2000), (50, 51, 1000)]), 1000)
+        self.assertEqual(monitor.read_total([(0, 4, 2000), (1, 2, 2000)]), 1000)
+        self.assertIsNone(monitor.read_total([]))
+
+    def test_kept(self):
+        """Over all models together; lower speeds change nothing; a restart does not either."""
+        import front
+        kept = {}
+        with mock.patch.object(front.conf, "state", lambda n: dict(kept)), mock.patch.object(front.conf, "save_state", lambda n, v: kept.update(v)):
+            m = types.SimpleNamespace(records=None, dirty=False, kept=0.0)
+            front.Monitor.record(m, [{"write": 150, "read_spans": [(0, 1, 2100)]}, {"write": 80, "read_spans": [(0, 1, 900)]}])
+            self.assertEqual({k: v["rate"] for k, v in kept.items()}, {"write": 230, "read": 3000})
+            m = types.SimpleNamespace(records=None, dirty=False, kept=0.0)
+            front.Monitor.record(m, [{"write": 100, "read_spans": [(0, 0.01, 100)]}])
+            self.assertEqual((kept["write"]["rate"], kept["read"]["rate"]), (230, 3000))
+
+
+class Memory(unittest.TestCase):
+    def test_more_than_32_bits(self):
+        """The memory for conversations reaches the engine whole: 21.6 GB is more than a plain int argument holds."""
+        got = []
+        lib = types.SimpleNamespace(L=types.SimpleNamespace(neo_store_budget=lambda *a: got.extend(a)))
+        s = types.SimpleNamespace(POOL=types.SimpleNamespace(workers=[], store=0x7F0012345678), library=lambda: lib)
+        monitor.Monitor.set_live(types.SimpleNamespace(s=s), {"park_gb": 21.6})
+        self.assertEqual([x.value for x in got], [0x7F0012345678, 21600000000])
 
 
 class Slots(unittest.TestCase):
@@ -85,6 +138,14 @@ class NoModel(unittest.TestCase):
     def test_the_setting_is_offered_and_needs_no_restart(self):
         self.assertIn("load_at_start", monitor.OFFERED)
         self.assertIn("load_at_start", monitor.LIVE)
+        self.assertIn("idle_unload", monitor.OFFERED)
+        self.assertIn("idle_unload", monitor.LIVE)
+        self.assertIn("load_on_request", monitor.OFFERED)
+        self.assertIn("load_on_request", monitor.LIVE)
+        self.assertIn("after_unload", monitor.OFFERED)
+        self.assertIn("after_unload", monitor.LIVE)
+        self.assertIn("conversations_days", monitor.OFFERED)
+        self.assertIn("conversations_days", monitor.LIVE)
 
 
 if __name__ == "__main__":

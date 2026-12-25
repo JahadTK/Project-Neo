@@ -12,6 +12,7 @@
 #include "../src/kvs.h"
 #include "../src/model.h"
 #include "../src/pages.h"
+#include "../src/pkfmt.h"
 #include "../src/util.h"
 
 #include <cstdio>
@@ -124,14 +125,15 @@ int main(int argc, char** argv) {
         r.state.assign(store->ptr(id), store->ptr(id) + m.state_bytes());
         store->unref(id);
         const std::vector<int> pages = m.park_seq(end);
-        const size_t kv = (size_t)sz.n_attn * KVS_BLOCK, k0 = (size_t)PAGE_BLOCKS * kv;
+        const size_t kv = (size_t)sz.n_attn * kvs_block(2), k0 = (size_t)PAGE_BLOCKS * kv;
         for (int b = 0; b < blocks; ++b) {
             const uint8_t* pg = store->ptr(pages[b / PAGE_BLOCKS]);
             const size_t i = b % PAGE_BLOCKS;
             r.rows.insert(r.rows.end(), pg + i * kv, pg + (i + 1) * kv);
             for (int l = 0; l < sz.n_attn; ++l) {
-                const uint8_t* k = pg + k0 + ((size_t)l * PAGE_BLOCKS + i) * 512;
-                r.keys.insert(r.keys.end(), k, k + 512);
+                const uint8_t *g = pg + k0 + (size_t)l * pk_group_bytes(pk_bits()), *k = g + i * pk_key_bytes(pk_bits()), *sc = g + PK_SCALES + i * 4;
+                r.keys.insert(r.keys.end(), k, k + pk_key_bytes(pk_bits()));
+                if (pk_bits() == 8) r.keys.insert(r.keys.end(), sc, sc + 4);
             }
         }
         for (int p : pages) store->unref(p);
@@ -193,8 +195,9 @@ int main(int argc, char** argv) {
         const bool rows = r.rows == same[l].rows, keys = r.keys == same[l].keys, state = r.state == same[l].state;
         const bool logits = !memcmp(r.logits.data(), same[l].logits.data(), r.logits.size() * 4);
         std::string where;
-        for (size_t i = 0; i + 512 <= r.keys.size() && where.empty(); i += 512)
-            if (memcmp(&r.keys[i], &same[l].keys[i], 512)) where = fmt(" (first at block %zu, the open one is %d)", i / 512 / sz.n_attn, len(l) / 4);
+        const size_t kb = pk_key_bytes(pk_bits()) + (pk_bits() == 8 ? 4 : 0);
+        for (size_t i = 0; i + kb <= r.keys.size() && where.empty(); i += kb)
+            if (memcmp(&r.keys[i], &same[l].keys[i], kb)) where = fmt(" (first at block %zu, the open one is %d)", i / kb / sz.n_attn, len(l) / 4);
         const bool ok = rows && keys && state && logits;
         bad += !ok;
         printf("%s %d tokens: K/V rows %s, index keys %s%s, state %s, logits %s\n", ok ? "ok   " : "FAIL ", len(l), rows ? "same" : "DIFFER",

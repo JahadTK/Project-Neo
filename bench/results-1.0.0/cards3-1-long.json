@@ -1,0 +1,15 @@
+{
+ "summary": {
+  "cards": 3,
+  "case": "long",
+  "sampling": "greedy",
+  "decode_per_request": 104.26789298939092,
+  "decode_min": 104.21933548562198,
+  "decode_max": 104.32778989618828,
+  "sum_decode": 312.7236731448876,
+  "window_total_s": 39.15277624130249,
+  "prompt_read": 239.2902332650346,
+  "wall_tokens_per_s": 308.9477874083756,
+  "all_same_text": false
+ }
+}

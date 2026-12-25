@@ -15,9 +15,9 @@ std::chrono::duration<double> sec(double s) { return std::chrono::duration<doubl
 }  // namespace
 
 CardGate::CardGate(Model& m, int slots) : m_(m), prompt_(slots), last_(slots, 0.0) {
-    m_.on_layer = [this] { layer(); };
+    m_.set_on_layer([this] { layer(); });
 }
-CardGate::~CardGate() { m_.on_layer = nullptr; }
+CardGate::~CardGate() { m_.set_on_layer(nullptr); }
 
 CardGate::Stats CardGate::stats() {
     std::lock_guard<std::mutex> l(mu_);

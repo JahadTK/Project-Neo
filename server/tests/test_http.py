@@ -271,7 +271,7 @@ class NoModel(unittest.TestCase):
     def setUpClass(cls):
         cls.pool = pool.Pool([], "store")
         cls.p = [mock.patch.object(S, "ARGS", mock.Mock(loop_guard="off", loop_escalate=0, api_key="", alias="neo", reasoning_effort="off",
-                                                         ctx=8192)),
+                                                         ctx=8192, idle_unload=0, load_on_request="off", after_unload="wait")),
                  mock.patch.object(S, "POOL", cls.pool), mock.patch.object(S, "MON", None), mock.patch.object(S, "EMPTY_OK", True),
                  mock.patch.object(S, "add_card", no_load),
                  mock.patch.dict(S.CARDS, {}, clear=True)]
@@ -334,6 +334,85 @@ class NoModel(unittest.TestCase):
                 pool.Pool([w]).remove(w)
             self.assertEqual(self.pool.remove(w, last=True), (0, 0))
         self.assertEqual(self.ask("/health")[1]["status"], "empty")
+
+    def test_unloaded_for_being_idle(self):
+        """The timer takes the card off, says so to every request, and forgets it with the next load."""
+        w = pool.Worker(0, 0, Engine(["Hel", "lo"]))
+        chat = {"messages": [{"role": "user", "content": "hi"}]}
+        with mock.patch.object(S, "IDLE_OFF", None), mock.patch.object(S, "EMPTY_OK", False), mock.patch.object(S, "_remember_cards", lambda: None):
+            self.assertFalse(S.idle_check())  # off
+            self.assertFalse(S.may_empty())
+            S.set_idle_unload(0.001)  # 0.06 s
+            self.assertTrue(S.may_empty())
+            self.assertFalse(S.idle_check())  # no card
+            self.pool.add(w)
+            self.assertFalse(S.idle_check())  # just loaded
+            with mock.patch.dict(S.CARDS, {1: {"state": "loading", "since": time.time()}}):
+                time.sleep(0.1)
+                self.assertFalse(S.idle_check())
+            for _ in range(3):  # not requests
+                self.ask("/health")
+            self.assertTrue(S.idle_check())
+            self.assertEqual(self.pool.workers, [])
+            S.set_idle_unload(0)
+            self.assertEqual(self.ask("/health"), (503, {"status": "empty", "loaded": False, "idle_unloaded": True}))
+            st, d = self.ask("/v1/chat/completions", chat)
+            self.assertEqual((st, d["error"]["code"]), (503, "model_not_loaded"))
+            self.assertIn("without requests (idle_unload)", d["error"]["message"])
+
+    def test_load_on_request(self):
+        """A request loads the model once; looking does not; unloading by hand pauses it; a failure is told at once and not repeated."""
+        chat = {"messages": [{"role": "user", "content": "hi"}]}
+        asked = []
+
+        def add(gpu, wait=False, remember=True, locked=False):
+            asked.append(gpu)
+            raise S.EngineError("out of VRAM")
+        with mock.patch.object(S, "add_card", add), mock.patch.object(S, "PAUSED", False), mock.patch.object(S, "free_p100", lambda: 1), \
+                mock.patch.object(S, "WAKE_FAILED", [0.0, ""]), mock.patch.object(S, "TOK", mock.Mock()):
+            S.TOK.encode.return_value = mock.Mock(ids=[1, 2, 3])
+            try:
+                S.set_load_on_request("first")
+                self.assertEqual(self.ask("/health"), (503, {"status": "empty", "loaded": False, "load_on_request": "first"}))
+                for path in ("/health", "/v1/models", "/stats"):
+                    self.ask(path)
+                self.assertEqual(asked, [])
+                st, d = self.ask("/v1/completions", {"prompt": "hi"})
+                self.assertEqual((st, d["error"]["code"], asked), (503, "model_not_loaded", [1]))
+                self.assertIn("out of VRAM", d["error"]["message"])
+                self.assertIn("out of VRAM", self.ask("/v1/chat/completions", chat)[1]["error"]["message"])
+                self.assertEqual(asked, [1])  # not again at once
+                S.set_load_on_request("2")
+                with mock.patch.object(S, "PAUSED", True):
+                    self.assertEqual(self.ask("/health")[1]["load_on_request"], "paused")
+                    msg = self.ask("/v1/chat/completions", chat)[1]["error"]["message"]
+                    self.assertIn("unloaded by hand", msg)
+                    self.assertIn("after_unload load", msg)
+                self.assertEqual(asked, [1])
+                S.set_load_on_request("first")
+                with mock.patch.object(S, "free_p100", lambda: None):
+                    self.assertIn("no P100 is free", self.ask("/v1/chat/completions", chat)[1]["error"]["message"])
+                self.assertEqual(asked, [1])
+            finally:
+                S.set_load_on_request("off")
+                S.ARGS.load_on_request = "off"
+
+    def test_after_unload(self):
+        """wait: an unload by hand pauses loading on request; load: it does not; switching to load ends a pause."""
+        new = lambda: pool.Worker(0, 0, Engine(["x"]))  # a worker that was taken out stays marked busy
+        with mock.patch.object(S, "PAUSED", False), mock.patch.object(S, "_remember_cards", lambda: None), mock.patch.object(S, "EMPTY_OK", True):
+            for how, paused in (("wait", True), ("load", False)):
+                S.set_after_unload(how)
+                self.pool.add(new())
+                S.remove_card(0, wait=True, by_hand=True)
+                self.assertEqual(S.PAUSED, paused, how)
+            S.set_after_unload("wait")
+            self.pool.add(new())
+            S.remove_card(0, wait=True, by_hand=True)
+            self.assertTrue(S.PAUSED)
+            S.set_after_unload("load")
+            self.assertFalse(S.PAUSED)
+            S.set_after_unload("wait")
 
     def test_a_request_waiting_when_the_last_card_goes(self):
         w = pool.Worker(0, 0, Engine(["x"]))

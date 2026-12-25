@@ -38,22 +38,20 @@ class _Out:
 def render(mon):
     """The /metrics page of monitor.Monitor `mon`."""
     s = mon.s
-    st = mon.stats({"requests": 1, "window": 1, "graph": 30})
+    q = {"requests": 1, "window": 1, "graph": 30, "counters": 1}
+    st = mon.stats(q)  # front.py: of all models
     o = _Out()
     info = st["server"]
     o.add("neo_info", "gauge", "Project Neo: version, model and variant (always 1)", 1,
           {"version": info.get("version") or "?", "model": info.get("model") or "", "variant": info.get("variant") or ""})
     o.add("neo_up_seconds", "gauge", "Seconds since the server started", time.time() - mon.t0)
     o.add("neo_ready", "gauge", "1 when every card has its model loaded", bool(st["ready"]))
-    with mon.lock:
-        fin = dict(mon.finishes)
-        tot = dict(mon.totals)
-        live = list(mon.live.values())
+    fin, tot, run, wait = (st["counters"][k] for k in ("finishes", "totals", "running", "waiting"))
     for how in sorted(set(fin) | {"stop", "length", "error"}):
         o.add("neo_requests_total", "counter", "Requests answered, by how they ended (stop, length, tool_calls and the like as "
               "the engine saw them; error; cancelled: the client left)", fin.get(how, 0), {"finish": how})
-    o.add("neo_requests_running", "gauge", "Requests reading their prompt or writing", sum(r.phase in ("reading", "writing") for r in live))
-    o.add("neo_requests_waiting", "gauge", "Requests waiting for a card", sum(r.phase == "queued" for r in live))
+    o.add("neo_requests_running", "gauge", "Requests reading their prompt or writing", run)
+    o.add("neo_requests_waiting", "gauge", "Requests waiting for a card", wait)
     o.add("neo_prompt_tokens_total", "counter", "Prompt tokens of the requests answered", tot.get("prompt", 0))
     o.add("neo_prompt_tokens_read_total", "counter", "Prompt tokens actually read (the rest was reused from the running, "
           "parked or stored conversation)", tot.get("read", 0))
@@ -78,8 +76,10 @@ def render(mon):
         o.add("neo_conversations_stored_bytes", "gauge", "Bytes of the stored conversations", stored.get("bytes"))
         o.add("neo_conversations_stored_limit_bytes", "gauge", "The storage limit", stored.get("bytes_limit"))
     # each card: Neo's own and the others the hardware reading sees
+    for m in st.get("library") or []:
+        o.add("neo_model_ready", "gauge", "1 when the model is loaded", m["state"] == "ready", {"model": m["name"], "variant": m["key"]})
     for c in st["cards"]:
-        g = {"gpu": c["gpu"]}
+        g = {"gpu": c["gpu"], **({"model": c["model"]} if c.get("model") else {})}
         o.add("neo_card_busy", "gauge", "1 while the card serves a request", bool(c["busy"]), g)
         o.add("neo_card_slots", "gauge", "Conversations the card can serve at once", len(c.get("slots") or [0]), g)
         o.add("neo_card_conversations_running", "gauge", "Conversations the card is serving now (reading or writing)",

@@ -88,13 +88,14 @@ __device__ __forceinline__ void x16l1(const float* p, float (&xv)[16]) {
 }
 
 // mode 0: xn already holds the norm; 1: xn = norm(res); 2: post then norm. nr = 260 (inject rows) or 256.
-template <int NT>
+// RX (two cards, mode 2): out holds this card's half; the first blocks add the other's, which comes by mail while the weights load
+template <int NT, bool RX>
 __global__ void __launch_bounds__(NTHR, 1)
     k_hc_tail(const uint8_t* __restrict__ Wdi, size_t rbdi, const uint8_t* __restrict__ Wup, size_t rbup,
               float* __restrict__ res, const float* __restrict__ out, const float* __restrict__ inject_in,
               const float* __restrict__ nw, float* __restrict__ xn, float* __restrict__ part,
               float* __restrict__ mixed, float* __restrict__ inject_out, int mode, int nr, float eps,
-              unsigned long long* __restrict__ bar) {
+              unsigned long long* __restrict__ bar, const unsigned long long* mail, unsigned tag, unsigned* err) {
     __shared__ float sh[32];
     // xs (phase B) and lo (phase C) are never live together (barrier 2 between them): one buffer, so that 16 tokens fit
     constexpr int XC = NT < 4 ? NT : 4, NXS = 2 * XC * 1024, NLS = NT * NLO;
@@ -121,9 +122,14 @@ __global__ void __launch_bounds__(NTHR, 1)
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
             const int i = threadIdx.x + 512 * k;
-            v[k] = mode == 2 ? xa[i] + oa[i] * wi : xa[i];
+            v[k] = mode == 2 && !RX ? xa[i] + oa[i] * wi : xa[i];
         }
     }
+    const bool rx = RX && isA && threadIdx.x < 512;
+    const int irx = rx ? t_a * E + 512 * s_a + threadIdx.x : 0;  // the value of out this thread completes
+    float own = 0.f;
+    unsigned long long got = 0;
+    if (rx) own = __ldcg(out + irx), got = ld_vol(mail + irx);
     Q8Lw wb[2][2], wc[2][2];
 #pragma unroll
     for (int k = 0; k < 2; ++k)
@@ -142,6 +148,23 @@ __global__ void __launch_bounds__(NTHR, 1)
     // when the up weights are requested: T = 1 at the start; T > 1 (registers) after barrier 1 (CMODE 1) or phase B (0)
     constexpr bool CEARLY = NT == 1;
     if (CEARLY) loadC();
+
+    if (RX) {
+        if (rx) {
+            for (unsigned n = 0; (unsigned)(got >> 32) != tag; ++n) {
+                if (n > 40000000u) {  // about a minute: the other card's program is gone
+                    *err = tag;
+                    break;
+                }
+                got = ld_vol(mail + irx);
+            }
+            const_cast<float*>(out)[irx] = own + __uint_as_float((unsigned)got);
+        }
+        gbar(bar);
+        if (rx)
+#pragma unroll
+            for (int k = 0; k < 4; ++k) v[k] = v[k] + __ldcg(oa + threadIdx.x + 512 * k) * wi;
+    }
 
     // ---- A
     if (isA) {
@@ -319,12 +342,22 @@ __global__ void __launch_bounds__(NTHR, 1)
 inline void hc_tail_launch(const uint8_t* Wdi, size_t rbdi, const uint8_t* Wup, size_t rbup, float* res,
                            const float* out, const float* inject_in, const float* nw, float* xn, float* part,
                            float* mixed, float* inject_out, int mode, int nr, float eps, unsigned long long* bar, int T,
-                           int nsm, cudaStream_t st) {
+                           int nsm, cudaStream_t st, const unsigned long long* mail = nullptr, unsigned tag = 0, unsigned* err = nullptr) {
 #define HCT(n)                                                                                                     \
     case n:                                                                                                        \
-        hct::k_hc_tail<n><<<nsm, hct::NTHR, 0, st>>>(Wdi, rbdi, Wup, rbup, res, out, inject_in, nw, xn, part, mixed, \
-                                                     inject_out, mode, nr, eps, bar);                              \
+        hct::k_hc_tail<n, false><<<nsm, hct::NTHR, 0, st>>>(Wdi, rbdi, Wup, rbup, res, out, inject_in, nw, xn, part, mixed, \
+                                                     inject_out, mode, nr, eps, bar, nullptr, 0, nullptr);         \
         break;
+#define HCR(n)                                                                                                     \
+    case n:                                                                                                        \
+        hct::k_hc_tail<n, true><<<nsm, hct::NTHR, 0, st>>>(Wdi, rbdi, Wup, rbup, res, out, inject_in, nw, xn, part, mixed, \
+                                                           inject_out, mode, nr, eps, bar, mail, tag, err);         \
+        break;
+    if (mail) {
+        switch (T) { HCR(1) HCR(2) HCR(3) HCR(4) HCR(5) HCR(6) HCR(7) HCR(8) }
+        return;
+    }
+#undef HCR
     switch (T) {
         HCT(1) HCT(2) HCT(3) HCT(4) HCT(5) HCT(6) HCT(7) HCT(8)
         HCT(9) HCT(10) HCT(11) HCT(12) HCT(13) HCT(14) HCT(15) HCT(16)

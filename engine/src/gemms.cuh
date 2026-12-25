@@ -18,15 +18,40 @@ template <int T> __host__ __device__ constexpr bool gs_type() {
     return T == T_I3L || T == T_I3L8 || T == T_IQ2_XXS || T == T_IQ2_XS || T == T_IQ2_S || T == T_IQ3_XXS || d2_type<T>();
 }
 
-template <int T, int K, int KL>
+// 16 values from k on of a half's row (half.cuh), as dql gives them for the base type
+template <int B>
+__device__ __forceinline__ void gs_load_half(const uint8_t* __restrict__ row, int k, GnRaw& r) {
+    const int l = k >> 6, a = (k >> 3) & 7;
+    const uint4 v = __ldg((const uint4*)(row + 16 * l));
+    if constexpr (B == T_I3L8) {
+        const int wd = a * 18 >> 5;
+        r.a = wd == 0 ? v.x : wd == 1 ? v.y : wd == 2 ? v.z : v.w;
+        r.b = wd == 0 ? v.y : wd == 1 ? v.z : wd == 2 ? v.w : (uint32_t)__ldg((const uint16_t*)(row + 96) + l);
+        r.c = __ldg((const uint32_t*)(row + 64 + 8 * l) + (a < 4 ? 0 : 1));
+        r.d = __ldg(row + 104 + l);
+        r.e = __ldg((const uint16_t*)(row + 108));
+    } else {
+        r.a = v.x, r.b = v.y, r.c = v.z, r.d = v.w;
+        if constexpr (B == T_2SL) r.e = __ldg((const uint32_t*)(row + 64) + l);
+        if constexpr (B == T_3XXL) {
+            const uint2 b = __ldg((const uint2*)(row + 64) + l);
+            r.e = b.x, r.f = b.y;
+        }
+        if constexpr (B == T_2XSL) r.g = __ldg((const uint16_t*)(row + 64) + l);
+        r.h = __ldg((const uint16_t*)(row + h_doff<B>()));
+    }
+}
+
+template <int T0, int K, int KL>
 __global__ void __launch_bounds__(512, 1) k_gemmS(const uint8_t* __restrict__ W, size_t rb, size_t eb, int M,
                                                  const __half* __restrict__ Xh, const float* __restrict__ sinv,
                                                  const int* __restrict__ xrow, float* __restrict__ Y, int ldy,
                                                  const int* __restrict__ yrow, const GTile* __restrict__ tiles,
                                                  const int* __restrict__ ntiles) {
+    constexpr int T = h_base<T0>();
     constexpr int CM = 8, BR = 256, LR = K / KL, RW = 32 / LR, NU = KL / 16, NR = BR / 16 / RW;
     constexpr int FL = gn_flush<T>();
-    static_assert(KL % 32 == 0 && LR * RW == 32 && (LR == 16 || LR == 32), "lane split");
+    static_assert(KL % 32 == 0 && LR * RW == 32 && (LR == 8 || LR == 16 || LR == 32), "lane split");
     if (blockIdx.y >= *ntiles) return;
     const GTile tl = tiles[blockIdx.y];
     const int m0 = blockIdx.x * BR;
@@ -56,7 +81,9 @@ __global__ void __launch_bounds__(512, 1) k_gemmS(const uint8_t* __restrict__ W,
         const int r = r0 + RW * i;
         const uint8_t* row = W0 + (size_t)(r < M ? r : 0) * rb;
 #pragma unroll
-        for (int u = 0; u < NU; ++u) dql<T>(row, k0 + 16 * u, nx[u]);
+        for (int u = 0; u < NU; ++u)
+            if constexpr (h_type<T0>()) gs_load_half<T>(row, k0 + 16 * u, nx[u]);
+            else dql<T>(row, k0 + 16 * u, nx[u]);
     };
     load(0);
     auto body = [&](auto cc) {
@@ -102,7 +129,8 @@ __global__ void __launch_bounds__(512, 1) k_gemmS(const uint8_t* __restrict__ W,
                     s[j] = keep + __shfl_xor_sync(0xffffffffu, send, h);
                 }
             }
-            float y = s[0] + __shfl_xor_sync(0xffffffffu, s[0], 8);
+            float y = s[0];
+            if (LR >= 16) y += __shfl_xor_sync(0xffffffffu, s[0], 8);
             if (LR == 32) y += __shfl_xor_sync(0xffffffffu, y, 16);
             if (l < tl.cnt && l < 8 && r < M) Y[(size_t)yr * ldy + r] = y;
         }
@@ -118,10 +146,11 @@ __global__ void __launch_bounds__(512, 1) k_gemmS(const uint8_t* __restrict__ W,
 template <int T>
 void launchS(const DW& W, const __half* xh, const float* xsinv, const int* xrow, float* Y, int ldy, const int* yrow,
              const GTile* tiles, const int* ntiles, int max_tiles, cudaStream_t st) {
-    if constexpr (gs_type<T>()) {
+    if constexpr (gs_type<h_base<T>()>()) {
         const dim3 grid((unsigned)((W.M + 255) / 256), (unsigned)max_tiles);
 #define GS_ARGS W.d, W.row_bytes, W.expert_bytes(), (int)W.M, xh, xsinv, xrow, Y, ldy, yrow, tiles, ntiles
-        if (W.K == 2048) k_gemmS<T, 2048, 64><<<grid, 512, 0, st>>>(GS_ARGS);
+        if constexpr (h_type<T>()) k_gemmS<T, 256, 32><<<grid, 512, 0, st>>>(GS_ARGS);
+        else if (W.K == 2048) k_gemmS<T, 2048, 64><<<grid, 512, 0, st>>>(GS_ARGS);
         else k_gemmS<T, 512, 32><<<grid, 512, 0, st>>>(GS_ARGS);
 #undef GS_ARGS
     }

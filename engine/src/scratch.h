@@ -19,6 +19,23 @@ namespace neo {
 struct GTile;
 
 struct Scratch {
+    // two cards with several slots: a window's tokens may be computed next to other conversations', so only kernels whose result for a
+    // token does not depend on how many are in the window (from 2 on; a single one never shares a step)
+    bool exact = false;
+    bool pair = false;  // this model runs on two cards
+    // the recurrent layers' input matrix: set, the k_reduce that ends it also does what follows for its first C rows, the convolution
+    // (gdn_conv) and the copy a later commit reads (px), and clears it
+    struct Front {
+        float *px = nullptr, *state = nullptr, *out = nullptr;
+        const float* w = nullptr;
+        int C = 0, rows = 0;  // rows: the window's tokens
+        bool commit = false;
+    } front;
+    // two cards, a window (duo.h): set, the next k_reduce or shared-expert down kernel also sends its rows to the other card
+    // (value | tag << 32) and clears it
+    unsigned long long* mail = nullptr;
+    unsigned mail_tag = 0;
+    int mail_rows = 0;  // tokens of the window: a call with fewer leaves the mail alone
     // set by gpu_seal() when this model is complete: a further allocation on its card is a bug (mem.h)
     bool sealed = false;
     // gemm.cu: half2 prompt GEMM and the dense tile list

@@ -345,6 +345,67 @@ __global__ void k_reduce(const float* __restrict__ part, int P, int nc, int nr, 
     *dst = mode ? *dst + s : s;
 }
 
+// k_reduce that also sends its rows to the other card (Scratch::mail)
+__global__ void k_reduce_send(const float* __restrict__ part, int P, int nc, int nr, float* __restrict__ y, int ldy, unsigned long long* mail, unsigned tag) {
+    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    const int c = blockIdx.y;
+    if (r >= nr) return;
+    float s = 0.f;
+    for (int p = 0; p < P; ++p) s += part[((size_t)p * nc + c) * nr + r];
+    y[(size_t)c * ldy + r] = s;
+    mail[(size_t)c * ldy + r] = __float_as_uint(s) | (unsigned long long)tag << 32;
+}
+// k_reduce, k_gdn_conv (ops.cu) and the copy of its inputs in one: a thread has one row of the matrix and all tokens. The same bits. The
+// rows of the convolution are not written to y: nothing reads them there
+template <int P>
+__global__ void k_reduce_front(const float* __restrict__ part, int nc, int nr, float* __restrict__ y, int ldy, float* __restrict__ px,
+                               float* __restrict__ st, float* __restrict__ out, const float* __restrict__ w, int C, int commit) {
+    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= nr) return;
+    const bool conv = r < C;
+    float w0 = 0.f, w1 = 0.f, w2 = 0.f, w3 = 0.f, s0 = 0.f, s1 = 0.f, s2 = 0.f;
+    if (conv) w0 = w[r * 4 + 0], w1 = w[r * 4 + 1], w2 = w[r * 4 + 2], w3 = w[r * 4 + 3], s0 = st[r], s1 = st[C + r], s2 = st[2 * C + r];
+    for (int c = 0; c < nc; c += 4) {
+        float v[4][P];
+#pragma unroll
+        for (int k = 0; k < 4; ++k)
+#pragma unroll
+            for (int p = 0; p < P; ++p) v[k][p] = part[((size_t)p * nc + min(c + k, nc - 1)) * nr + r];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            if (c + k >= nc) break;
+            float xt = 0.f;
+#pragma unroll
+            for (int p = 0; p < P; ++p) xt += v[k][p];
+            if (!conv) {
+                y[(size_t)(c + k) * ldy + r] = xt;
+                continue;
+            }
+            float a = 0.f;
+            a += s0 * w0;
+            a += s1 * w1;
+            a += s2 * w2;
+            a += xt * w3;
+            out[(size_t)(c + k) * C + r] = a / (1.0f + expf(-a));
+            if (px) px[(size_t)(c + k) * C + r] = xt;
+            s0 = s1, s1 = s2, s2 = xt;
+        }
+    }
+    if (conv && commit) st[r] = s0, st[C + r] = s1, st[2 * C + r] = s2;
+}
+void reduce(Scratch& S, int P, int nc, int nr, float* y, int ldy, int r0, int mode, cudaStream_t st) {
+    const dim3 grid((unsigned)((nr + 255) / 256), (unsigned)nc);
+    if (S.mail && !r0 && !mode && nc == S.mail_rows) {
+        k_reduce_send<<<grid, 256, 0, st>>>(S.part, P, nc, nr, y, ldy, S.mail, S.mail_tag);
+        S.mail = nullptr;
+    } else if (S.front.w && P == 4 && !r0 && !mode && nc == S.front.rows) {
+        const auto& f = S.front;
+        k_reduce_front<4><<<(nr + 255) / 256, 256, 0, st>>>(S.part, nc, nr, y, ldy, f.px, f.state, f.out, f.w, f.C, f.commit);
+        S.front.w = nullptr;
+    } else
+        k_reduce<<<grid, 256, 0, st>>>(S.part, P, nc, nr, y, ldy, r0, mode);
+}
+
 constexpr int CNT_N = 1 << 18;
 inline int* sk_cnt(long ngroups) {
     static const int on = env_int("NEO_SK_FUSE", 0);  // off: edits -15% in the server, cause not found yet
@@ -665,6 +726,133 @@ __device__ __forceinline__ void rs_group(const float (&v)[V], int lane, Fn& out)
     }
 }
 
+// Q8L, windows of NC = 2..4 columns (k_q8l_mv1's scheme; wider ones are bound by the products, where fp16 pairs win; k_matvec_p stages every row through shared memory and loops): a warp has one
+// unit, R rows of one 512-value chunk, all its loads issued before the first product; a decoded weight serves all columns, and the
+// R NC sums are reduced together. A column's result does not depend on the others. part[(p NC + c) nr + row]
+template <int NC, int R>
+__global__ void __launch_bounds__(128, 5) k_q8l_mvn(const uint8_t* __restrict__ W, size_t rb, int K, int r0, int nr,
+                                                                  const float* __restrict__ x, float* __restrict__ part, int P) {
+    const int lane = threadIdx.x & 31, u = blockIdx.x * 4 + (threadIdx.x >> 5), ng = (nr + R - 1) / R;
+    if (u >= ng * P) return;
+    const int p = u / ng, g = u % ng;  // neighbouring warps: neighbouring rows, the same activations
+    Q8Lw w[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) q8l_load(W + (size_t)(r0 + min(g * R + r, nr - 1)) * rb, p, lane, w[r]);
+    const float4* xp = (const float4*)(x + 512 * p + 16 * lane);
+    float4 xv[NC], xn[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) xn[c] = __ldg(xp + c * (K / 4));
+    float acc[R * NC];
+#pragma unroll
+    for (int i = 0; i < R * NC; ++i) acc[i] = 0.f;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            xv[c] = xn[c];
+            if (k < 3) xn[c] = __ldg(xp + c * (K / 4) + k + 1);
+        }
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const uint32_t v = (k == 0 ? w[r].q.x : k == 1 ? w[r].q.y : k == 2 ? w[r].q.z : w[r].q.w) ^ 0x80808080u;
+            const float q0 = __uint_as_float(__byte_perm(v, 0x4B000000u, 0x7440)) - 8388736.0f, q1 = __uint_as_float(__byte_perm(v, 0x4B000000u, 0x7441)) - 8388736.0f;
+            const float q2 = __uint_as_float(__byte_perm(v, 0x4B000000u, 0x7442)) - 8388736.0f, q3 = __uint_as_float(__byte_perm(v, 0x4B000000u, 0x7443)) - 8388736.0f;
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                float& a = acc[r * NC + c];
+                a = fmaf(q0, xv[c].x, a), a = fmaf(q1, xv[c].y, a), a = fmaf(q2, xv[c].z, a), a = fmaf(q3, xv[c].w, a);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const float d = __half2float(__ushort_as_half((unsigned short)w[r].d));
+#pragma unroll
+        for (int c = 0; c < NC; ++c) acc[r * NC + c] *= d;
+    }
+    auto out = [&](int i, float v) {
+        const int row = g * R + i / NC;
+        if (row < nr) part[((size_t)p * NC + i % NC) * nr + row] = v;
+    };
+    rs_group<0, R * NC, R * NC>(acc, lane, out);
+}
+
+// rs_group with its stages unrolled by the template (rs_stage, q8l.cuh): groups of 32 in rs_group keep w on the stack
+template <int B, int V, class Fn>  // V a multiple of 16
+__device__ __forceinline__ void rs_groups(const float (&v)[V], int lane, Fn& out) {
+    if constexpr (B < V) {
+        constexpr int G = V - B >= 32 ? 32 : 16;
+        float w[G];
+#pragma unroll
+        for (int i = 0; i < G; ++i) w[i] = v[B + i];
+        rs_stage<G / 2, 16>(w, lane);
+        if (G == 16) w[0] += __shfl_xor_sync(0xffffffffu, w[0], 1);
+        if (G == 32 || !(lane & 1)) out(B + (G == 32 ? lane : lane >> 1), w[0]);
+        rs_groups<B + G, V>(v, lane, out);
+    }
+}
+// Q8L, wide windows (up to NC <= 16 columns, nc of them wanted): one block an SM keeps one 512-value chunk of all activations in shared
+// memory for its whole life; its warps go through groups of R rows, a decoded weight serves every column. A column's result does not
+// depend on the others. part[(p nc + c) nr + row]
+constexpr int WIN_NW = 16, WIN_R = 4;
+// The products are fp16 pairs, as in the kernels it stands in for: activations times a power of two (exact, per column and 256 values, so
+// that the largest lies in [16, 32) and 8 products with a quant stay below fp16's end), 8-term partial sums, then fp32
+template <int NC>
+__global__ void __launch_bounds__(WIN_NW * 32, 1) k_q8l_win(const uint8_t* __restrict__ W, size_t rb, int K, int nr, const float* __restrict__ x,
+                                                            float* __restrict__ part, int P, int nc) {
+    __shared__ uint4 xs[NC][64];  // [column][half k][lane]: values 16 lane + 8 k of the chunk on
+    __shared__ float xi[NC][2];
+    const int tid = threadIdx.x, lane = tid & 31, wi = tid >> 5, p = blockIdx.x % P, nb = gridDim.x / P, ng = (nr + WIN_R - 1) / WIN_R;
+    int g = (blockIdx.x / P) * WIN_NW + wi;
+    Q8Lw w[WIN_R];
+    auto load = [&](int g) {
+#pragma unroll
+        for (int r = 0; r < WIN_R; ++r) q8l_load(W + (size_t)min(g * WIN_R + r, nr - 1) * rb, p, lane, w[r]);
+    };
+    load(min(g, ng - 1));
+    for (int u = wi; u < 2 * NC; u += WIN_NW) {  // a warp takes 256 values of a column
+        const int c = u >> 1, h = u & 1;
+        const float4* xp = (const float4*)(x + (size_t)min(c, nc - 1) * K + 512 * p + 256 * h + 8 * lane);
+        const float4 a = __ldg(xp), b = __ldg(xp + 1);
+        float back;
+        xs[c][((lane & 1) << 5) + 16 * h + (lane >> 1)] = q8l_xh(a, b, back);
+        if (lane == 0) xi[c][h] = back;
+    }
+    __syncthreads();
+    while (g < ng) {
+        uint4 q[WIN_R];
+        float d[WIN_R], acc[WIN_R * NC];
+#pragma unroll
+        for (int r = 0; r < WIN_R; ++r) q[r] = w[r].q, d[r] = __half2float(__ushort_as_half((unsigned short)w[r].d));
+        const int cur = g;
+        g += nb * WIN_NW;
+        if (g < ng) load(g);
+        half2 f[WIN_R][8];
+#pragma unroll
+        for (int r = 0; r < WIN_R; ++r) {
+            q8l_h2(q[r], f[r]);
+        }
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const uint4 a = xs[c][lane], b = xs[c][32 + lane];  // neighbouring lanes, neighbouring banks
+            const uint32_t xv[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+            const float s = xi[c][lane >> 4];
+#pragma unroll
+            for (int r = 0; r < WIN_R; ++r) {
+                half2 t = __hmul2(f[r][0], *(const half2*)&xv[0]);
+#pragma unroll
+                for (int k = 1; k < 8; ++k) t = __hfma2(f[r][k], *(const half2*)&xv[k], t);
+                acc[r * NC + c] = (__low2float(t) + __high2float(t)) * (d[r] * s);
+            }
+        }
+        auto out = [&](int i, float v) {
+            const int row = cur * WIN_R + i / NC, c = i % NC;
+            if (row < nr && c < nc) part[((size_t)p * nc + c) * nr + row] = v;
+        };
+        rs_groups<0, WIN_R * NC>(acc, lane, out);
+    }
+}
+
 // Windows of 2..16 columns, half2 path, activations staged in shared memory. The same arithmetic per column as
 // k_ls_mvw<T, NC, R, 1> (the same hq8/hdot8 per 8-value group, the same fp32 update in the same g8 order, the same
 // shuffle tree and partial sums), so every column's output is bit-identical to it; only the loads differ. A block of
@@ -848,6 +1036,8 @@ __global__ void __launch_bounds__(MVS_WARPS * 32, 2) k_ls_mvs(const uint8_t* __r
     rs_group<0, R * NC, R * NC>(flat, lane, out);
 }
 
+#include "lswin.cuh"
+
 // NEO_MVS_9: windows of 9 in one 9-column pass (half2 for all 9, like 10-16); 0: 8 columns + the 9th on the fp32
 // single-column kernel, as in 0.7.0
 static bool mvs9() {
@@ -862,6 +1052,25 @@ void launch_ls(const DW& W, int64_t r0, int64_t nr, const float* x, float* y, in
     Scratch& S = scratch();
     const int K = (int)W.K, nch = K / 2048, nsb = K / 256;
     if (K % 2048) throw std::runtime_error("ls matvec: K must be a multiple of 2048");
+    static const int win = env_int("NEO_LS_WIN", 3);  // two cards: windows from this many tokens on (0: never); not the output matrix
+    if (win && S.pair && K == 2048 && nr >= 1024 && nr <= 16384 && nc >= (S.exact ? 2 : win) && nc <= 16 && S.hct_nsm >= 4) {
+        if ((size_t)4 * nc * nr > S.part_n) {
+            if (S.part) gpu_free(S.part);
+            S.part_n = std::max((size_t)1 << 20, (size_t)4 * nc * nr);
+            S.part = (float*)gpu_alloc(S.part_n * 4, "split-K sums (decode)");
+        }
+        const dim3 grid(S.hct_nsm / 4 * 4);
+        const uint8_t* const d = W.d + (size_t)r0 * W.row_bytes;
+#define LW(n) k_ls_win<T, n><<<grid, LW_NW * 32, 0, st>>>(d, W.row_bytes, (int)nr, x, S.part, nc)
+        if (nc <= 4) LW(4);
+        else if (nc <= 8) LW(8);
+        else if (nc <= 12) LW(12);
+        else LW(16);
+#undef LW
+        CK(cudaGetLastError());
+        reduce(S, 4, nc, (int)nr, y, ldy, (int)r0, mode, st);
+        return;
+    }
     if (nch > 1 && (size_t)nch * nc * nr > S.part_n) {
         if (S.part) gpu_free(S.part);
         S.part_n = std::max((size_t)1 << 20, (size_t)nch * nc * nr);
@@ -920,6 +1129,26 @@ void launch_mv(const DW& W, int64_t r0, int64_t nr, const float* x, float* y, in
         launch_ls<T>(W, r0, nr, x, y, nc, ldy, mode, st);
         return;
     } else {
+    if constexpr (T == T_Q8L) {
+        static const int win = env_int("NEO_Q8L_WIN", 3);  // windows from this many tokens on (0: never)
+        if (win && nc >= (S.exact ? 2 : win) && nc <= 16 && !ids && !p_out && W.K == 2048 && nr >= 1024 && S.hct_nsm >= 4) {
+            const int P = (int)(W.K / 512);
+            if ((size_t)P * nc * nr > S.part_n) {
+                if (S.part) gpu_free(S.part);
+                S.part_n = std::max((size_t)1 << 20, (size_t)P * nc * nr);
+                S.part = (float*)gpu_alloc(S.part_n * 4, "split-K sums (decode)");
+            }
+            const unsigned grid = S.hct_nsm / P * P;
+            const uint8_t* const d = W.d + (size_t)r0 * W.row_bytes;
+            if (nc <= 4) k_q8l_win<4><<<grid, WIN_NW * 32, 0, st>>>(d, W.row_bytes, (int)W.K, (int)nr, x, S.part, P, nc);
+            else if (nc <= 8) k_q8l_win<8><<<grid, WIN_NW * 32, 0, st>>>(d, W.row_bytes, (int)W.K, (int)nr, x, S.part, P, nc);
+            else if (nc <= 12) k_q8l_win<12><<<grid, WIN_NW * 32, 0, st>>>(d, W.row_bytes, (int)W.K, (int)nr, x, S.part, P, nc);
+            else k_q8l_win<16><<<grid, WIN_NW * 32, 0, st>>>(d, W.row_bytes, (int)W.K, (int)nr, x, S.part, P, nc);
+            CK(cudaGetLastError());
+            reduce(S, P, nc, (int)nr, y, ldy, (int)r0, mode, st);
+            return;
+        }
+    }
     if (nc > 8) {  // the other layouts take 8 columns per call
         if (ids || p_out) throw std::runtime_error("matvec: more than 8 columns");
         for (int c0 = 0; c0 < nc; c0 += 8)
@@ -953,9 +1182,28 @@ void launch_mv(const DW& W, int64_t r0, int64_t nr, const float* x, float* y, in
             else { if (CPP == 2) Q8C(1, 2); else Q8C(1, 1); }
             if (p_out) *p_out = P;
             else if (P > 1 && !cnt)
-                k_reduce<<<dim3((unsigned)((nr + 255) / 256), 1), 256, 0, st>>>(S.part, P, 1, (int)nr, y, ldy, (int)r0, mode);
+                reduce(S, P, 1, (int)nr, y, ldy, (int)r0, mode, st);
             return;
 #undef Q8C
+        }
+    }
+    if constexpr (T == T_Q8L) {
+        static const int mvn = env_int("NEO_Q8L_MVN", 1);
+        if (mvn && nc >= 2 && nc <= 4 && !ids && !p_out && (W.K == 2048 || W.K == 1024 || W.K == 4096) && nr >= 1024) {
+            const int P = (int)(W.K / 512);
+            if ((size_t)P * nc * nr > S.part_n) {
+                if (S.part) gpu_free(S.part);
+                S.part_n = std::max((size_t)1 << 20, (size_t)P * nc * nr);
+                S.part = (float*)gpu_alloc(S.part_n * 4, "split-K sums (decode)");
+            }
+            constexpr int R = 4;  // 8: no faster
+            const unsigned grid = (unsigned)(((nr + R - 1) / R * P + 3) / 4);
+#define C(n, r) case n: k_q8l_mvn<n, r><<<grid, 128, 0, st>>>(W.d, W.row_bytes, (int)W.K, (int)r0, (int)nr, x, S.part, P); break;
+            switch (nc) { C(2, 4) C(3, 4) C(4, 4) }
+#undef C
+            reduce(S, P, nc, (int)nr, y, ldy, (int)r0, mode, st);
+            CK(cudaGetLastError());
+            return;
         }
     }
     static const int staged = env_int("NEO_MV_STAGED", 1);
@@ -1004,8 +1252,7 @@ void launch_mv(const DW& W, int64_t r0, int64_t nr, const float* x, float* y, in
                 if (p_out) {
                     *p_out = P;
                 } else if (P > 1 && !cnt)
-                    k_reduce<<<dim3((unsigned)((nr + 255) / 256), (unsigned)nc), 256, 0, st>>>(S.part, P, nc, (int)nr, y,
-                                                                                            ldy, (int)r0, mode);
+                    reduce(S, P, nc, (int)nr, y, ldy, (int)r0, mode, st);
                 return;
             }
         }
@@ -1021,8 +1268,7 @@ void launch_mv(const DW& W, int64_t r0, int64_t nr, const float* x, float* y, in
         if (p_out) {
             *p_out = P;  // the caller reads the partial sums from S.part
         } else if (P > 1 && !cnt)
-            k_reduce<<<dim3((unsigned)((nr + 255) / 256), (unsigned)nc), 256, 0, st>>>(S.part, P, nc, (int)nr, y, ldy,
-                                                                                    (int)r0, mode);
+            reduce(S, P, nc, (int)nr, y, ldy, (int)r0, mode, st);
         return;
     }
     dim3 grid((unsigned)((nr + WPB - 1) / WPB));

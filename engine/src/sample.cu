@@ -442,6 +442,30 @@ void penalize_rows(float* logits, int rows, int V, const RowPen& p, cudaStream_t
     k_penalize<<<1, 32, 0, st>>>(logits, rows, V, p);
 }
 
+__global__ void k_adjust(float* __restrict__ logits, int rows, int V, const AdjEntry* __restrict__ list, AdjPar p) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < p.n; i += gridDim.x * blockDim.x) {
+        const AdjEntry e = list[i];
+        if (e.tok < 0 || e.tok >= V) continue;
+        const bool control = e.flags & ADJ_CONTROL;
+        int count = e.count;  // and the drafts before row r
+        for (int r = 0; r < rows; ++r) {
+            if (r > 0 && p.d[r - 1] == e.tok) ++count;
+            float x = logits[(size_t)r * V + e.tok];
+            const float x0 = x;
+            if (!control) {
+                if (p.repetition != 1.f && (count || (e.flags & ADJ_PROMPT))) x = x > 0.f ? x / p.repetition : x * p.repetition;
+                if (count) x -= count * p.frequency + p.presence;
+            }
+            x += e.bias;
+            if (x != x0) logits[(size_t)r * V + e.tok] = x;
+        }
+    }
+}
+
+void adjust_rows(float* logits, int rows, int V, const AdjEntry* e, const AdjPar& p, cudaStream_t st) {
+    if (p.n > 0) k_adjust<<<std::min((p.n + 255) / 256, 448), 256, 0, st>>>(logits, rows, V, e, p);
+}
+
 void sample_rows(const float* logits, int rows, int V, const SampleParams& sp, uint64_t seed, int* out_tok,
                  float* out_p, cudaStream_t st) {
     k_sample<<<rows, NT, 0, st>>>(logits, V, sp, seed, out_tok, out_p);

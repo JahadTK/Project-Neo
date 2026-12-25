@@ -53,6 +53,7 @@ python)
   run monitor "$VPY" -B server/tests/test_monitor.py
   run http "$VPY" -B server/tests/test_http.py
   run env_names "$VPY" -B server/tests/test_env_names.py
+  run security "$VPY" -B server/tests/test_security.py
   ;;
 pin)
   run pin "$PY" -I -B - <<'P'
@@ -75,7 +76,9 @@ constrain)
   VPY=$(venv_python)
   CM=${CMAKE:-cmake}
   run build "$CM" -S engine -B engine/build-cpu -DNEO_CPU_ONLY=ON -DCMAKE_BUILD_TYPE=Release
-  run compile "$CM" --build engine/build-cpu -j "$JOBS" --target neo_constrain bench_constrain
+  run compile "$CM" --build engine/build-cpu -j "$JOBS" --target neo_constrain bench_constrain test_iq1s test_files
+  run "IQ1_S as IQ1_M" engine/build-cpu/test_iq1s
+  run "damaged files" engine/build-cpu/test_files
   run tokenizer "$VPY" -B .github/ci/tokenizer.py "$CI/tokenizer.gguf"
   run constrain "$VPY" -B server/tests/test_constrain.py "$CI/tokenizer.gguf" engine/build-cpu/libneo_constrain.so
   ;;

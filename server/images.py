@@ -7,7 +7,7 @@ such an id as the image token. The image's rows come from the encoder (engine/sr
 process) and are asked for only by the engine, and only for images in the part of the prompt it actually reads: a
 conversation that goes on, or comes back from being parked (on any card), never encodes its images again.
 
-PNG, JPEG and WebP. Base64 data URLs always; http(s) URLs only with --image-fetch. A bad, unsupported or oversized image fails the
+PNG, JPEG and WebP. Base64 data URLs always; http(s) URLs only with --image-fetch, and never from this computer itself. A bad, unsupported or oversized image fails the
 request with a clear reason; an image is never dropped silently.
 """
 import base64
@@ -16,7 +16,10 @@ import bisect
 import collections
 import ctypes
 import hashlib
+import http.client
+import ipaddress
 import os
+import socket
 import threading
 import time
 import urllib.error
@@ -119,10 +122,61 @@ class Image:
 
 
 class Options:
-    def __init__(self, fetch=False, max_bytes=20 << 20, fetch_timeout=20.0):
+    def __init__(self, fetch=False, max_bytes=20 << 20, fetch_timeout=20.0, fetch_most=60.0):
         self.fetch = fetch
         self.max_bytes = max_bytes
-        self.fetch_timeout = fetch_timeout
+        self.fetch_timeout = fetch_timeout  # seconds without an answer or more data
+        self.fetch_most = fetch_most        # seconds for the whole image
+
+
+MOST_BYTES = 1 << 28    # all images of one request, those fetched included (as much as a request may have)
+MOST_TOKENS = 1 << 20   # the longest context there is
+
+
+def _open(*a, **kw):
+    return socket.create_connection(*a, **kw)
+
+
+def _connect(address, timeout=None, source=None):
+    """A connection for a fetch. The addresses behind the name are looked at first, and the connection goes to the very ones looked at,
+    so that a name cannot answer differently the second time. Every redirect comes through here too. Programs on this computer trust
+    what comes from it (the hardware helper is one), so nobody may reach them with an image's address."""
+    host, port = address
+    found = [x[4][0] for x in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)]
+    for x in found:
+        ip = ipaddress.ip_address(x.partition("%")[0])
+        ip = getattr(ip, "ipv4_mapped", None) or ip
+        if ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+            raise ImageError(f"the image URL points at the server's own computer ({host}), which is not fetched from; send the image as a base64 data URL")
+    error = None
+    for x in found:
+        try:
+            return _open((x, port), timeout, source)
+        except OSError as e:
+            error = e
+    raise error or OSError("the name has no address")
+
+
+def _checked(kind):
+    def make(host, **kw):
+        c = kind(host, **kw)
+        c._create_connection = _connect
+        return c
+    return make
+
+
+def _through_proxy(req):
+    return req.has_proxy() or bool(getattr(req, "_tunnel_host", None))  # the proxy looks the name up, and may be on this computer
+
+
+class _Http(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return super().http_open(req) if _through_proxy(req) else self.do_open(_checked(http.client.HTTPConnection), req)
+
+
+class _Https(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return super().https_open(req) if _through_proxy(req) else self.do_open(_checked(http.client.HTTPSConnection), req)
 
 
 class _Redirects(urllib.request.HTTPRedirectHandler):
@@ -159,16 +213,26 @@ def read_url(url, opt):
         raise ImageError("this server does not fetch image URLs; send the image as a base64 data URL "
                          "(or start the server with --image-fetch)")
     try:
-        op = urllib.request.build_opener(_Redirects)
+        op = urllib.request.build_opener(_Redirects, _Http, _Https)
+        end = time.time() + opt.fetch_most
         req = urllib.request.Request(url, headers={"User-Agent": "project-neo", "Accept": "image/png, image/jpeg, image/webp"})
         with op.open(req, timeout=opt.fetch_timeout) as r:
             n = r.headers.get("Content-Length")
             if n and n.isdigit() and int(n) > opt.max_bytes:
                 raise ImageError(f"the image at the URL is larger than {opt.max_bytes >> 20} MB")
-            data = r.read(opt.max_bytes + 1)
+            parts, size = [], 0
+            while size <= opt.max_bytes:
+                d = r.read1(1 << 16)
+                if not d:
+                    break
+                parts.append(d)
+                size += len(d)
+                if time.time() > end:
+                    raise ImageError(f"the image at the URL took longer than {opt.fetch_most:g} seconds")
+            data = b"".join(parts)
     except ImageError:
         raise
-    except (urllib.error.URLError, OSError, ValueError) as e:
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as e:
         raise ImageError(f"cannot fetch the image URL: {getattr(e, 'reason', e)}") from None
     if len(data) > opt.max_bytes:
         raise ImageError(f"the image at the URL is larger than {opt.max_bytes >> 20} MB")
@@ -181,7 +245,7 @@ def extract(messages, vision, n_vocab, opt):
     user messages only. Raises ImageError. Without images the messages come back unchanged."""
     if not isinstance(messages, list):
         return messages, []
-    out, images = [], []
+    out, images, size, tokens = [], [], 0, 0
     for i, m in enumerate(messages):
         c = m.get("content") if isinstance(m, dict) else None
         if not isinstance(c, list) or not any(isinstance(x, dict) and x.get("type") in ("image_url", "image", "input_image") for x in c):
@@ -203,6 +267,10 @@ def extract(messages, vision, n_vocab, opt):
             try:
                 data = read_url(url, opt)
                 w, h, nx, ny = vision.probe(data)
+                size, tokens = size + len(data), tokens + nx * ny
+                if size > MOST_BYTES or tokens > MOST_TOKENS:
+                    raise ImageError("the images up to this one are more than a request can have "
+                                     f"({MOST_BYTES >> 20} MB, or {MOST_TOKENS:,} tokens)")
             except ImageError as e:
                 raise ImageError(f"messages[{i}].content[{j}]: {e}") from None
             hsh = hashlib.blake2b(data, digest_size=16, key=hashlib.blake2b(vision.tag, digest_size=32).digest()).digest()

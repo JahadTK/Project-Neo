@@ -34,6 +34,8 @@ TOKEN = re.compile(r"""
     (?P<string>"(?:\\.|[^"\\\n])*"i?) | (?P<regex>/(?!/)(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\n\[])+/[imslux]*) |
     (?P<arrow>->) | (?P<dots>\.\.) | (?P<name>[!?]{0,2}_?[A-Za-z][A-Za-z0-9_]*) | (?P<num>[0-9]+) | (?P<op>[%:|()\[\]?*+~.,{}-])
     """, re.X)
+MAX_TEXT = 200_000  # characters of a definition
+GOES_ON = re.compile(r"\s*(?://[^\n]*\n\s*)*(\||)")
 ANY = re.compile(r"\[\\([sdw])\\([SDW])\]|\[\\([SDW])\\([sdw])\]")
 
 
@@ -100,6 +102,7 @@ class Lark:
 
     def scan(self, src):
         out, pos, line, depth = [], 0, 1, 0
+        end, more = 0, False  # up to where there are only empty lines and comments, and whether a | follows
         while pos < len(src):
             m = TOKEN.match(src, pos)
             if not m:
@@ -107,7 +110,10 @@ class Lark:
             k = m.lastgroup
             if k == "nl":
                 # an alternative may go on in the next line, and a group over several
-                if depth == 0 and not re.match(r"\s*(//[^\n]*\n\s*)*\|", src[m.end():]):
+                if m.end() > end:  # else inside the lines looked at before
+                    g = GOES_ON.match(src, m.end())
+                    end, more = g.start(1), bool(g.group(1))
+                if depth == 0 and not more:
                     out.append(("nl", "\n", line))
                 line += 1
             elif k not in ("space", "comment"):
@@ -319,6 +325,8 @@ def grammar(fmt, where, prefix):
     src = fmt.get("definition")
     if not isinstance(src, str) or not src.strip():
         raise SchemaError(f"{where}: definition must be the grammar's text")
+    if len(src) > MAX_TEXT:
+        raise SchemaError(f"{where}: a definition of {len(src)} characters is too long (at most {MAX_TEXT})")
     if fmt.get("syntax") == "regex":
         return f"( {Rx(src, where).compile()} )", []
     if fmt.get("syntax") != "lark":

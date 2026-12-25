@@ -10,6 +10,7 @@
 namespace neo {
 bool gemm_small_ok(const DW& W) {
     const int t = W.type;
+    if (t >= 200) return W.K == 256 && W.M % 256 == 0;  // two cards' halves (half.cuh)
     return (W.K == 2048 || W.K == 512) && W.M % 256 == 0 &&
            (t == T_I3L || t == T_I3L8 || t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ3_XXS ||
             t == T_2XXL || t == T_2XSL || t == T_2SL || t == T_3XXL);
@@ -28,6 +29,11 @@ void gemm_small_launch(const DW& W, const __half* xh, const float* xsinv, const 
         GS_CASE(T_2XSL);
         GS_CASE(T_2SL);
         GS_CASE(T_3XXL);
+        GS_CASE(T_I3L8 + T_HALF);
+        GS_CASE(T_2XXL + T_HALF);
+        GS_CASE(T_2XSL + T_HALF);
+        GS_CASE(T_2SL + T_HALF);
+        GS_CASE(T_3XXL + T_HALF);
         default: throw std::runtime_error("k_gemmS: unsupported type");
     }
 #undef GS_CASE

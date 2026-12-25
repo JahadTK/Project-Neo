@@ -4,6 +4,7 @@
 #
 # The engine is a stub that records what was asked of it, so this runs anywhere and in a second.
 import os
+import random
 import sys
 import threading
 import time
@@ -420,7 +421,7 @@ class Slots(unittest.TestCase):
         with p.turn("a", None, ["a"]) as a, p.turn("b", None, ["b"]) as b, p.turn("c", None, ["c"]) as c, p.turn("d", None, ["d"]) as d:
             self.assertNotEqual(a.gpu, b.gpu)
             self.assertEqual(len({(w.gpu, w.slot) for w in (a, b, c, d)}), 4)
-            self.assertEqual(p.stats()["cards"], [{"gpu": g, "busy": 2, "served": 2, "handovers_in": 0, "handovers_out": 0} for g in (0, 1)])
+            self.assertEqual(p.stats()["cards"], [{"gpu": g, "busy": 2, "served": 2, "handovers_in": 0, "handovers_out": 0, "experts": None} for g in (0, 1)])
 
     def test_a_conversation_comes_back_to_its_slot(self):
         p, _ = self.pool(cards=1)
@@ -486,6 +487,150 @@ class Slots(unittest.TestCase):
         self.assertEqual(es[1].parked, {"x", "y"})
         with self.assertRaises(ValueError):
             p.remove(p.workers[0])
+
+
+class Wake(unittest.TestCase):
+    """load_on_request: a request that finds no card has it loaded once, and all that come meanwhile wait for the same load."""
+
+    def many(self, p, n):
+        out = []
+
+        def ask():
+            try:
+                with p.turn("a", None) as w:
+                    out.append(w.gpu)
+            except serving.Stopping as e:
+                out.append((e.code, str(e)))
+        ts = [threading.Thread(target=ask) for _ in range(n)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(10)
+            self.assertFalse(t.is_alive())
+        return out
+
+    def test_one_load_for_all_round_after_round(self):
+        p, loads = pool.Pool([], "store"), []
+
+        def wake():
+            loads.append(1)
+            time.sleep(0.2)
+            p.add(pool.Worker(0, 7, StubEngine(0)))
+        p.wake = wake
+        for rnd in range(1, 4):
+            self.assertTrue(p.rouse())
+            self.assertEqual(self.many(p, 10), [7] * 10)
+            self.assertEqual(len(loads), rnd)
+            self.assertFalse(p.rouse())  # a card has it
+            p.last -= 100
+            self.assertEqual(p.retire_if_idle(50), [7])
+            p.remove(p.workers[0], last=True)
+
+    def test_a_failed_load_is_an_error_for_all_and_tried_once(self):
+        p, loads = pool.Pool([], "store"), []
+
+        def wake():
+            loads.append(1)
+            time.sleep(0.2)
+            return "no card is free"
+        p.wake = wake
+        p.rouse()
+        self.assertEqual(self.many(p, 5), [("model_not_loaded", "no card is free")] * 5)
+        self.assertEqual(len(loads), 1)
+        p.wake = lambda: 1 / 0
+        self.assertIn("division", self.many(p, 1)[0][1])
+
+    def test_a_request_as_the_card_goes_brings_it_back(self):
+        """It passed the first check while the card was there, and finds it leaving."""
+        w = pool.Worker(0, 0, StubEngine(0))
+        p = pool.Pool([w], "store")
+        p.last -= 100
+        p.retire_if_idle(50)
+
+        def wake():
+            while p.workers:
+                time.sleep(0.01)
+            p.add(pool.Worker(0, 1, StubEngine(1)))
+        p.wake = wake
+        threading.Timer(0.2, p.remove, args=(w,), kwargs={"last": True}).start()
+        self.assertEqual(self.many(p, 3), [1, 1, 1])
+
+    def test_off(self):
+        p = pool.Pool([], "store")
+        self.assertFalse(p.rouse())
+        self.assertEqual(self.many(p, 1)[0][0], "model_not_loaded")
+
+
+class Idle(unittest.TestCase):
+    """idle_unload: every card retires in one step, and only when no request came, waits or runs for the whole time."""
+
+    def pool(self, n=2):
+        p = pool.Pool([pool.Worker(i, i, StubEngine(i)) for i in range(n)], "store")
+        p.last -= 100
+        return p
+
+    def test_all_or_nothing(self):
+        p = self.pool()
+        self.assertEqual(p.retire_if_idle(200), [])
+        with p.turn("a", None):
+            p.last -= 100  # an answer longer than the limit
+            self.assertEqual(p.retire_if_idle(50), [])
+        self.assertEqual(p.retire_if_idle(50), [])  # it has just ended
+        p.last -= 100
+        p.workers[1].receiving = 1
+        self.assertEqual(p.retire_if_idle(50), [])
+        p.workers[1].receiving = 0
+        p.touch()  # a request has come in and is still being read
+        self.assertEqual(p.retire_if_idle(50), [])
+        p.last -= 100
+        self.assertEqual(p.retire_if_idle(50), [0, 1])
+        self.assertEqual(p.retire_if_idle(50), [])  # once
+
+    def test_a_request_after_that_gets_the_error_and_the_next_load_serves(self):
+        p = self.pool()
+        self.assertEqual(p.retire_if_idle(50), [0, 1])
+        t0 = time.time()
+        with self.assertRaises(serving.Stopping) as e:
+            p.turn("a", None).__enter__()
+        self.assertLess(time.time() - t0, 0.2)
+        self.assertEqual(e.exception.code, "model_not_loaded")
+        for w in list(p.workers):  # each goes as the last one: nothing is moved to a card that goes too
+            self.assertEqual(p.remove(w, last=True), (0, 0))
+        self.assertEqual((p.workers, p.waiting()), ([], 0))
+        p.add(pool.Worker(0, 0, StubEngine(0)))
+        self.assertFalse(p.asleep)
+        with p.turn("a", None) as w:
+            self.assertEqual(w.gpu, 0)
+
+    def test_race(self):
+        """Requests from many threads while it retires again and again: each is served or gets the error, none hangs."""
+        p, out, end = self.pool(3), [], time.time() + 3
+
+        def ask():
+            while time.time() < end:
+                try:
+                    with p.turn("a", None) as w:
+                        out.append(w.leaving)
+                except serving.Stopping as e:
+                    out.append(e.code)
+                time.sleep(random.uniform(0.001, 0.02))  # now and then all eight wait, on a fast computer too
+        ts = [threading.Thread(target=ask) for _ in range(8)]
+        for t in ts:
+            t.start()
+        n = 0
+        while time.time() < end:
+            if p.retire_if_idle(0.0005):
+                n += 1
+                gone = list(p.workers)
+                for w in gone:
+                    p.remove(w, last=True)
+                p.add(*[pool.Worker(i, i, StubEngine(i)) for i in range(3)])
+            time.sleep(0.0005)
+        for t in ts:
+            t.join(5)
+            self.assertFalse(t.is_alive())
+        self.assertGreater(n, 5)
+        self.assertEqual(set(out) - {False, "model_not_loaded"}, set())
 
 
 if __name__ == "__main__":

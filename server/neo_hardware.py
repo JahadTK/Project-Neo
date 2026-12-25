@@ -3,7 +3,8 @@
 
 It runs as root (neo-hardware.service, installed by  sudo ./neo hardware enable), applies the saved settings at boot when
 asked to, runs the fan curves and the cards' idle clocks, and takes the page's changes on 127.0.0.1:18089 only.
-Everything a request may change is checked against the fixed list in check(), so the port cannot write anything else.
+Everything a request may change is checked against the fixed list in check(), so the port cannot write anything else. It answers
+programs on this computer (Neo's server among them), never a web page: a browser says where a request comes from, and those are refused.
 
 - Processor: boost (intel_pstate no_turbo, or cpufreq/boost on AMD), frequency governor, package power limit (Intel RAPL PL1).
 - Cards (nvidia-smi): persistence mode, power limit per card, a clock cap (application clocks: on a P100 this fixes the
@@ -321,7 +322,8 @@ def check(new, hw):
         mode = f.get("mode", "bios")
         if mode not in ("bios", "fixed", "curve"):
             raise ValueError(f"fan {i}: the mode is bios, fixed or curve")
-        fan = {"name": str(f.get("name") or f"fan{i}")[:40], "mode": mode, "pct": max(0, min(100, int(f.get("pct", 60)))),
+        name = "".join(c for c in str(f.get("name") or "") if c.isprintable())[:40]  # it is written to the log
+        fan = {"name": name or f"fan{i}", "mode": mode, "pct": max(0, min(100, int(f.get("pct", 60)))),
                "sensor": f.get("sensor", "cpu"), "min_c": int(f.get("min_c", 30)), "max_c": int(f.get("max_c", 85)),
                "points": [max(0, min(100, int(p))) for p in (f.get("points") or [30, 40, 60, 85, 100])][:5]}
         if fan["sensor"] not in SENSORS:
@@ -505,9 +507,24 @@ class Service:
 SERVICE = None
 
 
+MAX_BODY = 1 << 20  # the settings are a few kilobytes
+
+
 class Handler(BaseHTTPRequestHandler):
+    timeout = 30
+
     def log_message(self, *a):
         pass
+
+    def _refused(self):
+        """True if the request comes from a web page, and has been refused. A browser adds an Origin to every post; a page that has
+        given its own name this computer's address is known by that name; and JSON is what a page cannot send without asking."""
+        host = (self.headers.get("Host") or "").rpartition(":")[0]
+        kind = (self.headers.get("Content-Type") or "").partition(";")[0].strip().lower()
+        if self.headers.get("Origin") is None and host in ("127.0.0.1", "localhost") and (self.command == "GET" or kind == "application/json"):
+            return False
+        self._send(403, {"error": "the helper takes requests from Neo's server only"})
+        return True
 
     def _send(self, status, obj):
         data = json.dumps(obj).encode()
@@ -518,16 +535,24 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
+        if self._refused():
+            return None
         if self.path == "/state":
             return self._send(200, SERVICE.state())
         self._send(404, {"error": "no route"})
 
     def do_POST(self):
-        n = int(self.headers.get("Content-Length") or 0)
+        if self._refused():
+            return None
+        n = self.headers.get("Content-Length") or "0"
+        if not (n.isascii() and n.isdigit()) or int(n) > MAX_BODY:
+            return self._send(413, {"error": "the settings are too long"})
         try:
-            body = json.loads(self.rfile.read(n) or b"{}")
-        except ValueError:
+            body = json.loads(self.rfile.read(int(n)) or b"{}")
+        except (ValueError, RecursionError):
             return self._send(400, {"error": "the body is not JSON"})
+        if not isinstance(body, dict):
+            return self._send(400, {"error": "the body is not an object"})
         try:
             if self.path == "/apply":       # now, not saved
                 done, errors = SERVICE.apply(check(body.get("settings"), SERVICE.hw), "apply")
@@ -541,6 +566,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(404, {"error": "no route"})
         except ValueError as e:
             return self._send(400, {"error": str(e)})
+        except (TypeError, AttributeError, OverflowError) as e:  # check(): a list where an object belongs, and the like
+            return self._send(400, {"error": f"the settings have a wrong shape: {e}"})
         self._send(200, {"done": done, "errors": errors, "state": SERVICE.state()})
 
 

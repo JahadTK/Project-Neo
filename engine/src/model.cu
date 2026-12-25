@@ -1,5 +1,8 @@
 // Project Neo: model loading and the forward pass (qwen4exp, as in llama.cpp src/models/qwen4exp.cpp, MIT).
+#include "pkfmt.h"
+#include "experts.h"
 #include "model.h"
+#include "duo.h"
 #include "ops.h"
 #include "matvec.h"
 #include "mem.h"
@@ -13,6 +16,8 @@
 #include <cstring>
 #include <atomic>
 #include <fstream>
+#include <map>
+#include <mutex>
 #include <thread>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -31,7 +36,8 @@ struct SeqState {
     float* ple_hist = nullptr;    // [9][8192]
     void* kcache = nullptr;       // [n_attn][max_ctx][n_kv] rows
     void* vcache = nullptr;
-    float *pk = nullptr, *ring = nullptr;  // the indexer's pooled keys; its open blocks
+    uint8_t* pk = nullptr;        // the indexer's pooled keys (pkfmt.h)
+    float* ring = nullptr;        // its open blocks
     // K/V streaming (kvs.h)
     struct Stream {
         bool on = false;
@@ -115,6 +121,20 @@ struct Model::Impl : SeqState, Workspace {
     Workspace other;
     bool two_ws = false, small = false;  // a small workspace exists; it is the one in use
     std::vector<Seg> segs;  // the conversations that share the step being run (empty: the one being served)
+    bool ring_all = false;  // K/V streaming with a ring of the whole context: system memory only for conversations set aside
+    // two cards: the recurrent state after each token of a short window; commit puts one in the place of ssm_state
+    float* ssm_alt[GdnKeep::N] = {};
+    int kept = 0;  // tokens of the last window whose states are there
+    // two cards, a window: the sum under way (duo.h). mail_on: the block now running ends in one that the next mixer completes
+    DuoMail mail;
+    bool mail_on = false, mail_armed = false;
+    void mail_arm(int T) {  // before the block's last kernel, which takes the mail if it makes all T rows
+        if (mail_on) mail_armed = true, neo::scratch().mail_rows = T, neo::scratch().mail = mail.mine, neo::scratch().mail_tag = mail.tag;
+    }
+    DuoHalf* half = nullptr;  // two cards: the prompt step being run is split by token
+    int res_cut = 0, res_T = 0;  // after such a step res has this card's rows only (before or from res_cut on), and the last row
+    bool mtp_split = false;      // the MTP catch-up being run is split the same way: rows [mtp_a, mtp_a + mtp_n)
+    int mtp_a = 0, mtp_n = 0;
     float* h_keep = nullptr;  // residual rows of a shared step: each conversation's MTP catch-up overwrites res
     SeqState& seq() { return *this; }
     Workspace& ws() { return *this; }
@@ -127,8 +147,12 @@ struct Model::Impl : SeqState, Workspace {
 
     size_t kv_row_bytes = 0;      // bytes of one (pos, kv head) row
     int kv_rows = 0;              // rows of a layer's K (or V) area: the context, or the ring when streaming
-    size_t kst = 0;               // floats between groups of 1,024 index keys (idx.cu)
+    size_t kst = 0;               // bytes between groups of 1,024 index keys (idx.cu)
     std::vector<int> recr_index;  // layer -> index among GDN layers
+    Experts ex;                   // expert streaming (experts.h); off when all experts are on the card
+    std::vector<size_t> ex_eb;    // bytes of one expert of each expert matrix
+    size_t ex_all = 0;            // bytes of all of them in the arena
+    std::string file;
     // image rows for the next forward call (see Model::set_embed_override): fp32 [n][n_embd], host
     const float* embd_override = nullptr;
     int embd_override_n = 0;
@@ -154,7 +178,7 @@ struct Model::Impl : SeqState, Workspace {
     // NEO_NGRAM=ssd: the n-gram table is not read into memory; its rows come from the disk, and the token embedding is an
     // anonymous copy that memory pressure cannot evict
     bool ngram_ssd = false;
-    std::vector<uint8_t> embd_copy;
+    std::shared_ptr<const std::vector<uint8_t>> embd_copy;  // the token embedding in memory while the n-gram table stays on the drive: one for all cards
     const uint8_t* embd = nullptr;
     int* d_tok = nullptr;
     float* d_p = nullptr;
@@ -250,8 +274,110 @@ void load_draft_set(I& im, size_t row, int n_vocab) {
 }  // namespace
 
 namespace {
-size_t page_bytes(int n_attn);  // of a conversation page, see pages.h
+size_t page_bytes(int n_attn, int blk);  // of a conversation page, see pages.h
+
+// A tensor that is loaded otherwise than the file has it: a part of it (two cards, duo.h), or Q8_0 widened to fp32
+struct Made {
+    GTensor src;       // as in the file
+    DuoSlice s;
+    size_t rb = 0;     // bytes from one row to the next on the card
+    bool f32 = false;
+    std::vector<uint8_t> bytes(const GTensor& t) const {  // t: as loaded
+        const size_t rs = row_bytes(src.type, src.ne[0]);
+        std::vector<std::pair<int64_t, int64_t>> all{{0, src.ne[1]}}, cols{{0, src.ne[0]}};
+        const auto& rows = s.dim == 1 ? s.r : all;
+        const auto& cs = s.dim == 0 ? s.r : cols;
+        const QInfo q = qinfo(src.type);
+        const bool wide = src.type == T_IQ1_S;  // cut and written as IQ1_M, the same values (qtypes.h)
+        const size_t qb = wide ? 56 : q.bytes;
+        size_t w = 0;
+        for (auto& c : cs) {
+            if (c.first % q.block || c.second % q.block) throw std::runtime_error("two cards: " + src.name + " cannot be cut there");
+            w += c.second / q.block * qb;
+        }
+        const size_t step = rb ? rb : w;
+        std::vector<uint8_t> o((size_t)t.ne[1] * t.ne[2] * step);
+        uint8_t* d = o.data();
+        for (int64_t e = 0; e < src.ne[2]; ++e)
+            for (auto& r : rows)
+                for (int64_t i = r.first; i < r.first + r.second; ++i, d += step) {
+                    const uint8_t* p = src.data + ((size_t)e * src.ne[1] + i) * rs;
+                    uint8_t* x = d;
+                    for (auto& c : cs) {
+                        const size_t n = c.second / q.block;
+                        if (wide) iq1s_to_m(p + c.first / q.block * q.bytes, x, n);
+                        else memcpy(x, p + c.first / q.block * q.bytes, n * q.bytes);
+                        x += n * qb;
+                    }
+                }
+        if (d != o.data() + o.size()) throw std::runtime_error("two cards: " + src.name + ": wrong size");
+        if (!f32) return o;
+        if (src.type != T_Q8_0) throw std::runtime_error(src.name + ": only Q8_0 is widened");
+        std::vector<uint8_t> f(o.size() / 34 * 32 * 4);
+        float* y = (float*)f.data();
+        for (size_t b = 0; b < o.size() / 34; ++b) {
+            uint16_t h;
+            memcpy(&h, o.data() + b * 34, 2);
+            const float sc = fp16_f32(h);
+            for (int i = 0; i < 32; ++i) y[b * 32 + i] = sc * (float)(int8_t)o[b * 34 + 2 + i];
+        }
+        return f;
+    }
+    static float fp16_f32(uint16_t h) {
+        const int e = h >> 10 & 31, m = h & 1023;
+        const float v = e == 0 ? ldexpf((float)m, -24) : e == 31 ? (m ? NAN : INFINITY) : ldexpf((float)(m + 1024), e - 25);
+        return h >> 15 ? -v : v;
+    }
+};
+
+// Two cards: what card `rank` holds. Halved: the inner width of the experts and the shared expert; the GDN's 16 key heads
+// with the two value heads of each; the attention's two K/V heads with the 8 query heads of each. hp becomes one card's share.
+void cut_model(GGUF& G, HParams& hp, int rank, std::map<std::string, Made>& made) {
+    const int64_t r = rank, FF = hp.n_ff / 2, FS = hp.n_ff_sh / 2, SD = hp.ssm_state, KH = hp.ssm_kh / 2, HD = hp.head_dim, NH = hp.n_head / 2;
+    if (hp.n_kv != 2 || hp.ssm_vh != 2 * hp.ssm_kh || hp.ssm_kh % 2 || FF % 256 || FS % 256) throw std::runtime_error("two cards: unexpected shape");
+    const int64_t k0 = r * KH, KA = hp.ssm_kh, VA = hp.ssm_vh;  // value head h reads key head h % KA
+    const DuoSlice heads{0, {{k0, KH}, {KA + k0, KH}}};
+    const DuoSlice conv{1, {{k0 * SD, KH * SD}, {(KA + k0) * SD, KH * SD}, {(2 * KA + k0) * SD, KH * SD}, {(3 * KA + k0) * SD, KH * SD}}};
+    DuoSlice qkvz = conv;
+    qkvz.r.push_back({(2 * KA + VA + k0) * SD, KH * SD});
+    qkvz.r.push_back({(2 * KA + VA + KA + k0) * SD, KH * SD});
+    const std::map<std::string, DuoSlice> what = {
+        {"ffn_gate_exps.weight", {1, {{r * FF, FF}}}},
+        {"ffn_up_exps.weight", {1, {{r * FF, FF}}}},
+        {"ffn_down_exps.weight", {0, {{r * FF, FF}}}},
+        {"ffn_gate_shexp.weight", {1, {{r * FS, FS}}}},
+        {"ffn_up_shexp.weight", {1, {{r * FS, FS}}}},
+        {"ffn_down_shexp.weight", {0, {{r * FS, FS}}}},
+        {"attn_qkv_gate.weight", qkvz},
+        {"ssm_conv1d.weight", conv},
+        {"ssm_beta_alpha.weight", {1, {{k0, KH}, {KA + k0, KH}, {VA + k0, KH}, {VA + KA + k0, KH}}}},
+        {"ssm_dt.bias", heads},
+        {"ssm_a", heads},
+        {"ssm_out.weight", {0, {{k0 * SD, KH * SD}, {(KA + k0) * SD, KH * SD}}}},
+        {"attn_q.weight", {1, {{r * NH * 2 * HD, NH * 2 * HD}}}},
+        {"attn_k.weight", {1, {{r * HD, HD}}}},
+        {"attn_v.weight", {1, {{r * HD, HD}}}},
+        {"attn_output.weight", {0, {{r * NH * HD, NH * HD}}}},
+    };
+    for (auto& kv : G.tensors) {
+        GTensor& t = kv.second;
+        const size_t d = kv.first.find('.', 4);
+        if (kv.first.rfind("blk.", 0) || d == std::string::npos) continue;
+        const auto it = what.find(kv.first.substr(d + 1));
+        if (it == what.end()) continue;
+        Made& m = made[kv.first];
+        m.src = t, m.s = it->second;
+        if (t.type == T_IQ1_S) t.type = T_IQ1_M;
+        int64_t n = 0;
+        for (auto& p : m.s.r) n += p.second;
+        t.ne[m.s.dim] = n;
+        size_t rb = row_bytes(t.type, t.ne[0]);
+        if (t.type != T_F32) m.rb = rb = t.ne[0] == 256 ? (rb + 15) / 16 * 16 : (rb + 3) / 4 * 4;  // the expert kernels read 4-byte words (16-byte: kq.cuh)
+        t.nbytes = (size_t)t.ne[1] * t.ne[2] * rb;
+    }
+    hp.n_ff = (int)FF, hp.n_ff_sh = (int)FS, hp.ssm_kh = (int)KH, hp.ssm_vh /= 2, hp.n_head = (int)NH, hp.n_kv = 1;
 }
+}  // namespace
 
 Model::Model(const std::string& path, const ModelOptions& o) : opt(o), im(new Impl) {
     const char* ng = getenv("NEO_NGRAM");
@@ -337,6 +463,40 @@ Model::Model(const std::string& path, const ModelOptions& o) : opt(o), im(new Im
 
     tok_embd = &G.need("token_embd.weight");
     ple_table = &G.need("per_layer_token_embd.weight");
+    // the n-gram table: BF16, or Q8_0 (about half the size, lossy). Its rows go to the card as they are in the file
+    if ((tok_embd->type != T_BF16 && tok_embd->type != T_IQ4_NL) || (ple_table->type != T_BF16 && ple_table->type != T_Q8_0 && ple_table->type != T_IQ4_NL) ||
+        ple_table->ne[0] != hp.ple_dim || hp.ple_dim % 32)
+        throw std::runtime_error(fmt("the token embedding must be BF16 or IQ4_NL and the n-gram table BF16, Q8_0 or IQ4_NL (here %s and %s)",
+                                     qinfo(tok_embd->type).name, qinfo(ple_table->type).name));
+    ple_rb = row_bytes(ple_table->type, hp.ple_dim);
+    tok_rb = row_bytes(tok_embd->type, hp.n_embd);
+    std::map<std::string, Made> made;  // tensors that do not go to the card as they are in the file
+    if (const char* d = getenv("NEO_DUO"); d && *d && opt.rank == 0 && opt.duo < 0) opt.duo = atoi(d);
+    const bool two = opt.duo >= 0 || opt.rank > 0;
+    if (two) {
+        if (opt.duo == opt.device) throw std::runtime_error("two cards as one: the second card is the first one");
+        if (!opt.link) opt.link = std::make_shared<DuoLink>();
+        cut_model(G, hp, opt.rank, made);
+    }
+    // the GDN gates' weights: the fused kernels read BF16 or fp32, and d q of Q8_0 is exact in fp32. Only for what no earlier version
+    // ran: every other file loads and computes as it always did
+    for (auto& kv : G.tensors) {
+        if (!two && tok_embd->type != T_IQ4_NL) break;
+        GTensor& t = kv.second;
+        if (t.type != T_Q8_0 || kv.first.find(".ssm_beta_alpha.") == std::string::npos) continue;
+        Made& m = made[kv.first];
+        if (!m.src.data) m.src = t;
+        m.f32 = true;
+        t.type = T_F32;
+        t.nbytes = t.nelem() * 4;
+    }
+    for (auto& kv : G.tensors) {  // IQ1_S is loaded as IQ1_M: the same values (qtypes.h)
+        GTensor& t = kv.second;
+        if (t.type != T_IQ1_S) continue;
+        t.iq1s = t.data;
+        t.type = T_IQ1_M;
+        t.nbytes = t.nbytes / 50 * 56;
+    }
     hp.n_vocab = (int)tok_embd->ne[1];
 
     // which tensors go to the GPU
@@ -356,12 +516,17 @@ Model::Model(const std::string& path, const ModelOptions& o) : opt(o), im(new Im
     // ple_conv1d (BF16 [4, 8192]) is stored as f32
     total += 4 * 8192 * 4;
     total += 256;  // slack: 16-byte matvec loads may read up to 12 bytes past the last row
+    im->file = path;
+    auto is_exps = [](const std::string& n) { return n.find("_exps.weight") != std::string::npos; };
+    for (auto* t : up)
+        if (is_exps(t->name)) im->ex_eb.push_back(t->nbytes / t->ne[2]), im->ex_all += t->nbytes + 256;
     im->arena_size = total;
     {
         int na = 0, nr = 0;
         for (int il = 0; il < n_all; ++il) (il < (int)hp.recurrent.size() && hp.recurrent[il] ? nr : na)++;
         load_draft_set(*im, output_rows_bytes(G), hp.n_vocab);
         reserve(total, na, nr);
+        if (two) opt.link->open(opt.max_batch);
     }
     std::map<std::string, const uint8_t*> dev;
     {
@@ -386,18 +551,35 @@ Model::Model(const std::string& path, const ModelOptions& o) : opt(o), im(new Im
             }
         };
         for (auto* t : up) {
+            if (im->ex.on && is_exps(t->name)) continue;  // below
             uint8_t* dst = im->arena + im->arena_used;
             if (t->name.find("ple_conv1d") != std::string::npos) {
                 // BF16 -> f32
                 std::vector<float> f(t->nelem());
                 const uint16_t* s = (const uint16_t*)t->data;
+                if (t->type != T_BF16 && t->type != T_F16) throw std::runtime_error("ple_conv1d: BF16 or F16 expected");
                 for (int64_t i = 0; i < t->nelem(); ++i) {
                     uint32_t u = ((uint32_t)s[i]) << 16;
                     memcpy(&f[i], &u, 4);
+                    if (t->type == T_F16) f[i] = Made::fp16_f32(s[i]);
                 }
                 CK(cudaStreamSynchronize(im->st));
                 CK(cudaMemcpy(dst, f.data(), f.size() * 4, cudaMemcpyHostToDevice));
                 im->arena_used += (f.size() * 4 + 255) / 256 * 256;
+            } else if (made.count(t->name)) {
+                const std::vector<uint8_t> b = made[t->name].bytes(*t);
+                if (b.size() != t->nbytes) throw std::runtime_error(t->name + ": unexpected size");
+                put(b.data(), b.size(), dst);
+                im->arena_used += (t->nbytes + 255) / 256 * 256;
+            } else if (t->iq1s) {
+                const size_t nb = t->nbytes / 56, CB = 1 << 18;
+                std::vector<uint8_t> m(std::min(nb, CB) * 56);
+                for (size_t o = 0; o < nb; o += CB) {
+                    const size_t c = std::min(CB, nb - o);
+                    iq1s_to_m(t->iq1s + o * 50, m.data(), c);
+                    put(m.data(), c * 56, dst + o * 56);  // put copies before it returns
+                }
+                im->arena_used += (t->nbytes + 255) / 256 * 256;
             } else {
                 put(t->data, t->nbytes, dst);
                 im->arena_used += (t->nbytes + 255) / 256 * 256;
@@ -410,9 +592,11 @@ Model::Model(const std::string& path, const ModelOptions& o) : opt(o), im(new Im
         cudaEventDestroy(ev[0]);
         cudaEventDestroy(ev[1]);
     }
+    std::map<std::string, uint32_t> ls_t;
+    if (im->ex.on) load_experts(up, dev, ls_t, n_all);
+    if (im->ex.on && two) throw std::runtime_error("two cards: the experts must fit");
     vram_weights = im->arena_used;
     // lane-sliced layouts (ls.cuh) for the dense matrices that only go through mm/matvec and the GEMM
-    std::map<std::string, uint32_t> ls_t;
     const bool ls_eh = env_int("NEO_LS_EH", 1) != 0;  // MTP input projection lane-sliced too
     if (env_int("NEO_LS", 1)) {
         const double t0 = now_s();
@@ -427,7 +611,7 @@ Model::Model(const std::string& path, const ModelOptions& o) : opt(o), im(new Im
             const bool cand = n == "output.weight" || ends(n, ".attn_qkv_gate.weight") || ends(n, ".ssm_out.weight") ||
                               ends(n, ".attn_q.weight") || ends(n, ".attn_output.weight") ||
                               (ls_eh && ends(n, ".nextn.eh_proj.weight"));
-            if (!cand || !ls_of(t.type) || t.ne[0] % 2048 || t.ne[2] != 1) continue;
+            if (!cand || !ls_of(t.type) || t.ne[0] % 2048 || t.ne[2] != 1 || t.nbytes != t.ne[1] * row_bytes(t.type, t.ne[0])) continue;
             ls_t[n] = ls_repack(t.type, (uint8_t*)kv.second, t.ne[0], t.ne[1], im->st);
             nb += t.nbytes;
         }
@@ -447,7 +631,10 @@ Model::Model(const std::string& path, const ModelOptions& o) : opt(o), im(new Im
             const std::string& n = kv.first;
             const GTensor& t = G.need(n);
             const bool cand = ends(n, "_down_inject.weight") || ends(n, ".hc_attn_up.weight") ||
-                              ends(n, ".hc_ffn_up.weight") || ends(n, "_shexp.weight");
+                              ends(n, ".hc_ffn_up.weight") || ends(n, "_shexp.weight") ||
+                              // files no earlier version ran: their large Q8_0 matrices too
+                              ((two || tok_embd->type == T_IQ4_NL) && t.ne[0] == 2048 &&
+                               (ends(n, ".attn_qkv_gate.weight") || ends(n, ".ssm_out.weight") || ends(n, ".attn_q.weight") || ends(n, ".attn_k.weight") || ends(n, ".attn_v.weight") || ends(n, ".attn_output.weight")));
             if (!cand || t.type != T_Q8_0 || t.ne[0] % 256 || t.ne[2] != 1) continue;
             ls_t[n] = ls_repack(t.type, (uint8_t*)kv.second, t.ne[0], t.ne[1], im->st);
             nb += t.nbytes;
@@ -465,6 +652,7 @@ Model::Model(const std::string& path, const ModelOptions& o) : opt(o), im(new Im
         };
         for (auto& kv : dev) {
             const std::string& n = kv.first;
+            if (im->ex.on && is_exps(n)) continue;
             const GTensor& t = G.need(n);
             const bool gu = ends(n, "ffn_gate_exps.weight") || ends(n, "ffn_up_exps.weight");
             // down (K = 512) too since round 4 (k_xe_dn); NEO_I3L_DOWN=0 keeps down in IQ3_S
@@ -487,6 +675,17 @@ Model::Model(const std::string& path, const ModelOptions& o) : opt(o), im(new Im
         fprintf(stderr, "neo: %zu IQ3_S expert matrices (%.2f GB) in I3L, every row checked (%.1f s)\n", nm, nb / 1e9,
                 now_s() - t0);
     }
+    // the "down" halves of two cards in IQ2 / IQ3 (half.cuh)
+    if (two && gemm_takes_halves() && !env_int("NEO_MOE_GROUPED", 0)) {
+        const double t0 = now_s();
+        size_t nb = 0, nm = 0;
+        for (auto& kv : dev) {
+            const GTensor& t = G.need(kv.first);
+            if (t.ne[0] != 256 || kv.first.find("ffn_down_exps.weight") == std::string::npos) continue;
+            if (const uint32_t lt = half_repack(t.type, (uint8_t*)kv.second, t.nbytes / (size_t)(t.ne[1] * t.ne[2]), t.ne[1] * t.ne[2], im->st)) ls_t[kv.first] = lt, nb += t.nbytes, ++nm;
+        }
+        if (nm) fprintf(stderr, "neo: %zu halved IQ2 / IQ3 expert matrices (%.2f GB) in slices, every row checked (%.1f s)\n", nm, nb / 1e9, now_s() - t0);
+    }
     // D2L (d2l.cuh): the IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS expert matrices lane-sliced (gate and up share a type)
     if (env_int("NEO_D2L", 1) && !env_int("NEO_MOE_GROUPED", 0)) {
         const double t0 = now_s();
@@ -495,7 +694,7 @@ Model::Model(const std::string& path, const ModelOptions& o) : opt(o), im(new Im
             const std::string& n = kv.first;
             const GTensor& t = G.need(n);
             const size_t p = n.find("ffn_");
-            if (p == std::string::npos || !d2l_of(t.type)) continue;
+            if (p == std::string::npos || !d2l_of(t.type) || (im->ex.on && is_exps(n))) continue;
             const std::string s = n.substr(p);
             const bool gu = s == "ffn_gate_exps.weight" || s == "ffn_up_exps.weight";
             if (!(gu && t.ne[0] == 2048) && !(s == "ffn_down_exps.weight" && t.ne[0] == 512)) continue;
@@ -510,6 +709,8 @@ Model::Model(const std::string& path, const ModelOptions& o) : opt(o), im(new Im
         DW w = to_dw(G.need(n), dev.at(n));
         const auto it = ls_t.find(n);
         if (it != ls_t.end()) w.type = it->second;
+        const auto mt = made.find(n);
+        if (mt != made.end() && mt->second.rb && !mt->second.f32) w.row_bytes = mt->second.rb;
         return w;
     };
     auto F = [&](const std::string& n) { G.need(n); return (const float*)dev.at(n); };
@@ -518,7 +719,7 @@ Model::Model(const std::string& path, const ModelOptions& o) : opt(o), im(new Im
         const double t0 = now_s();
         for (auto& kv : dev) {
             const GTensor& t = G.need(kv.first);
-            if (t.type == T_F32 || t.type == T_F16 || t.type == T_BF16) continue;
+            if (t.type == T_F32 || t.type == T_F16 || t.type == T_BF16 || (im->ex.on && is_exps(kv.first))) continue;
             gemm_h2_check(W(kv.first), kv.first.c_str());
         }
         CK(cudaDeviceSynchronize());
@@ -534,6 +735,7 @@ Model::Model(const std::string& path, const ModelOptions& o) : opt(o), im(new Im
     im->recr_index.assign(n_all, -1);
     for (int il = 0; il < n_all; ++il) {
         Layer& L = layers[il];
+        L.index = il;
         auto p = [&](const char* s) { return fmt("blk.%d.%s", il, s); };
         L.recr = il < (int)hp.recurrent.size() ? hp.recurrent[il] : false;
         L.ple = il == hp.ple_layer;
@@ -596,30 +798,46 @@ Model::Model(const std::string& path, const ModelOptions& o) : opt(o), im(new Im
     if (opt.store) {
         store = opt.store;
         // the same sizes store_sizes() reports, so the pool's store and this model cannot disagree
-        const StoreSizes want{page_bytes(n_attn), state_bytes(), n_attn};
-        if (store->slab_bytes(SlabStore::PAGE) < want.page || store->slab_bytes(SlabStore::SNAP) < want.snap)
+        const StoreSizes want{(two ? 2 : 1) * page_bytes(n_attn, kvs_block(hp.n_kv)), state_bytes(), n_attn};
+        if (opt.rank) {
+        } else if (store->slab_bytes(SlabStore::PAGE) < want.page || store->slab_bytes(SlabStore::SNAP) < want.snap)
             throw std::runtime_error(fmt("the shared conversation store is too small for this model: pages %.1f MiB (need %.1f), snapshots %.1f MiB "
                                          "(need %.1f)", store->slab_bytes(SlabStore::PAGE) / 1048576.0, want.page / 1048576.0,
                                          store->slab_bytes(SlabStore::SNAP) / 1048576.0, want.snap / 1048576.0));
     } else {
-        store.reset(make_local_store(page_bytes(n_attn), state_bytes(), (size_t)-1));
+        store.reset(make_local_store((two ? 2 : 1) * page_bytes(n_attn, kvs_block(hp.n_kv)), state_bytes(), (size_t)-1));
     }
+    pstore = store;
+    if (two) pstore = duo_pages = std::make_shared<DuoStore>(store, opt.link->talk, opt.rank, page_bytes(n_attn, kvs_block(hp.n_kv)));
     // loading is done with the lent buffers: clear them
     gpu_lend_end();
     for (auto& bl : im->blocks) CK(cudaMemset(bl.first, 0, bl.second));
+    if (im->ex.on) { CK(cudaDeviceSynchronize()); ex_reset(im->ex, im->st); }  // the clearing is on another stream
     im->use_graphs = env_int("NEO_GRAPHS", 0) != 0 && !im->ks.on;  // off by default since 2026-12-09: plain launches measured faster (fresh +3.6%, edits +2%)
     im->prof = env_int("NEO_PROF", 0) != 0;
     im->prof_T = env_int("NEO_PROF_T", 1);
     im->embd = tok_embd->data;
     if (im->ngram_ssd) {
-        im->embd_copy.assign(tok_embd->data, tok_embd->data + tok_embd->nbytes);
-        im->embd = im->embd_copy.data();
+        bool made = false;
+        {
+            static std::mutex mu;
+            static std::map<std::string, std::weak_ptr<const std::vector<uint8_t>>> have;  // by file; it goes with the last card that uses it
+            std::lock_guard<std::mutex> l(mu);
+            auto& w = have[path];
+            im->embd_copy = w.lock();
+            if (!im->embd_copy) {
+                im->embd_copy = std::make_shared<const std::vector<uint8_t>>(tok_embd->data, tok_embd->data + tok_embd->nbytes);
+                w = im->embd_copy;
+                made = true;
+            }
+        }
+        im->embd = im->embd_copy->data();
         const uintptr_t a0 = (uintptr_t)tok_embd->data & ~(uintptr_t)4095, e0 = (uintptr_t)tok_embd->data + tok_embd->nbytes;
         madvise((void*)a0, e0 - a0, MADV_DONTNEED);
         const uintptr_t t = (uintptr_t)ple_table->data & ~(uintptr_t)4095;
         madvise((void*)t, ple_table->nbytes + ((uintptr_t)ple_table->data - t), MADV_RANDOM);  // no read-around: one page per row
-        fprintf(stderr, "neo: n-gram table stays on disk (NEO_NGRAM=ssd), token embedding copied to RAM (%.1f GB)\n", tok_embd->nbytes / 1e9);
-    } else if (env_int("NEO_NGRAM_WARM", 1)) {
+        fprintf(stderr, "neo: n-gram table stays on disk (NEO_NGRAM=ssd), token embedding %s (%.1f GB)\n", made ? "copied to RAM" : "shared with the other cards", tok_embd->nbytes / 1e9);
+    } else if (opt.rank == 0 && env_int("NEO_NGRAM_WARM", 1)) {
         // page the n-gram table (and the token embedding) into the page cache in the background, so the first
         // requests after another program evicted it do not read rows from the disk one by one
         const uint8_t* p0 = ple_table->data;
@@ -664,6 +882,15 @@ Model::Model(const std::string& path, const ModelOptions& o) : opt(o), im(new Im
     const double kvb = 2.0 * n_attn * im->kv_rows * hp.n_kv * im->kv_row_bytes;
     fprintf(stderr, "neo: loaded in %.1f s: weights %.2f GB in VRAM, K/V %.2f GB (%s, %d ctx), batch %d, free %.0f MiB\n",
             now_s() - t0, vram_weights / 1e9, kvb / 1e9, opt.kv_int8 ? "int8" : "f16", opt.max_ctx, opt.max_batch, fr / 1048576.0);
+    if (opt.duo >= 0) {  // the same for the second card, on its own thread
+        ModelOptions o2 = opt;
+        o2.device = opt.duo, o2.duo = -1, o2.rank = 1, o2.store = store;
+        fprintf(stderr, "neo: two cards as one: the second half goes to card %d%c", opt.duo, 10);
+        peer.reset(new DuoPeer([path, o2] { return std::unique_ptr<Model>(new Model(path, o2)); }));
+        peer->lead = this;
+        peer->talk = opt.link->talk;
+        set_current_scratch(&scratch);
+    }
 }
 
 namespace {
@@ -673,18 +900,20 @@ int kv_ring(int batch) {
     const int r = env_int("NEO_KV_RING", 0);
     return r > 0 ? std::max(least, r / 4 * 4) : least;
 }
-constexpr size_t PK_GROUP = (size_t)1024 * 128 * 4;  // bytes of the index keys of 4,096 tokens of one layer
+size_t pk_group() { return pk_group_bytes(pk_bits()); }  // bytes of the index keys of 4,096 tokens of one layer
+// a layer's keys without streaming: whole groups with 8 bits (their scales come last)
+size_t pk_layer(int ctx) { return pk_bits() == 8 ? (size_t)(ctx / 4 / 1024 + 1) * pk_group() : (size_t)(ctx / 4 + 1) * pk_key_bytes(pk_bits()); }
 // VRAM for the index keys of n tokens, all layers
-size_t pool_keys(int n_attn, int n) { return (size_t)((n / 4) / 1024 + 1) * n_attn * PK_GROUP; }
+size_t pool_keys(int n_attn, int n) { return (size_t)((n / 4) / 1024 + 1) * n_attn * pk_group(); }
 // cache slots per layer next to the keys of n tokens
-int pool_slots(size_t pool, int n_attn, int n) {
+int pool_slots(size_t pool, int n_attn, int n, int blk) {  // blk: bytes of a block's K and V (kvs_block)
     const size_t k = pool_keys(n_attn, n);
-    return k >= pool ? 0 : (int)((pool - k) / ((size_t)n_attn * KVS_BLOCK));
+    return k >= pool ? 0 : (int)((pool - k) / ((size_t)n_attn * blk));
 }
 // tokens of K/V per layer in VRAM at position n
-int kv_window_at(size_t pool, int n_attn, int ring, int ctx, int n) { return std::min(ctx, ring + 4 * std::min(ctx / 4 + 1, pool_slots(pool, n_attn, n))); }
-size_t page_keys_at(int n_attn) { return (size_t)PAGE_BLOCKS * n_attn * KVS_BLOCK; }  // offset of the index keys in a page
-size_t page_bytes(int n_attn) { return page_keys_at(n_attn) + (size_t)n_attn * PAGE_BLOCKS * 512; }
+int kv_window_at(size_t pool, int n_attn, int ring, int ctx, int n, int blk) { return std::min(ctx, ring + 4 * std::min(ctx / 4 + 1, pool_slots(pool, n_attn, n, blk))); }
+size_t page_keys_at(int n_attn, int blk) { return (size_t)PAGE_BLOCKS * n_attn * blk; }  // offset of the index keys in a page
+size_t page_bytes(int n_attn, int blk) { return page_keys_at(n_attn, blk) + (size_t)n_attn * pk_group(); }  // a card's part of a page
 constexpr int KV_MIN_SLOTS = 512;  // per layer, with the context full
 constexpr int KV_FLUSH = 1024;  // tokens written out at once
 
@@ -701,9 +930,11 @@ size_t Model::alloc_buffers(int n_attn, int n_recr, int ctx, int batch, size_t p
         if (!dry) use_seq(q);
         im->conv_state = im->fbuf((size_t)n_recr * 3 * C);
         im->ssm_state = im->fbuf((size_t)n_recr * hp.ssm_vh * hp.ssm_state * hp.ssm_state);
+        if ((opt.duo >= 0 || opt.rank > 0) && opt.slots <= 1 && !im->ssm_alt[0])  // several slots: a step may be shared, and is replayed
+            for (auto& p : im->ssm_alt) p = im->fbuf((size_t)n_recr * hp.ssm_vh * hp.ssm_state * hp.ssm_state);
         im->ple_hist = im->fbuf((size_t)(hp.ple_kernel - 1) * hp.ple_ngram * hp.hc * hp.n_embd);
         im->kv_row_bytes = opt.kv_int8 ? (size_t)(hp.head_dim / 32) * 34 : (size_t)hp.head_dim * 2;
-        im->kv_rows = pool > 0 ? kv_ring(batch) : ctx;
+        im->kv_rows = pool > 0 ? (im->ring_all ? (ctx + 3) / 4 * 4 : kv_ring(batch)) : ctx;
         const size_t kv_bytes = (size_t)n_attn * im->kv_rows * hp.n_kv * im->kv_row_bytes;
         im->kcache = im->dalloc(2 * kv_bytes, "K/V cache");
         im->vcache = (uint8_t*)im->kcache + kv_bytes;
@@ -713,10 +944,10 @@ size_t Model::alloc_buffers(int n_attn, int n_recr, int ctx, int batch, size_t p
             K.blocks = ctx / 4 + 1;
             K.n_attn = n_attn;
             K.pool_bytes = pool;
-            K.slots = std::min(K.blocks, pool_slots(pool, n_attn, 0));
+            K.slots = std::min(K.blocks, pool_slots(pool, n_attn, 0, kvs_block(hp.n_kv)));
             K.pool = (uint8_t*)im->dalloc(pool, "index keys and K/V blocks");
-            im->pk = (float*)K.pool;
-            im->kst = n_attn * (PK_GROUP / 4);
+            im->pk = K.pool;
+            im->kst = n_attn * pk_group();
             auto ib = [&](size_t n) { return (int*)im->dalloc(n * 4, "K/V streaming tables"); };
             K.slot_of = ib((size_t)n_attn * K.blocks);
             K.blk_of = ib((size_t)n_attn * K.slots);
@@ -729,8 +960,8 @@ size_t Model::alloc_buffers(int n_attn, int n_recr, int ctx, int batch, size_t p
             K.cnt = (long long*)ib(8);
             K.d_pt = (uint8_t**)ib(2 * (size_t)(ctx / PAGE_TOKENS + 2));
         } else {
-            im->pk = im->fbuf((size_t)n_attn * (ctx / 4 + 1) * hp.idx_dim);
-            im->kst = PK_GROUP / 4;
+            im->pk = (uint8_t*)im->fbuf((size_t)n_attn * pk_layer(ctx) / 4);
+            im->kst = pk_group();
         }
         im->ring = im->fbuf((size_t)n_attn * 8 * hp.idx_dim);
         im->d_pos_all = (int*)im->dalloc(4 * (size_t)opt.max_ctx * sizeof(int));
@@ -752,7 +983,9 @@ size_t Model::alloc_buffers(int n_attn, int n_recr, int ctx, int batch, size_t p
     // (attention only) are done before that layer's output is written
     im->blk_out = im->fbuf((size_t)T * std::max(E, hp.idx_topk + hp.kpool - 1));
     // qkvz, conv_out, gdn_o, gdn_n in one region of T*28672 floats, shared with the PLE buffers
-    im->qkvz = im->fbuf((size_t)T * (C + hp.ssm_vh * hp.ssm_state + C + 2 * hp.ssm_vh * hp.ssm_state));
+    const bool two = opt.duo >= 0 || opt.rank > 0;
+    const size_t gdn_region = (size_t)T * (two ? 28672 : C + hp.ssm_vh * hp.ssm_state + C + 2 * hp.ssm_vh * hp.ssm_state);
+    im->qkvz = im->fbuf(gdn_region);
     im->ba = im->fbuf((size_t)T * 2 * hp.ssm_vh);
     im->conv_out = im->qkvz + (size_t)T * (C + hp.ssm_vh * hp.ssm_state);
     im->beta = im->fbuf((size_t)T * hp.ssm_vh);
@@ -760,7 +993,7 @@ size_t Model::alloc_buffers(int n_attn, int n_recr, int ctx, int batch, size_t p
     im->gdn_o = im->conv_out + (size_t)T * C;
     im->gdn_n = im->gdn_o + (size_t)T * hp.ssm_vh * hp.ssm_state;
     // qf, qatt, att_o in one region of T*16384 floats, shared with yp and the MTP input eh_in
-    im->qf = im->fbuf((size_t)T * (hp.n_head * 2 * hp.head_dim + 2 * hp.n_head * hp.head_dim));
+    im->qf = im->fbuf((size_t)T * (two ? 16384 : hp.n_head * 2 * hp.head_dim + 2 * hp.n_head * hp.head_dim));
     im->kk = im->xn;  // K and V rows on their way into the cache; xn is free until the partial sums below
     im->vv = im->kk + (size_t)T * hp.n_kv * hp.head_dim;
     im->qatt = im->qf + (size_t)T * hp.n_head * 2 * hp.head_dim;
@@ -781,6 +1014,14 @@ size_t Model::alloc_buffers(int n_attn, int n_recr, int ctx, int batch, size_t p
     im->ntiles = (int*)im->dalloc(2 * sizeof(int));  // two lists with NEO_ETINY
     im->xrow_tok = (int*)im->dalloc((size_t)T * hp.n_used * sizeof(int));
     im->tiles = (GTile*)im->dalloc(((size_t)moe_max_tiles(T, hp.n_used, hp.n_expert, 16) + hp.n_expert) * sizeof(GTile));
+    if (opt.expert_slots > 0) {  // expert streaming only
+        Experts& X = im->ex;
+        const int nl = (int)im->ex_eb.size() / 3, mt = moe_max_tiles(T, hp.n_used, hp.n_expert, 16) + hp.n_expert;
+        auto ib = [&](size_t n) { return (int*)im->dalloc(n * 4, "expert tables"); };
+        X.slot_of = ib((size_t)nl * EX_N), X.exp_of = ib((size_t)nl * EX_N), X.used = (long long*)ib((size_t)nl * EX_N * 2);
+        X.plan = ib(2 * EX_N + 4), X.res = X.plan, X.fetch = X.plan ? X.plan + 4 : nullptr, X.ids = ib(128), X.cls = ib(2 * EX_N), X.cnt = (long long*)ib(32);
+        for (int k = 0; k < 3; ++k) X.tiles[k] = (GTile*)ib((size_t)mt * 3), X.nt[k] = ib(2);
+    }
     im->yp = im->qf;  // expert pair outputs alias the attention buffers (attention is done before the FFN)
     im->ew = im->fbuf((size_t)T * hp.n_used);
     im->moe = im->blk_out;
@@ -791,7 +1032,7 @@ size_t Model::alloc_buffers(int n_attn, int n_recr, int ctx, int batch, size_t p
     // the PLE step at a layer's start: the hc gate (hc_pre, T > 8), the indexer scores (attention layers) and the
     // expert buffers eg / eu / eh (FFN). Lets batch 2048 fit in about the memory batch 1024 needed.
     {
-        const size_t region = (size_t)T * (C + hp.ssm_vh * hp.ssm_state + C + 2 * hp.ssm_vh * hp.ssm_state);
+        const size_t region = gdn_region;
         const size_t ex = (size_t)T * hp.n_used * hp.n_ff;
         static const int alias = env_int("NEO_SCRATCH_ALIAS", 1);
         im->iscore_cap = std::max(region, (size_t)(ctx / 4 + 1) * 32);  // idx_select scores in as many groups as fit
@@ -871,32 +1112,52 @@ size_t Model::alloc_buffers(int n_attn, int n_recr, int ctx, int batch, size_t p
 // scratch that does not fit in the lent buffers.
 void Model::reserve(size_t weights, int n_attn, int n_recr) {
     const bool autob = opt.max_batch == 0;
-    if (opt.max_batch < 0 || opt.max_batch > 4096) throw std::runtime_error(fmt("batch %d: must be 1 to 4096", opt.max_batch));
+    if (const int most = opt.link ? 8192 : 4096; opt.max_batch < 0 || opt.max_batch > most) throw std::runtime_error(fmt("batch %d: must be 1 to %d", opt.max_batch, most));
     if (opt.max_ctx < 64) throw std::runtime_error(fmt("context %d: must be at least 64 tokens", opt.max_ctx));
     size_t fr, tot;
+    scratch.pair = opt.link != nullptr;
+    scratch.exact = (opt.link || tok_embd->type == T_IQ4_NL) && opt.slots > 1;  // UD-Q4_K_XL, whose kernels differ by the width of a window
     gpu_mem_info(&fr, &tot);
+    if (opt.duo >= 0) {  // two cards as one: both halves get the same layout, also when something else has a little of one card
+        size_t f2, t2;
+        CK(cudaSetDevice(opt.duo));
+        gpu_mem_info(&f2, &t2);
+        CK(cudaSetDevice(opt.device));
+        opt.link->free = fr = std::min(fr, f2);
+    } else if (opt.link) fr = opt.link->free;
     // left to the driver: kernel stacks, pooling of small allocations (measured: 2-6 MiB)
     const size_t margin = (size_t)env_int("NEO_VRAM_MARGIN", 24) << 20;
-    size_t smargin = std::max(margin, (size_t)env_int("NEO_KV_MARGIN", 150) << 20);  // streaming takes all but this
+    size_t smargin = std::max(margin, (size_t)env_int("NEO_KV_MARGIN", opt.link ? 120 : 150) << 20);  // streaming takes all but this
     const double MB = 1048576.0;
+    const int BLK = kvs_block(hp.n_kv);
+    const size_t page_all = opt.rank ? 0 : (opt.link ? 2 : 1) * page_bytes(n_attn, BLK);  // of both cards, where there are two
     const int NS = std::max(1, opt.slots);
+    // expert streaming: the weights with only so many experts of each layer on the card
+    const size_t weights_all = weights;
+    auto with_slots = [&](int S) {
+        size_t w = weights_all - im->ex_all;
+        for (size_t eb : im->ex_eb) w += (S * eb + 255) / 256 * 256;
+        return w;
+    };
+    opt.expert_slots = std::min(env_int("NEO_EXPERT_SLOTS", 0), EX_N);  // test: so many, also where all would fit
+    if (opt.expert_slots > 0) opt.expert_slots = std::max(opt.expert_slots, EX_MIN), weights = with_slots(opt.expert_slots);
     auto kvb = [&](int rows) { return (size_t)2 * n_attn * rows * hp.n_kv * im->kv_row_bytes; };
     im->kv_row_bytes = opt.kv_int8 ? (size_t)(hp.head_dim / 32) * 34 : (size_t)hp.head_dim * 2;
     auto need = [&](int ctx, int b, size_t pool = 0) {
         // streaming: the driver's page tables for the mapped system memory come on top (14 MiB for 9.4 GB)
-        const size_t maps = pool ? (size_t)NS * n_attn * (ctx / 4 + 1) * KVS_BLOCK / 512 : 0;
-        return gpu_round(weights) + alloc_buffers(n_attn, n_recr, ctx, b, pool, true) + (pool ? smargin : margin) + maps;
+        const size_t maps = pool ? (size_t)NS * n_attn * (ctx / 4 + 1) * BLK / 512 : 0;
+        return gpu_round(weights) + alloc_buffers(n_attn, n_recr, ctx, b, pool, true) + (pool ? smargin : margin) + maps + (opt.link ? DuoLink::bytes(b) : 0);
     };
     const int mode = NS > 1 && opt.kv_int8 ? 1 : opt.kv_int8 ? (getenv("NEO_KV_STREAM") ? env_int("NEO_KV_STREAM", -1) : opt.kv_stream) : 0;
     const int want = env_int("NEO_KV_WINDOW", opt.kv_window);
     const bool explicit_stream = mode == 1 || want > 0 || NS > 1;  // several slots: parking needs streaming
     const size_t GR = (size_t)2 << 20;
-    auto least = [&](int ctx) { return gpu_round(pool_keys(n_attn, ctx) + (size_t)n_attn * KVS_BLOCK * std::min(KV_MIN_SLOTS, ctx / 4 + 1)); };
+    auto least = [&](int ctx) { return gpu_round(pool_keys(n_attn, ctx) + (size_t)n_attn * BLK * std::min(KV_MIN_SLOTS, ctx / 4 + 1)); };
     // the pool that fits at batch b, no larger than everything would need; 0: too small to stream
     auto pool_for = [&](int ctx, int b) -> size_t {
-        const size_t all = gpu_round(pool_keys(n_attn, ctx) + (size_t)n_attn * KVS_BLOCK * (ctx / 4 + 1));
+        const size_t all = gpu_round(pool_keys(n_attn, ctx) + (size_t)n_attn * BLK * (ctx / 4 + 1));
         if (want > 0) {  // the window with the context full
-            const size_t p = std::min(all, pool_keys(n_attn, ctx) + (size_t)n_attn * KVS_BLOCK * std::max(64, (want - kv_ring(b)) / 4));
+            const size_t p = std::min(all, pool_keys(n_attn, ctx) + (size_t)n_attn * BLK * std::max(64, (want - kv_ring(b)) / 4));
             return need(ctx, b, p) <= fr ? p : 0;
         }
         size_t lo = least(ctx) / GR - 1, hi = all / GR + 1;
@@ -907,10 +1168,22 @@ void Model::reserve(size_t weights, int n_attn, int n_recr) {
         }
         return lo * GR;
     };
-    std::vector<int> cand = autob ? std::vector<int>{2048, 1024, 512} : std::vector<int>{opt.max_batch};
+    std::vector<int> cand = !autob ? std::vector<int>{opt.max_batch} : opt.link ? std::vector<int>{6144, 4096, 3072, 2048, 1024, 512} : std::vector<int>{2048, 1024, 512};
     int pick = 0;
     size_t pool = 0;
-    if (!explicit_stream)
+    // two cards: a ring of the whole context where it fits. Then nothing is read from system memory while a conversation runs, and it
+    // can still be set aside
+    if (opt.link && explicit_stream && want <= 0 && env_int("NEO_KV_ALL", 1)) {
+        im->ring_all = true;
+        for (int b : cand)
+            if (b >= 2048 || !autob)
+                if (const size_t p = least(opt.max_ctx) + GR; need(opt.max_ctx, b, p) <= fr) {
+                    pick = b, pool = p;
+                    break;
+                }
+        im->ring_all = pick > 0;
+    }
+    if (!pick && !explicit_stream)
         for (int b : cand) {
             if (need(opt.max_ctx, b) <= fr) {
                 pick = b;
@@ -931,6 +1204,56 @@ void Model::reserve(size_t weights, int n_attn, int n_recr) {
         smargin = std::max(margin, (size_t)120 << 20);
         pick = stream();
         if (!pick) smargin = full;
+    }
+    // A 12 GB card: as many experts of each layer as fit beside the rest, with room for the newest text of each conversation (what is
+    // older is read from system memory). On its own on a 16 GB card only for a model that is larger than the card (UD-Q4_K_XL): with the
+    // others a context that does not fit is refused, as it always was
+    const int ex_env = env_int("NEO_EXPERTS", -1);
+    if (!pick && !opt.expert_slots && !im->ex_eb.empty() && (ex_env > 0 || (ex_env < 0 && (tot < ((size_t)14 << 30) || weights_all > tot)))) {
+        const int win = env_int("NEO_EXPERT_WINDOW", EX_WINDOW[std::min(NS, 4) - 1]);
+        auto slots_at = [&](int ctx, int b, size_t* p) {
+            const size_t keys = pool_keys(n_attn, ctx), full = gpu_round(keys + (size_t)n_attn * BLK * (ctx / 4 + 1));
+            *p = mode == 0 ? 0 : std::min(full, std::max(least(ctx) + GR, gpu_round(keys + (size_t)n_attn * BLK * (win / 4))));
+            int lo = 0, hi = EX_N;  // the most slots
+            while (hi - lo > 1) {
+                const int mid = (lo + hi) / 2;
+                weights = with_slots(mid);
+                (need(ctx, b, *p) <= fr ? lo : hi) = mid;
+            }
+            return lo;
+        };
+        // the larger prompt step reads faster, unless it leaves so few experts that writing suffers
+        for (int least_slots : {EX_GOOD, EX_MIN})
+            for (int b : cand) {
+                if (pick) break;
+                size_t p = 0;
+                const int s = slots_at(opt.max_ctx, b, &p);
+                if (s < least_slots) continue;
+                pick = b, pool = p, opt.expert_slots = s;
+            }
+        weights = with_slots(opt.expert_slots);
+        if (!pick) {
+            int lo = 0, hi = opt.max_ctx / 1024 + 1;
+            size_t p = 0;
+            while (hi - lo > 1) {
+                const int mid = (lo + hi) / 2;
+                (slots_at(mid * 1024, cand.back(), &p) >= EX_MIN ? lo : hi) = mid;
+            }
+            throw OutOfVram(fmt("%d conversation%s at once with a context of %d tokens each do not fit on this card (%.0f MiB free), even with experts "
+                                "streamed. %d at once fit with a context of up to %d tokens", NS, NS > 1 ? "s" : "", opt.max_ctx, fr / MB, NS, lo * 1024));
+        }
+    }
+    if (opt.expert_slots > 0 && pick) {
+        const double gb = im->ex_all / 1e9;
+        const size_t avail = mem_available(), want = im->ex_all + ((size_t)2 << 30);
+        if (avail && avail < want && !host_experts_there(im->file))
+            throw std::runtime_error(fmt("this card holds only a part of the experts; all of them (%.1f GB) must then stay in system memory, and only %.1f GB "
+                                         "is free (2 GB is left for the rest)", gb, avail / 1e9));
+        im->ex.on = true;
+        im->ex.slots = opt.expert_slots;
+        fprintf(stderr, "neo: expert streaming: the card holds %d of the %d experts of each layer (%.1f of %.1f GB); all of them stay in %.1f GB of system "
+                "memory%c", opt.expert_slots, EX_N, (with_slots(opt.expert_slots) - (weights_all - im->ex_all)) / 1e9, gb, gb, 10);
+        im->arena_size = weights;
     }
     if (!pick && NS > 1) {
         // the largest context that this many slots can have, and the most slots for this context
@@ -976,18 +1299,19 @@ void Model::reserve(size_t weights, int n_attn, int n_recr) {
     if (pool > 0) {
         Impl::Stream& K = im->ks;
         K.on = true;
-        const size_t host1 = (size_t)(opt.max_ctx / PAGE_TOKENS + 1) * page_bytes(n_attn);
-        K.host_bytes = NS * host1;
+        const size_t host1 = (size_t)(opt.max_ctx / PAGE_TOKENS + 1) * page_all;
+        K.host_bytes = im->ring_all ? 0 : NS * host1;
         const size_t avail = mem_available(), keep = (size_t)2 << 30;
         if (avail && K.host_bytes + keep > avail)
             throw std::runtime_error(fmt("a context of %d tokens keeps up to %.1f GB of K/V in pinned system memory, but only %.1f GB is available "
                                          "(2 GB is left for the rest). A context of %zu tokens would fit", opt.max_ctx, K.host_bytes / 1e9, avail / 1e9,
-                                         avail > keep ? (avail - keep) / NS / page_bytes(n_attn) * PAGE_TOKENS : (size_t)0));
+                                         avail > keep ? (avail - keep) / NS / page_all * PAGE_TOKENS : (size_t)0));
         const size_t table = ple_table->nbytes + tok_embd->nbytes;
         if (NS > 1) fprintf(stderr, "neo: %d conversations at once, each with its own context of %d tokens and its own part of the VRAM%c", NS, opt.max_ctx, 10);
-        fprintf(stderr, "neo: K/V streaming: VRAM keeps %d tokens of each layer, %d with the context full (the newest %d and the blocks used "
-                "last); older ones are read from system memory (pinned as the conversation grows, %.1f GB when full)%c", kv_window_at(pool, n_attn, kv_ring(pick), opt.max_ctx, 0),
-                kv_window_at(pool, n_attn, kv_ring(pick), opt.max_ctx, opt.max_ctx), kv_ring(pick), K.host_bytes / 1e9, 10);
+        if (im->ring_all) fprintf(stderr, "neo: the cards keep the whole context of %d tokens; system memory holds conversations that are set aside%c", opt.max_ctx, 10);
+        else fprintf(stderr, "neo: K/V streaming: VRAM keeps %d tokens of each layer, %d with the context full (the newest %d and the blocks used "
+                "last); older ones are read from system memory (pinned as the conversation grows, %.1f GB when full)%c", kv_window_at(pool, n_attn, kv_ring(pick), opt.max_ctx, 0, BLK),
+                kv_window_at(pool, n_attn, kv_ring(pick), opt.max_ctx, opt.max_ctx, BLK), kv_ring(pick), K.host_bytes / 1e9, 10);
         if (avail && K.host_bytes + table > avail)
             fprintf(stderr, "neo: note: that leaves %.0f GB for the page cache, less than the %.0f GB n-gram table: some rows will come "
                     "from the disk%c", (avail - K.host_bytes) / 1e9, table / 1e9, 10);
@@ -996,7 +1320,7 @@ void Model::reserve(size_t weights, int n_attn, int n_recr) {
         fprintf(stderr, "neo: reading prompts %d tokens at a time instead of %d: not enough VRAM for more (%.0f MiB free, context %d)%c", pick,
                 cand[0], fr / MB, opt.max_ctx, 10);
     opt.max_batch = pick;
-    const size_t planned = need(opt.max_ctx, pick, pool) - (pool ? smargin : margin);
+    const size_t planned = need(opt.max_ctx, pick, pool) - (pool ? smargin : margin) - (opt.link ? DuoLink::bytes(pick) : 0);
     im->arena = (uint8_t*)gpu_alloc(weights, "weights");
     alloc_buffers(n_attn, n_recr, opt.max_ctx, pick, pool, false);
     // pinned host buffers
@@ -1017,6 +1341,7 @@ void Model::reserve(size_t weights, int n_attn, int n_recr) {
             for (int p = 0; p < opt.max_ctx; ++p) im->h_pos_all[(size_t)k * opt.max_ctx + p] = p;
     }
     im->h_tok = (int*)hp_alloc(Impl::LOGIT_T * sizeof(int));
+    if (im->ex.on) im->ex.h_plan = (int*)hp_alloc((2 * EX_N + 4) * 4), ex_open(im->ex);
     im->h_p = (float*)hp_alloc(Impl::LOGIT_T * sizeof(float));
     for (int q = NS - 1; q >= 0 && pool > 0; --q) {
         const size_t host = im->ks.host_bytes;
@@ -1026,7 +1351,7 @@ void Model::reserve(size_t weights, int n_attn, int n_recr) {
         K.host_bytes = std::max(K.host_bytes, host);
         K.h_pt = (uint8_t**)hp_alloc((size_t)(opt.max_ctx / PAGE_TOKENS + 2) * 8);
         K.res = (int*)hp_alloc(16);
-        K.stage = (int)(im->iscore_cap * 4 / KVS_BLOCK);  // the indexer's score scratch, free once the blocks are selected
+        K.stage = (int)(im->iscore_cap * 4 / BLK);  // the indexer's score scratch, free once the blocks are selected
         K.flushed.assign(n_attn, 0);
         K.lo.assign(n_attn, 0);
         K.stamp.assign(n_attn, 0);
@@ -1073,14 +1398,28 @@ void Model::between_layers() {
     const float* ov = I.embd_override;
     I.embd_override = nullptr;
     I.embd_override_n = 0;
-    on_layer();
+    DuoHalf* const half = I.half;
+    I.half = nullptr;
+    if (peer) {  // the other card stops at the same place, and takes part in what runs now
+        peer->wait();
+        peer->busy = false;
+        on_layer();
+        peer->busy = true;
+        peer->resume();
+    } else
+        on_layer();
     use_seq(q);
     I.use_ws(sm);
+    I.half = half;
     I.last_V = V;
     I.copy_logits = cl;
     I.ext_logits = ext;
     I.embd_override = ov;
     I.embd_override_n = on;
+}
+void Model::set_on_layer(std::function<void()> f) {
+    Both both(peer.get(), [p = peer.get(), on = (bool)f](Model& m) { m.on_layer = on ? std::function<void()>([p] { p->pause(); }) : nullptr; });
+    on_layer = std::move(f);
 }
 
 void Model::activate() {
@@ -1089,6 +1428,7 @@ void Model::activate() {
 }
 
 Model::~Model() {
+    peer.reset();
     im->warm_stop = true;
     if (im->warm.joinable()) im->warm.join();
     if (im->prof && im->pcount) {
@@ -1131,6 +1471,7 @@ Model::~Model() {
 }
 
 void Model::set_positions(const int* pos4, int n, int delta) {
+    Both both(peer.get(), [=](Model& m) { m.set_positions(pos4, n, delta); });
     Impl& I = *im;
     if (!pos4) {
         // text: every cell its index. Only cells an image conversation left otherwise need writing back.
@@ -1164,11 +1505,13 @@ void Model::fill_positions(int pos0, int T, int c) {
 }
 
 void Model::set_embed_override(const float* rows, int n_rows) {
+    Both both(peer.get(), [=](Model& m) { m.set_embed_override(rows, n_rows); });
     im->embd_override = rows;
     im->embd_override_n = rows ? n_rows : 0;
 }
 
 void Model::warm_up() {
+    Both both(peer.get(), [=](Model& m) { m.warm_up(); });
     const int T = std::min(opt.max_batch, opt.max_ctx / 2);
     std::vector<int> toks(T);
     for (int i = 0; i < T; ++i) toks[i] = 1000 + (int)(7919L * i % 90000);
@@ -1230,16 +1573,18 @@ static std::vector<StatePart> state_parts(const Model& m) {
             {I.mtp_pending, (size_t)hp.hc * hp.n_embd * 4},
             {I.logits, (size_t)hp.n_vocab * 4}};
 }
-size_t Model::state_bytes() const {
+static size_t state_own(const Model& m) {
     size_t n = 0;
-    for (auto& p : state_parts(*this)) n += p.n;
+    for (auto& p : state_parts(m)) n += p.n;
     return n;
 }
+// two cards: the second one's snapshot lies behind the first one's
+size_t Model::state_bytes() const { return state_own(*this) * (opt.duo >= 0 ? 2 : 1); }
 
 // The same two sizes as page_bytes() and state_bytes(), from the file alone: the pool makes one store for every card before
 // the first model loads, so it cannot ask a loaded model. Both use the same formulas, and Model's constructor checks the
 // store it is given against them, so a disagreement shows up at load rather than as a wrong page later.
-Model::StoreSizes Model::store_sizes(const std::string& path, bool mtp) {
+Model::StoreSizes Model::store_sizes(const std::string& path, bool mtp, bool two) {
     GGUF G(path);
     const std::string a = "qwen4exp.";
     if (G.kv("general.architecture")->str != "qwen4exp") throw std::runtime_error("not a qwen4exp model");
@@ -1254,6 +1599,9 @@ Model::StoreSizes Model::store_sizes(const std::string& path, bool mtp) {
     hp.ple_kernel = (int)G.get_int(a + "ple.conv_kernel");
     hp.ple_ngram = (int)G.get_int(a + "ple.ngram_size");
     hp.n_vocab = (int)G.need("token_embd.weight").ne[1];
+    const char* de = getenv("NEO_DUO");
+    two |= de && *de;  // each card has half the GDN heads and its own copy of the rest
+    if (two) hp.ssm_kh /= 2, hp.ssm_vh /= 2;
     // attention layers: those the model does not mark as recurrent (the MTP block is an attention layer)
     const int n_all = hp.n_layer + (mtp ? 1 : 0);
     int n_attn = 0, n_recr = 0;
@@ -1265,21 +1613,26 @@ Model::StoreSizes Model::store_sizes(const std::string& path, bool mtp) {
     }
     StoreSizes s;
     s.n_attn = n_attn;
-    s.page = page_bytes(n_attn);
+    s.page = (two ? 2 : 1) * page_bytes(n_attn, kvs_block(two ? 1 : 2));
     const int C = 2 * hp.ssm_kh * hp.ssm_state + hp.ssm_vh * hp.ssm_state;
     s.snap = (size_t)n_recr * 3 * C * 4 + (size_t)n_recr * hp.ssm_vh * hp.ssm_state * hp.ssm_state * 4 +
              (size_t)(hp.ple_kernel - 1) * hp.ple_ngram * hp.hc * hp.n_embd * 4 + (size_t)n_attn * 8 * hp.idx_dim * 4 +
              (size_t)hp.hc * hp.n_embd * 4 + (size_t)hp.n_vocab * 4;
+    if (two) s.snap *= 2;
     return s;
 }
 // what stands in place of a snapshot's logits when they were not at hand any more (two quiet NaNs no computation gives)
 static const uint32_t NO_LOGITS[2] = {0x7fc04e45, 0x7fc04f21};
 void Model::save_state(uint8_t* h, int pos) {
+    const size_t own = state_own(*this);
+    Both both(peer.get(), [=](Model& m) { m.save_state(h + own, pos); });
     Impl& I = *im;
     // the logits are a conversation's own only until the next call writes some: a draft of its own, or another conversation's step
     const bool have = pos >= 0 && I.SeqState::lg_gen == I.Impl::lg_gen && I.lg_pos == pos;
     for (auto& p : state_parts(*this)) {
-        if (p.p == I.logits && pos >= 0 && !have) {
+        if (p.p == I.logits && opt.rank) {  // the second card's are never read, and what is there depends on the steps before
+            memset(h, 0, p.n);
+        } else if (p.p == I.logits && pos >= 0 && !have) {
             memset(h, 0, p.n);
             memcpy(h, NO_LOGITS, 8);
         } else {
@@ -1290,9 +1643,11 @@ void Model::save_state(uint8_t* h, int pos) {
     }
 }
 bool Model::state_has_logits(const uint8_t* h) const {
-    return memcmp(h + state_bytes() - (size_t)hp.n_vocab * 4, NO_LOGITS, 8) != 0;
+    return memcmp(h + state_own(*this) - (size_t)hp.n_vocab * 4, NO_LOGITS, 8) != 0;
 }
 void Model::load_state(const uint8_t* h) {
+    const size_t own = state_own(*this);
+    Both both(peer.get(), [=](Model& m) { m.load_state(h + own); });
     for (auto& p : state_parts(*this)) {
         CK(cudaMemcpyAsync(p.p, h, p.n, cudaMemcpyHostToDevice, im->st));
         h += p.n;
@@ -1305,6 +1660,17 @@ void Model::load_state(const uint8_t* h) {
 }
 
 void Model::reset() {
+    {
+        Both both(peer.get(), [=](Model& m) { m.reset1(); });
+        reset1();
+    }
+    give_back();
+}
+// two cards: pages given back during the call that has just ended on both
+void Model::give_back() {
+    if (duo_pages && !(peer && peer->busy)) duo_pages->flush();
+}
+void Model::reset1() {
     const int C = 2 * hp.ssm_kh * hp.ssm_state + hp.ssm_vh * hp.ssm_state;
     int n_recr = 0;
     for (auto& L : layers) n_recr += L.recr && (&L - &layers[0]) < hp.n_layer;
@@ -1314,7 +1680,7 @@ void Model::reset() {
     im->history.clear();
     if (im->ks.on) {
         Impl::Stream& K = im->ks;
-        for (int id : K.pages) store->unref(id);
+        for (int id : K.pages) pstore->unref(id);
         K.pages.clear();
         std::fill(K.flushed.begin(), K.flushed.end(), 0);
         std::fill(K.lo.begin(), K.lo.end(), 0);
@@ -1342,7 +1708,8 @@ bool g_fused_hc = env_int("NEO_FUSED_HC", 1) != 0;  // decode: hc mixer tail in 
 bool g_fused_gdn = env_int("NEO_FUSED_GDN", 1) != 0;  // decode: GDN gates, delta and norm in one launch
 // reuse: x as in the last mm (gemm.h)
 void mm(const DW& w, const float* x, float* y, int T, int ldy, cudaStream_t st, int mode = 0, bool reuse = false) {
-    if (T >= g_gemm_min) {
+    static const int dense_min = env_int("NEO_GEMM_DENSE", 0);  // the 8-bit matrices: from this many tokens on
+    if (T >= g_gemm_min || (dense_min && T >= dense_min && w.type == T_Q8L && w.K == 2048 && w.M >= 2048)) {
         // the half2 GEMM's activation scratch holds max_batch x 8192 values: more rows (MTP eh_proj: 4 per token) in parts
         static const bool split = env_int("NEO_MM_SPLIT", 1) != 0;
         const int cap = split ? gemm_row_cap(w) : T;
@@ -1398,7 +1765,7 @@ void Model::ngram_rows(const int* seq, int p, size_t* rows) const {
 void Model::prefetch_rows(const int* seq, int pos, int T) {
     if (!im->ngram_ssd) return;
     size_t rows[64];
-    const size_t rb = (size_t)hp.ple_dim * 2;
+    const size_t rb = ple_rb;
     for (int t = 0; t < T; ++t) {
         ngram_rows(seq, pos + t, rows);
         for (int h = 0; h < hp.ple_heads; ++h) {
@@ -1408,7 +1775,37 @@ void Model::prefetch_rows(const int* seq, int pos, int T) {
     }
 }
 
+void Model::share_out(float* y, int T) {
+    if (opt.link) duo_sum(*opt.link, opt.rank, y, T, im->st);
+}
+void Model::rows_f32(int T) {
+    if (tok_embd->type == T_IQ4_NL) iq4nl_rows_to_f32((const uint8_t*)im->d_rows, im->x0, T * hp.n_embd, im->st);
+    else bf16_rows_to_f32(im->d_rows, im->x0, T * hp.n_embd, im->st);
+}
+
 void Model::forward(const int* tokens, int T, int pos0, float* logits_host, bool all_logits, bool deferred) {
+    {
+        Both b(peer.get(), [=](Model& m) { m.forward(tokens, T, pos0, nullptr, all_logits, deferred); });
+        forward1(tokens, T, pos0, logits_host, all_logits, deferred);
+    }
+    if (!opt.link) return;
+    opt.link->check();
+    static const int chk = env_int("NEO_DUO_CHECK", 0);  // test: the residuals of both cards have the same bits
+    if (chk) {
+        std::vector<float> h((size_t)hp.hc * hp.n_embd);
+        CK(cudaMemcpy(h.data(), im->h_last, h.size() * 4, cudaMemcpyDeviceToHost));
+        uint64_t x = 1469598103934665603ull;
+        for (float f : h) {
+            uint32_t u;
+            memcpy(&u, &f, 4);
+            x = (x ^ u) * 1099511628211ull;
+        }
+        opt.link->hash[opt.rank] = x;
+        if (peer && !peer->busy && opt.link->hash[1] != x) throw std::runtime_error(fmt("two cards: their residuals differ after token %d", pos0 + T));
+    }
+}
+
+void Model::forward1(const int* tokens, int T, int pos0, float* logits_host, bool all_logits, bool deferred) {
     Impl& I = *im;
     cudaStream_t st = I.st;
     I.use_ws(T <= Impl::GRAPH_T);
@@ -1419,7 +1816,7 @@ void Model::forward(const int* tokens, int T, int pos0, float* logits_host, bool
         for (int c = 0; c < T; c += I.max_T) {
             const int n = std::min(I.max_T, T - c);
             set_embed_override(rows && nrows >= c + n ? rows + (size_t)c * hp.n_embd : nullptr, n);
-            forward(tokens + c, n, pos0 + c, all_logits ? logits_host + (size_t)c * hp.n_vocab : logits_host,
+            forward(tokens + c, n, pos0 + c, all_logits && logits_host ? logits_host + (size_t)c * hp.n_vocab : logits_host,
                     all_logits);
         }
         set_embed_override(rows, nrows);
@@ -1438,18 +1835,27 @@ void Model::forward(const int* tokens, int T, int pos0, float* logits_host, bool
     static const int upev = env_int("NEO_UP_EV", 1);  // 0: wait for the stream before gathering
     CK(upev ? cudaEventSynchronize(I.up_ev) : cudaStreamSynchronize(st));
     uint16_t* he = I.h_rows;
-    uint16_t* hpl = I.h_rows + (size_t)I.max_T * E;
+    uint8_t* hpl = (uint8_t*)(I.h_rows + (size_t)I.max_T * E);
+    const size_t RB = ple_rb;  // bytes of a table row
 #ifdef NEO_TIMING
     const double tng0 = now_s();
 #endif
     if (I.ngram_ssd) prefetch_rows(I.history.data(), pos0, T);  // all pages at once, so the copies below wait for one parallel read
-    size_t rows[64];
     const bool ov = I.embd_override && I.embd_override_n >= T;
-    for (int t = 0; t < T; ++t) {
-        if (!ov) memcpy(he + (size_t)t * E, I.embd + (size_t)real_tok(tokens[t]) * E * 2, E * 2);
-        ngram_rows(I.history.data(), pos0 + t, rows);
-        for (int h = 0; h < NH; ++h) memcpy(hpl + ((size_t)t * NH + h) * D, ple_table->data + rows[h] * D * 2, D * 2);
-    }
+    auto gather = [&](int t0, int t1) {
+        size_t rows[64];
+        for (int t = t0; t < t1; ++t) {
+            if (!ov) memcpy((uint8_t*)he + (size_t)t * tok_rb, I.embd + (size_t)real_tok(tokens[t]) * tok_rb, tok_rb);
+            ngram_rows(I.history.data(), pos0 + t, rows);
+            for (int h = 0; h < NH; ++h) memcpy(hpl + ((size_t)t * NH + h) * RB, ple_table->data + rows[h] * RB, RB);
+        }
+    };
+    if (opt.link && T >= 512) {  // two cards: both wait for the same rows of the table, which come from all over system memory
+        std::vector<std::thread> th;
+        for (int k = 1; k < 4; ++k) th.emplace_back(gather, T * k / 4, T * (k + 1) / 4);
+        gather(0, T / 4);
+        for (auto& x : th) x.join();
+    } else gather(0, T);
 #ifdef NEO_TIMING
     if (I.prof && T == I.prof_T) {  // the host's part: token rows and the n-gram table's rows (bench_steps)
         if (!I.pacc.count("host_rows")) I.porder.push_back("host_rows");
@@ -1467,8 +1873,8 @@ void Model::forward(const int* tokens, int T, int pos0, float* logits_host, bool
                            (size_t)(pos0 + T) * sizeof(int), cudaMemcpyHostToDevice, st));
     // two copies of the rows in use: one copy over both areas would move max_batch embedding rows (4 MB at batch 1024, 8 MB
     // at 2048) on every decode step
-    CK(cudaMemcpyAsync(I.d_rows, I.h_rows, (size_t)T * E * 2, cudaMemcpyHostToDevice, st));
-    CK(cudaMemcpyAsync(I.d_rows + (size_t)I.max_T * E, hpl, (size_t)T * NH * D * 2, cudaMemcpyHostToDevice, st));
+    CK(cudaMemcpyAsync(I.d_rows, I.h_rows, (size_t)T * tok_rb, cudaMemcpyHostToDevice, st));
+    CK(cudaMemcpyAsync(I.d_rows + (size_t)I.max_T * E, hpl, (size_t)T * NH * RB, cudaMemcpyHostToDevice, st));
     // image rows replace the token rows at the image's positions (body() then takes every row from d_embd_override): an
     // image token's row from the override, any other token's from the table (BF16 widened to fp32, exactly what
     // bf16_rows_to_f32 does)
@@ -1479,7 +1885,18 @@ void Model::forward(const int* tokens, int T, int pos0, float* logits_host, bool
             if (tokens[t] == hp.ple_image || tokens[t] >= hp.n_vocab) {
                 memcpy(o, I.embd_override + (size_t)t * E, (size_t)E * 4);
             } else {
-                const uint16_t* r = (const uint16_t*)(I.embd + (size_t)tokens[t] * E * 2);
+                const uint8_t* rw = I.embd + (size_t)tokens[t] * tok_rb;
+                if (tok_embd->type == T_IQ4_NL) {
+                    static const int lev[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+                    for (int e = 0; e < E; ++e) {
+                        const uint8_t* b = rw + e / 32 * 18;
+                        uint16_t h;
+                        memcpy(&h, b, 2);
+                        o[e] = Made::fp16_f32(h) * (float)lev[b[2 + e % 16] >> (e % 32 >= 16 ? 4 : 0) & 15];
+                    }
+                    continue;
+                }
+                const uint16_t* r = (const uint16_t*)rw;
                 for (int e = 0; e < E; ++e) {
                     const uint32_t u = (uint32_t)r[e] << 16;
                     memcpy(o + e, &u, 4);
@@ -1549,6 +1966,7 @@ void Model::forward(const int* tokens, int T, int pos0, float* logits_host, bool
 // with use_seq(i) current, sample(), logprobs(), resample(), commit() and mtp_catchup() work on them. A conversation's
 // rows are computed as in a step of its own: what is joined is what does not mix columns.
 void Model::forward_segs(std::vector<Seg>& segs) {
+    Both both(peer.get(), [v = segs](Model& m) mutable { m.forward_segs(v); });
     Impl& I = *im;
     cudaStream_t st = I.st;
     const int E = hp.n_embd, NH = hp.ple_heads, D = hp.ple_dim, HC = hp.hc * E;
@@ -1563,7 +1981,8 @@ void Model::forward_segs(std::vector<Seg>& segs) {
     I.use_ws(true);
     CK(cudaEventSynchronize(I.up_ev));
     uint16_t* he = I.h_rows;
-    uint16_t* hpl = I.h_rows + (size_t)I.max_T * E;
+    uint8_t* hpl = (uint8_t*)(I.h_rows + (size_t)I.max_T * E);
+    const size_t RB = ple_rb;  // bytes of a table row
     size_t rows[64];
     for (Seg& s : segs) {
         use_seq(s.seq);
@@ -1575,9 +1994,9 @@ void Model::forward_segs(std::vector<Seg>& segs) {
         if (I.ngram_ssd) prefetch_rows(I.history.data(), s.pos0, s.T);
         for (int t = 0; t < s.T; ++t) {
             const int c = s.c + t;
-            memcpy(he + (size_t)c * E, I.embd + (size_t)real_tok(s.tokens[t]) * E * 2, E * 2);
+            memcpy((uint8_t*)he + (size_t)c * tok_rb, I.embd + (size_t)real_tok(s.tokens[t]) * tok_rb, tok_rb);
             ngram_rows(I.history.data(), s.pos0 + t, rows);
-            for (int h = 0; h < NH; ++h) memcpy(hpl + ((size_t)c * NH + h) * D, ple_table->data + rows[h] * D * 2, D * 2);
+            for (int h = 0; h < NH; ++h) memcpy(hpl + ((size_t)c * NH + h) * RB, ple_table->data + rows[h] * RB, RB);
         }
         fill_positions(s.pos0, s.T, s.c);
         for (int k = 0; k < 4; ++k)
@@ -1585,8 +2004,8 @@ void Model::forward_segs(std::vector<Seg>& segs) {
                                (size_t)(s.pos0 + s.T) * sizeof(int), cudaMemcpyHostToDevice, st));
     }
     I.rows_ok = false;
-    CK(cudaMemcpyAsync(I.d_rows, I.h_rows, (size_t)T * E * 2, cudaMemcpyHostToDevice, st));
-    CK(cudaMemcpyAsync(I.d_rows + (size_t)I.max_T * E, hpl, (size_t)T * NH * D * 2, cudaMemcpyHostToDevice, st));
+    CK(cudaMemcpyAsync(I.d_rows, I.h_rows, (size_t)T * tok_rb, cudaMemcpyHostToDevice, st));
+    CK(cudaMemcpyAsync(I.d_rows + (size_t)I.max_T * E, hpl, (size_t)T * NH * RB, cudaMemcpyHostToDevice, st));
     for (int k = 0; k < 4; ++k)
         CK(cudaMemcpyAsync(I.d_pos + (size_t)k * I.max_T, I.h_pos + (size_t)k * I.max_T, (size_t)T * sizeof(int),
                            cudaMemcpyHostToDevice, st));
@@ -1614,7 +2033,7 @@ void Model::body(int T, int pos0, bool sparse, bool all_logits, bool graph, bool
     if (I.embd_override && I.embd_override_n >= T) {
         CK(cudaMemcpyAsync(I.x0, I.d_embd_override, (size_t)T * E * 4, cudaMemcpyDeviceToDevice, st));
     } else {
-        bf16_rows_to_f32(I.d_rows, I.x0, T * E, st);
+        rows_f32(T);
     }
     hc_init(I.x0, I.res, T, E, hp.hc, st);
     MARK("embed");
@@ -1634,14 +2053,52 @@ void Model::body(int T, int pos0, bool sparse, bool all_logits, bool graph, bool
     const bool tail = tail_on && post_norm && T <= tail_max && g_fused_hc;
     // the mixer whose fp16 activations hc_post_norm makes along the way: only prompts read them (smaller windows use matvec)
     auto prep = [&](const DW& di) { return T >= g_gemm_min ? &di : nullptr; };
+    // two cards, a prompt step: DuoHalf (duo.h)
+    static const int split_min = env_int("NEO_DUO_SPLIT", 512), pieces = std::max(1, std::min(DuoHalf::PMAX, env_int("NEO_DUO_PIECES", 2)));
+    const bool half = opt.link && !graph && T >= split_min && post_norm && I.segs.empty() && !getenv("NEO_DUMP_RES");
+    DuoHalf hs(opt.link.get(), opt.rank, T, (T / 2 + 127) / 128 * 128, pieces, st);
+    struct HalfOn {  // the blocks' own code asks for it
+        DuoHalf*& p;
+        ~HalfOn() { p = nullptr; }
+    } half_on{I.half};
+    I.half = half ? &hs : nullptr;
+    const float* sum = nullptr;  // halves: the block output whose sum and hc_post the next mixer makes, piece by piece
+    // this card's rows of piece p: the sum, hc_post
+    auto half_post = [&](int p, const float* y) { hs.add((float*)y, p); };
     const float* pend = nullptr;  // block output whose hc_post is still to be applied by the next hc_pre
     auto hc_pre = [&](const float* nw, const DW& di, const DW& upw) {
+        if (half) {
+            for (int p = 0; p < hs.P; ++p) {
+                const int a = hs.po[p].a, n = hs.po[p].n;
+                float *r = I.res + (size_t)a * HC, *inj = I.inject + (size_t)a * hp.hc;
+                const float* s2 = sum ? hs.half(p) : nullptr;
+                MARKF("f_sum_wait");
+                if (n) {
+                    if (sum) hc_post_norm(r, sum + (size_t)a * E, inj, nw, I.xn, n, E, hp.hc, hp.eps, st, prep(di), s2);
+                    else hc_norm(r, nw, I.xn, n, E, hp.hc, hp.eps, st);
+                    MARKF("f_hc_norm");
+                    mm(di, I.xn, I.li, n, (int)di.M, st, 0, sum != nullptr);
+                    MARKF("f_hc_di");
+                    hc_lo(I.li, (int)di.M, n_lo, hp.hc, di.M > n_lo, I.lo, inj, n, st);
+                    mm(upw, I.lo, I.gate, n, HC, st);
+                    MARKF("f_hc_up");
+                    hc_mix(I.xn, I.gate, I.mixed + (size_t)a * E, n, E, hp.hc, st);
+                }
+                MARKF("f_hc_mix");
+                hs.give(I.mixed, E, p);
+            }
+            sum = nullptr;
+            return;
+        }
+        const bool rx = pend && I.mail_on;
+        I.mail_on = false;
         if (tail && hc_tail(di, upw, I.res, pend, I.inject, nw, I.xn, I.mixed, I.inject, pend ? 2 : (normed ? 0 : 1), T,
-                            E, hp.eps, st)) {
+                            E, hp.eps, st, rx ? &I.mail : nullptr)) {
             pend = nullptr;
             normed = false;
             return;
         }
+        if (rx) duo_receive(I.mail, (float*)pend, T, st);
         if (pend) {
             hc_post_norm(I.res, pend, I.inject, nw, I.xn, T, E, hp.hc, hp.eps, st, prep(di));
             pend = nullptr;
@@ -1680,12 +2137,42 @@ void Model::body(int T, int pos0, bool sparse, bool all_logits, bool graph, bool
             f(s.c, s.T);
         }
     };
+    const bool two = opt.link != nullptr;
+    static const int keep_env = env_int("NEO_GDN_KEEP", 1);
+    I.kept = keep_env && deferred && I.ssm_alt[0] && T <= GdnKeep::N && I.segs.empty() && !I.col0 ? T : 0;
+    static const int mail_env = env_int("NEO_DUO_MAIL", 1);
+    static const int mail_max = env_int("NEO_DUO_MIX", 1) ? 16 : 8;
+    const bool mailing = mail_env && two && tail && T <= mail_max && !graph;
+    // a block's halves: by mail, for the next mixer to add, or summed here
+    auto mail_begin = [&](bool to_mixer) {
+        I.mail_on = mailing && to_mixer, I.mail_armed = false;
+        if (I.mail_on) I.mail = duo_mail(*opt.link, opt.rank, T);
+    };
+    auto mail_end = [&](float* y) {
+        if (!I.mail_on) return share_out(y, T);
+        if (!I.mail_armed || neo::scratch().mail) duo_send(I.mail, y, T, st), neo::scratch().mail = nullptr;  // no kernel took it
+    };
     const bool yields = on_layer && T > Impl::GRAPH_T && !graph;
     for (int il = 0; il < hp.n_layer; ++il) {
         const Layer& L = layers[il];
         if (yields && il > 0) between_layers();
         if (L.ple) {
-            bf16_rows_to_f32(I.d_rows + (size_t)I.max_T * E, I.ple_emb, T * NH * D, st);
+            if (ple_table->type == T_Q8_0) q8_rows_to_f32((const uint8_t*)(I.d_rows + (size_t)I.max_T * E), I.ple_emb, T * NH * D, st);
+            else if (ple_table->type == T_IQ4_NL) iq4nl_rows_to_f32((const uint8_t*)(I.d_rows + (size_t)I.max_T * E), I.ple_emb, T * NH * D, st);
+            else bf16_rows_to_f32(I.d_rows + (size_t)I.max_T * E, I.ple_emb, T * NH * D, st);
+            if (half) {  // own rows; the convolution looks 9 rows back: into the second card's first rows from the first card's last
+                const int a = hs.own.a, n = hs.own.n, H9 = (hp.ple_kernel - 1) * hp.ple_ngram;
+                const size_t hn = (size_t)H9 * HC;
+                float *const emb = I.ple_emb + (size_t)a * NH * D, *const junk = I.ple_key + (size_t)a * HC;
+                mm(L.ple_key, emb, I.ple_key + (size_t)a * HC, n, HC, st);
+                mm(L.ple_value, emb, I.ple_val + (size_t)a * E, n, E, st);
+                ple_apply(I.res + (size_t)a * HC, I.ple_key + (size_t)a * HC, I.ple_val + (size_t)a * E, L.ple_norm_key, L.ple_norm_query,
+                          L.ple_norm_conv, L.ple_conv, I.ple_hist, I.ple_scr, n, E, hp.hc, hp.ple_kernel, hp.ple_ngram, hp.eps, st, opt.rank == 1, [&] {
+                              duo_finish(*opt.link, opt.rank, duo_start(*opt.link, opt.rank, I.ple_scr + (size_t)(2 * n - H9) * HC, hn,
+                                                                        opt.rank ? I.ple_hist : junk, 0, st), st);
+                          });
+                duo_finish(*opt.link, opt.rank, duo_start(*opt.link, opt.rank, I.ple_hist, hn, opt.rank ? junk : I.ple_hist, 0, st), st);
+            } else {
             mmj(segs, L.ple_key, I.ple_emb, I.ple_key, T, HC, st);
             mmj(segs, L.ple_value, I.ple_emb, I.ple_val, T, E, st);
             each([&](int c, int n) {
@@ -1694,52 +2181,91 @@ void Model::body(int T, int pos0, bool sparse, bool all_logits, bool graph, bool
                 if (deferred)
                     CK(cudaMemcpyAsync(I.pend_ple + (size_t)c * HC, I.ple_scr + (size_t)n * HC, (size_t)n * HC * 4, cudaMemcpyDeviceToDevice, st));
             });
+            }
         }
 
+        MARKF("ple");
         hc_pre(L.hc_attn_norm, L.hc_attn_di, L.hc_attn_up);
         MARK("hc_pre_attn");
+        if (!half) mail_begin(true);
         if (L.recr) {
             const int ri = I.recr_index[il];
+            bool fronted = false;  // the convolution, and the copy for a later commit, came with the matrix
             MARKF("f_hc_mix");
-            mmj(segs, L.qkvz, I.mixed, I.qkvz, T, C + VD, st);
+            static const int gdn8_one = env_int("NEO_GDN_BLOCK", 1) > 1;  // one card too
+            auto gin = [&](int a, int n) {
+                mm(L.qkvz, I.mixed + (size_t)a * E, I.qkvz + (size_t)a * (C + VD), n, C + VD, st);
+                mm(L.ba, I.mixed + (size_t)a * E, I.ba + (size_t)a * 2 * hp.ssm_vh, n, 2 * hp.ssm_vh, st);
+            };
+            if (half) hs.in(gin);
+            else {
+                static const int front_env = env_int("NEO_GDN_FRONT", 1), direct_env = env_int("NEO_PEND_DIRECT", 1);
+                Scratch::Front& f = neo::scratch().front;
+                fronted = front_env && direct_env && two && segs.empty() && !graph && T <= Impl::GRAPH_T && g_fused_gdn && (L.ba.type == T_BF16 || L.ba.type == T_F32);
+                if (fronted)
+                    f = {deferred ? I.pend_x + (size_t)ri * Impl::GRAPH_T * C : nullptr, I.conv_state + (size_t)ri * 3 * C,
+                         deferred ? I.pend_c + (size_t)ri * Impl::GRAPH_T * C : I.conv_out, L.conv_w, C, T, !deferred};
+                mmj(segs, L.qkvz, I.mixed, I.qkvz, T, C + VD, st);
+                fronted = fronted && !f.w;  // a kernel did it
+                f.w = nullptr;
+            }
             MARKF("f_qkvz");
-            const bool fused = T < g_gemm_min && g_fused_gdn && L.ba.type == T_BF16;
+            const bool fused = T < g_gemm_min && g_fused_gdn && (L.ba.type == T_BF16 || L.ba.type == T_F32);
             if (!fused) {
-                mmj(segs, L.ba, I.mixed, I.ba, T, 2 * hp.ssm_vh, st);
+                I.kept = 0;
+                if (!half) mmj(segs, L.ba, I.mixed, I.ba, T, 2 * hp.ssm_vh, st);
                 gdn_gates(I.ba, L.dt, L.ssm_a, I.beta, I.g, T, hp.ssm_vh, st);
             }
+            // a window's state is brought up to date later (commit): the kernels leave what that needs where it looks for it
+            const size_t po = (size_t)ri * Impl::GRAPH_T;
+            static const int pend_direct = env_int("NEO_PEND_DIRECT", 1);
+            const bool direct = deferred && fused && pend_direct;
+            float *const cout = direct ? I.pend_c + po * C : I.conv_out, *const bout = direct ? I.pend_b + po * hp.ssm_vh : I.beta,
+                  *const gout = direct ? I.pend_g + po * hp.ssm_vh : I.g;
             MARK("gdn_in_mm");
             each([&](int c, int n) {
                 float* sstate = I.ssm_state + (size_t)ri * hp.ssm_vh * hp.ssm_state * hp.ssm_state;
                 const float* qk = I.qkvz + (size_t)c * (C + VD);
-                float *co = I.conv_out + (size_t)c * C, *be = I.beta + (size_t)c * hp.ssm_vh, *gg = I.g + (size_t)c * hp.ssm_vh;
-                gdn_conv(qk, C + VD, I.conv_state + (size_t)ri * 3 * C, L.conv_w, co, n, C, !deferred, st);
+                float *co = cout + (size_t)c * C, *be = bout + (size_t)c * hp.ssm_vh, *gg = gout + (size_t)c * hp.ssm_vh;
+                if (!fronted) gdn_conv(qk, C + VD, I.conv_state + (size_t)ri * 3 * C, L.conv_w, co, n, C, !deferred, st);
                 MARKF("f_gdn_conv");
                 if (fused)
-                    gdn_fused(co, I.mixed + (size_t)c * E, (const uint16_t*)L.ba.d, L.dt, L.ssm_a, sstate, qk + C, C + VD,
-                              L.ssm_norm, I.gdn_n + (size_t)c * VD, n, hp.ssm_kh, hp.ssm_vh, E, hp.eps, !deferred, be, gg, st);
+                {
+                    GdnKeep kp;
+                    for (int k = 0; k < I.kept; ++k) kp.p[k] = I.ssm_alt[k] + (sstate - I.ssm_state);
+                    gdn_fused(co, I.mixed + (size_t)c * E, L.ba, L.dt, L.ssm_a, sstate, qk + C, C + VD,
+                              L.ssm_norm, I.gdn_n + (size_t)c * VD, n, hp.ssm_kh, hp.ssm_vh, E, hp.eps, !deferred, be, gg, st,
+                              I.kept ? &kp : nullptr);
+                }
                 else
                     gdn_delta(co, sstate, be, gg, I.gdn_o + (size_t)c * VD, n, hp.ssm_kh, hp.ssm_vh, !deferred, hp.eps, st,
-                              I.qf);  // the attention buffers are free here
+                              I.qf, half || (gdn8_one && T >= 256) ? I.qf + (size_t)T * hp.ssm_kh * hp.ssm_state * 2 : nullptr);  // the attention buffers are free here
             });
             if (deferred) {
                 const size_t o = (size_t)ri * Impl::GRAPH_T;
-                CK(cudaMemcpy2DAsync(I.pend_x + o * C, C * 4, I.qkvz, (size_t)(C + VD) * 4, C * 4, T,
+                if (!fronted) CK(cudaMemcpy2DAsync(I.pend_x + o * C, C * 4, I.qkvz, (size_t)(C + VD) * 4, C * 4, T,
                                      cudaMemcpyDeviceToDevice, st));
+                if (!direct) {
                 CK(cudaMemcpyAsync(I.pend_c + o * C, I.conv_out, (size_t)T * C * 4, cudaMemcpyDeviceToDevice, st));
                 CK(cudaMemcpyAsync(I.pend_b + o * hp.ssm_vh, I.beta, (size_t)T * hp.ssm_vh * 4, cudaMemcpyDeviceToDevice, st));
                 CK(cudaMemcpyAsync(I.pend_g + o * hp.ssm_vh, I.g, (size_t)T * hp.ssm_vh * 4, cudaMemcpyDeviceToDevice, st));
+                }
             }
             MARKF("f_gdn_delta");
             if (!fused) gdn_out_norm(I.gdn_o, I.qkvz + C, C + VD, L.ssm_norm, I.gdn_n, T, hp.ssm_vh, hp.eps, st);
             MARK("gdn_core");
-            mmj(segs, L.ssm_out, I.gdn_n, I.blk_out, T, E, st);
+            if (half) hs.out(I.blk_out, [&](int a, int n) { mm(L.ssm_out, I.gdn_n + (size_t)a * VD, I.blk_out + (size_t)a * E, n, E, st); });
+            else I.mail_arm(T), mmj(segs, L.ssm_out, I.gdn_n, I.blk_out, T, E, st);
             MARK("gdn_out_mm");
         } else {
             attn_layer(L, T, pos0, sparse, graph);
             MARK("attn");
         }
-        if (tail)
+        if (half) sum = I.blk_out;
+        else mail_end(I.blk_out);
+        if (two) MARK("xchg");
+        if (half) {
+        } else if (tail)
             pend = I.blk_out;
         else if (post_norm) {
             hc_post_norm(I.res, I.blk_out, I.inject, L.hc_ffn_norm, I.xn, T, E, hp.hc, hp.eps, st, prep(L.hc_ffn_di));
@@ -1749,8 +2275,12 @@ void Model::body(int T, int pos0, bool sparse, bool all_logits, bool graph, bool
 
         hc_pre(L.hc_ffn_norm, L.hc_ffn_di, L.hc_ffn_up);
         MARK("hc_pre_ffn");
+        if (!half) mail_begin(il + 1 < hp.n_layer && !layers[il + 1].ple);
         ffn_layer(L, T);
         MARK("ffn");
+        if (half) sum = I.moe;
+        else mail_end(I.moe);
+        if (two) MARK("xchg_ffn");
         if (dump_now) {
             std::vector<float> h((size_t)dump_n * E);
             CK(cudaMemcpyAsync(h.data(), I.moe + (size_t)(dump_a - pos0) * E, h.size() * 4, cudaMemcpyDeviceToHost, st));
@@ -1760,7 +2290,16 @@ void Model::body(int T, int pos0, bool sparse, bool all_logits, bool graph, bool
                 fclose(f);
             }
         }
-        if (tail && il + 1 < hp.n_layer && !layers[il + 1].ple)
+        if (half) {
+            if (il + 1 == hp.n_layer || layers[il + 1].ple || yields) {  // no mixer right behind it that would make the sum
+                for (int p = 0; p < hs.P; ++p) {
+                    const int a = hs.po[p].a, n = hs.po[p].n;
+                    half_post(p, sum);
+                    if (n) hc_post(I.res + (size_t)a * HC, sum + (size_t)a * E, I.inject + (size_t)a * hp.hc, n, E, hp.hc, st);
+                }
+                sum = nullptr;
+            }
+        } else if (tail && il + 1 < hp.n_layer && !layers[il + 1].ple)
             pend = I.moe;
         else if (post_norm && il + 1 < hp.n_layer && !layers[il + 1].ple) {
             hc_post_norm(I.res, I.moe, I.inject, layers[il + 1].hc_attn_norm, I.xn, T, E, hp.hc, hp.eps, st,
@@ -1769,6 +2308,12 @@ void Model::body(int T, int pos0, bool sparse, bool all_logits, bool graph, bool
         } else
             hc_post(I.res, I.moe, I.inject, T, E, hp.hc, st);
         MARK("hc_post");
+    }
+    I.res_cut = 0;
+    if (half && all_logits) duo_give(*opt.link, opt.rank, I.res, HC, hs.own.a, hs.own.n, st);
+    else if (half) {  // the last row for the output, the row before the other card's first for its MTP catch-up; the rest on demand
+        duo_give(*opt.link, opt.rank, I.res, HC, hs.own.a + hs.own.n - 1, 1, st);
+        I.res_cut = opt.rank ? hs.own.a : hs.oth.a, I.res_T = T;
     }
 
     // the MTP head reads this residual (h_nextn) of the last token
@@ -1796,6 +2341,10 @@ void Model::head(const float* res, const float* norm, const DW& down, const DW& 
     cudaStream_t st = I.st;
     const int E = hp.n_embd, HC = hp.hc * E, n_lo = hp.hc_lr;
     ++I.Impl::lg_gen;
+    // two cards, a window: each makes the logits of half the vocabulary, and the second sends its half to the first, whose are read
+    static const int hsplit = env_int("NEO_DUO_HEAD", 1);
+    const bool halves = hsplit && opt.link && n <= Impl::GRAPH_T && I.segs.empty();
+    if (opt.rank > 0 && !halves) return;
     if (!I.segs.empty()) {
         for (const Seg& s : I.segs) {
             hc_norm(res + (size_t)s.c * HC, norm, I.xn, s.T, E, hp.hc, hp.eps, st);
@@ -1824,6 +2373,15 @@ void Model::head(const float* res, const float* norm, const DW& down, const DW& 
         mm(up, I.lo, I.gate, n, HC, st);
         hc_mix(I.xn, I.gate, I.mixed, n, E, hp.hc, st);
     }
+    if (halves) {
+        const bool part = nv > 0 && nv < hp.n_vocab, ds = part && I.dset_w.d && nv == I.draft_V;
+        const int V = part ? nv : hp.n_vocab, h = V / 2 / 32 * 32, a = opt.rank ? h : 0, m = opt.rank ? V - h : h;
+        matvec_rows(ds ? I.dset_w : output, a, m, I.mixed, I.logits, n, V, 0, st);
+        duo_finish(*opt.link, opt.rank, duo_start(*opt.link, opt.rank, I.logits + h, opt.rank ? m : 0, I.logits, h, st, n, V), st);
+        I.last_draft = ds;
+        I.last_V = V;
+        return;
+    }
     if (nv <= 0 || nv >= hp.n_vocab) {
         mm(output, I.mixed, I.logits, n, hp.n_vocab, st);
         I.last_draft = false;
@@ -1846,7 +2404,7 @@ KVView Model::kv_view(int ai, int T, int pos0) {
     // never moves back: a window of 16 rows overwrites 16 old rows, whatever part of it is accepted
     K.lo[ai] = std::max(K.lo[ai], (std::max(0, pos0 + T - K.ring) + 3) / 4 * 4);
     // the keys of these tokens may need memory that the caches of ALL layers use: drop those slots first
-    const int fit = std::min(K.slots, pool_slots(K.pool_bytes / 256 * 256, K.n_attn, pos0 + T));
+    const int fit = std::min(K.slots, pool_slots(K.pool_bytes / 256 * 256, K.n_attn, pos0 + T, kvs_block(hp.n_kv)));
     for (int l = 0; l < K.n_attn; ++l)
         if (K.cur[l] > fit) {
             kvs_drop({K.slot_of + (size_t)l * K.blocks, K.blk_of + (size_t)l * K.slots, K.used + (size_t)l * K.slots, 0}, fit, K.cur[l], I.st);
@@ -1854,6 +2412,9 @@ KVView Model::kv_view(int ai, int T, int pos0) {
         }
     if (K.lo[ai] > K.flushed[ai]) write_out(ai, std::max(K.lo[ai], std::min(K.lo[ai] + KV_FLUSH, (pos0 - 32) / 4 * 4)));
     kv.lo = K.lo[ai];
+    // the ring has never wrapped: its rows lie as they would without streaming
+    static const int flat = env_int("NEO_KV_FLAT", 1);
+    if (flat && !kv.lo && pos0 + T <= K.ring) kv.ring = 0;
     return kv;
 }
 
@@ -1861,6 +2422,8 @@ KVView Model::kv_base(int ai) {
     Impl& I = *im;
     KVView kv;
     kv.int8 = opt.kv_int8;
+    const int BLK = kvs_block(hp.n_kv);
+    kv.half = BLK / 2;
     const size_t layer = (size_t)ai * I.kv_rows * hp.n_kv * I.kv_row_bytes;
     kv.k = (uint8_t*)I.kcache + layer;
     kv.v = (uint8_t*)I.vcache + layer;
@@ -1869,14 +2432,14 @@ KVView Model::kv_base(int ai) {
     kv.ring = K.ring;
     kv.lo = K.lo[ai];
     kv.slot = K.slot_of + (size_t)ai * K.blocks;
-    kv.ck = K.pool + K.pool_bytes / 256 * 256 - (size_t)(ai + 1) * KVS_BLOCK;
-    kv.cv = kv.ck + KVS_HALF;
-    kv.cstep = -(long)K.n_attn * KVS_BLOCK;
+    kv.ck = K.pool + K.pool_bytes / 256 * 256 - (size_t)(ai + 1) * BLK;
+    kv.cv = kv.ck + kv.half;
+    kv.cstep = -(long)K.n_attn * BLK;
     kv.sk = (uint8_t*)I.iscore;
-    kv.sv = kv.sk + (size_t)K.stage * KVS_HALF;
+    kv.sv = kv.sk + (size_t)K.stage * kv.half;
     kv.pages = K.d_pt;
-    kv.hstep = (size_t)K.n_attn * KVS_BLOCK;
-    kv.hoff = (size_t)ai * KVS_BLOCK;
+    kv.hstep = (size_t)K.n_attn * BLK;
+    kv.hoff = (size_t)ai * BLK;
     return kv;
 }
 
@@ -1886,11 +2449,11 @@ void Model::need_pages(int n) {
     const size_t want = (size_t)(n + PAGE_TOKENS - 1) / PAGE_TOKENS, had = K.pages.size();
     if (want <= had) return;
     while (K.pages.size() < want) {
-        const int id = store->get(SlabStore::PAGE, true);
+        const int id = pstore->get(SlabStore::PAGE, true);
         if (id < 0)
             throw std::runtime_error(fmt("out of system memory for older K/V at %d tokens (%.1f GB held, %.1f GB available)", n,
-                                         store->used() / 1e9, mem_available() / 1e9));
-        K.h_pt[K.pages.size()] = store->ptr(id);
+                                         pstore->used() / 1e9, mem_available() / 1e9));
+        K.h_pt[K.pages.size()] = pstore->ptr(id);
         K.pages.push_back(id);
     }
     CK(cudaMemcpyAsync(K.d_pt + had, K.h_pt + had, (want - had) * 8, cudaMemcpyHostToDevice, im->st));
@@ -1903,7 +2466,7 @@ void Model::write_out(int ai, int end) {
     need_pages(end);
     const int b0 = K.flushed[ai] / 4, b1 = end / 4;
     kvs_write_out(kv_base(ai), b0, b1, im->st);
-    kvs_keys(im->pk + (size_t)ai * (PK_GROUP / 4), im->kst, K.d_pt, page_keys_at(K.n_attn) + (size_t)ai * PAGE_BLOCKS * 512, b0, b1, true, im->st);
+    kvs_keys(im->pk + (size_t)ai * pk_group(), im->kst, K.d_pt, page_keys_at(K.n_attn, kvs_block(hp.n_kv)) + (size_t)ai * pk_group(), b0, b1, true, im->st);
     K.flushed[ai] = end;
 }
 
@@ -1942,6 +2505,13 @@ void Model::kv_attend(const KVView& kv0, int ai, int T, int pos0, const int* dpo
 // The ring holds the rows [lo, end). Going on from pos: cached blocks and written-out rows from pos on are void, and the ring gets back
 // the rows before pos that it can hold (from system memory, where everything below lo is), as if the sequence had just reached pos.
 void Model::rollback(int pos) {
+    {
+        Both both(peer.get(), [=](Model& m) { m.rollback1(pos); });
+        rollback1(pos);
+    }
+    give_back();
+}
+void Model::rollback1(int pos) {
     Impl& I = *im;
     Impl::Stream& K = I.ks;
     if (!K.on) return;
@@ -1956,12 +2526,12 @@ void Model::rollback(int pos) {
     }
     // pages past pos go back; the one pos is in must be this sequence's own
     const size_t np = (size_t)(pos + PAGE_TOKENS - 1) / PAGE_TOKENS;
-    const bool copy = pos % PAGE_TOKENS && K.pages.size() >= np && store->refs(K.pages[np - 1]) > 1;
+    const bool copy = pos % PAGE_TOKENS && K.pages.size() >= np && pstore->refs(K.pages[np - 1]) > 1;
     if (K.pages.size() > np || copy) CK(cudaStreamSynchronize(I.st));
-    for (; K.pages.size() > np; K.pages.pop_back()) store->unref(K.pages.back());
+    for (; K.pages.size() > np; K.pages.pop_back()) pstore->unref(K.pages.back());
     if (copy) {
         K.pages[np - 1] = own_page(K.pages[np - 1]);
-        K.h_pt[np - 1] = store->ptr(K.pages[np - 1]);
+        K.h_pt[np - 1] = pstore->ptr(K.pages[np - 1]);
         CK(cudaMemcpyAsync(K.d_pt + np - 1, K.h_pt + np - 1, 8, cudaMemcpyHostToDevice, I.st));
     }
 }
@@ -1982,6 +2552,7 @@ std::vector<std::pair<std::string, double>> Model::prof_take(int* calls) {
 #endif
 
 std::vector<int> Model::park_seq(int pos) {
+    Both both(peer.get(), [=](Model& m) { m.park_seq(pos); });
     Impl::Stream& K = im->ks;
     // the last block may be open: its rows so far go out with it, its raw index keys are part of the state snapshot
     for (int ai = 0; ai < K.n_attn; ++ai) write_out(ai, (pos + 3) / 4 * 4);
@@ -1992,6 +2563,7 @@ std::vector<int> Model::park_seq(int pos) {
 }
 
 std::vector<int> Model::share_pages(int pos) {
+    Both both(peer.get(), [=](Model& m) { m.share_pages(pos); });
     Impl::Stream& K = im->ks;
     for (int ai = 0; ai < K.n_attn; ++ai) {
         write_out(ai, pos / 4 * 4);
@@ -2003,7 +2575,7 @@ std::vector<int> Model::share_pages(int pos) {
     CK(cudaStreamSynchronize(im->st));
     const size_t np = (size_t)(pos + PAGE_TOKENS - 1) / PAGE_TOKENS;
     std::vector<int> p(K.pages.begin(), K.pages.begin() + np);
-    for (int id : p) store->ref(id);
+    for (int id : p) pstore->ref(id);
     return p;
 }
 
@@ -2012,14 +2584,21 @@ size_t Model::page_count() const { return im->ks.pages.size(); }
 
 // a private copy of a page that others use too; gives up one reference to the original
 int Model::own_page(int id) {
-    const int c = store->get(SlabStore::PAGE, true);
+    const int c = pstore->get(SlabStore::PAGE, true);
     if (c < 0) throw std::runtime_error("out of system memory for a conversation's last page");
-    memcpy(store->ptr(c), store->ptr(id), store->slab_bytes(SlabStore::PAGE));
-    store->unref(id);
+    memcpy(pstore->ptr(c), pstore->ptr(id), pstore->slab_bytes(SlabStore::PAGE));
+    pstore->unref(id);
     return c;
 }
 
 void Model::resume_seq(const std::vector<int>& from, int pos, const int* tokens, bool taken) {
+    {
+        Both both(peer.get(), [&from, pos, tokens, taken](Model& m) { m.resume_seq1(from, pos, tokens, taken); });
+        resume_seq1(from, pos, tokens, taken);
+    }
+    give_back();
+}
+void Model::resume_seq1(const std::vector<int>& from, int pos, const int* tokens, bool taken) {
     Impl& I = *im;
     Impl::Stream& K = I.ks;
     reset();
@@ -2029,21 +2608,76 @@ void Model::resume_seq(const std::vector<int>& from, int pos, const int* tokens,
     if (from.size() < np) throw std::runtime_error("resume: pages missing");
     for (size_t i = 0; i < np; ++i) {
         int id = from[i];
-        store->ref(id);
-        if (i + 1 == np && pos % PAGE_TOKENS && store->refs(id) > (taken ? 2 : 1)) id = own_page(id);  // this sequence will write in it
-        K.h_pt[i] = store->ptr(id);
+        pstore->ref(id);
+        if (i + 1 == np && pos % PAGE_TOKENS && pstore->refs(id) > (taken ? 2 : 1)) id = own_page(id);  // this sequence will write in it
+        K.h_pt[i] = pstore->ptr(id);
         K.pages.push_back(id);
     }
     CK(cudaMemcpyAsync(K.d_pt, K.h_pt, np * 8, cudaMemcpyHostToDevice, I.st));
     const int a = (std::max(0, pos - K.ring + 4) + 3) / 4 * 4;
     for (int ai = 0; ai < K.n_attn; ++ai) {
-        kvs_keys(I.pk + (size_t)ai * (PK_GROUP / 4), I.kst, K.d_pt, page_keys_at(K.n_attn) + (size_t)ai * PAGE_BLOCKS * 512, 0, pos / 4, false, I.st);
+        kvs_keys(I.pk + (size_t)ai * pk_group(), I.kst, K.d_pt, page_keys_at(K.n_attn, kvs_block(hp.n_kv)) + (size_t)ai * pk_group(), 0, pos / 4, false, I.st);
         kvs_read_in(kv_base(ai), a / 4, (pos + 3) / 4, I.st);
         K.lo[ai] = a;
         K.flushed[ai] = pos / 4 * 4;
         // the caches are empty; those slots whose memory the keys took are gone
-        K.cur[ai] = std::min(K.slots, pool_slots(K.pool_bytes / 256 * 256, K.n_attn, pos));
+        K.cur[ai] = std::min(K.slots, pool_slots(K.pool_bytes / 256 * 256, K.n_attn, pos, kvs_block(hp.n_kv)));
     }
+}
+
+// The experts of a prompt chunk with expert streaming. The missing ones (C) take the slots of experts this chunk does not need and, where those
+// are too few, of the needed ones with the fewest tokens (A). So: A first, then C is copied in by the copy engine while the others (B)
+// are computed, then C. gate and up go before down, each with its own copy, so that two copies hide behind two computations.
+// The same tiles, the same kernels and the same sums as without streaming (ffn_layer_t<false>).
+void Model::ex_prompt(const Layer& L, int T) {
+    Impl& I = *im;
+    Experts& X = I.ex;
+    cudaStream_t st = I.st;
+    const int E = hp.n_embd, NU = hp.n_used, NE = hp.n_expert;
+    static const int etiny = std::min(env_int("NEO_ETINY", 8), 8), ebt = env_int("NEO_EBT", 0);
+    const bool ec = gemm_c_expert(L.gate_e) && gemm_c_expert(L.up_e) && gemm_c_expert(L.down_e);
+    const int MBT = T >= 768 ? (ebt ? ebt : ec ? 64 : 32) : 16;
+    const bool mix = etiny > 0 && T * NU <= 32 * 1024 && gemm_small_ok(L.gate_e) && gemm_small_ok(L.up_e) && gemm_small_ok(L.down_e);
+    const int moff = mix ? moe_mix_off(T, NU, NE, MBT) : moe_max_tiles(T, NU, NE, MBT);
+    if (mix) {
+        moe_build_tiles_mixed(I.eid, T, NU, NE, MBT, etiny, I.pairs, I.xrow_tok, I.tiles, I.ntiles, st);
+    } else {
+        moe_build_tiles(I.eid, T, NU, NE, MBT, I.pairs, I.xrow_tok, I.tiles, I.ntiles, st);
+        CK(cudaMemsetAsync(I.ntiles + 1, 0, 4, st));
+    }
+    const ExPlan p = ex_plan_prompt(X, L.index, I.eid, T * NU, I.tiles, I.ntiles, moff, st);  // waits for the card
+    MARK("ex_plan");
+    auto gt = [&](const DW& w, const float* x, int ldx, const int* xr, float* y, int ldy, int xn, bool prep, int k) {  // k: A, B or C
+        const GTile* tl = X.tiles[k];
+        const int* tn = X.nt[k];
+        gemm_tiles(w, x, ldx, xr, y, ldy, I.pairs, tl, tn, moff, 0, st, MBT, 1, nullptr, 0, xn, prep);
+        if (mix) gemm_tiles(w, x, ldx, xr, y, ldy, I.pairs, tl + moff, tn + 1, NE, 0, st, 8, 1, nullptr, 0, xn, false);
+    };
+    bool prep = true;
+    auto gu = [&](int k) {
+        gt(L.gate_e, I.mixed, E, I.xrow_tok, I.eg, hp.n_ff, T, prep, k);
+        gt(L.up_e, I.mixed, E, I.xrow_tok, I.eu, hp.n_ff, T, false, k);
+        prep = false;
+    };
+    auto dn = [&](int k) {
+        gt(L.down_e, I.eh, hp.n_ff, I.pairs, I.yp, E, T * NU, prep, k);
+        prep = false;
+    };
+    if (p.a) gu(0);
+    ex_copy(X, L.index, p, 0, 2, st);
+    gu(1);
+    if (p.c) ex_wait(X, 0, st), gu(2);
+    silu_mul(I.eg, I.eu, I.eh, T * NU * hp.n_ff, st);
+    prep = true;
+    if (p.a) dn(0);
+    ex_copy(X, L.index, p, 2, 3, st);
+    dn(1);
+    if (p.c) ex_wait(X, 1, st), dn(2);
+    moe_combine(I.yp, I.ew, I.moe, T, NU, E, st);
+}
+void Model::expert_stats(long long* out) {
+    for (int i = 0; i < 16; ++i) out[i] = 0;
+    if (im->ex.on) CK(cudaMemcpy(out, im->ex.cnt, 128, cudaMemcpyDeviceToHost));
 }
 
 Model::KvStats Model::kv_stats() {
@@ -2083,7 +2717,7 @@ void Model::attn_layer(const Layer& L, int T, int pos0, bool sparse, bool graph,
             kvs.push_back(kv_view(ai, s.T, s.pos0));
             qsa_prep(I.qf + (size_t)s.c * L.wq.M, I.kk + (size_t)s.c * KK, I.vv + (size_t)s.c * KK, L.q_norm, L.k_norm, I.qatt + (size_t)s.c * HH,
                      kvs.back(), dp, s.T, hp.n_head, hp.n_kv, hp.eps, hp.rope_base, hp.n_rot, I.max_T, hp.rope_sections, st);
-            float* pk = I.pk + (size_t)ai * (I.ks.on ? PK_GROUP / 4 : (size_t)nvmax * ID);
+            uint8_t* pk = I.pk + (size_t)ai * (I.ks.on ? pk_group() : pk_layer(opt.max_ctx));
             idx_pool(I.kraw + (size_t)s.c * ID, I.ring + (size_t)ai * 8 * ID, pk, I.kst, L.idx_k_norm, dp, s.T, hp.eps, hp.rope_base, hp.n_rot,
                      I.max_T, I.d_pos_all, opt.max_ctx, hp.rope_sections, st);
         }
@@ -2095,7 +2729,7 @@ void Model::attn_layer(const Layer& L, int T, int pos0, bool sparse, bool graph,
             const bool sp = is_sparse(s);
             int* cl = I.cells + (size_t)s.c * I.lmax;
             if (sp) {
-                const float* pk = I.pk + (size_t)ai * (I.ks.on ? PK_GROUP / 4 : (size_t)nvmax * ID);
+                const uint8_t* pk = I.pk + (size_t)ai * (I.ks.on ? pk_group() : pk_layer(opt.max_ctx));
                 idx_select(I.qidx + (size_t)s.c * hp.idx_heads * ID, L.idx_q_norm, pk, I.kst, I.iscore, I.iscore_cap, nvmax, cl, I.ncell + s.c, dp,
                            s.pos0, s.T, hp.idx_heads, hp.idx_topk / hp.kpool, I.lmax, hp.eps, hp.rope_base, hp.n_rot, I.max_T,
                            hp.rope_sections, st);
@@ -2112,7 +2746,8 @@ void Model::attn_layer(const Layer& L, int T, int pos0, bool sparse, bool graph,
         mmj(segs, L.wo, I.att_o, I.blk_out, T, E, st);
         return;
     }
-    if (!kv_only) mm(L.wq, I.mixed, I.qf, T, (int)L.wq.M, st);
+    if (I.half) I.half->in([&](int a, int n) { mm(L.wq, I.mixed + (size_t)a * E, I.qf + (size_t)a * L.wq.M, n, (int)L.wq.M, st); });
+    else if (!kv_only) mm(L.wq, I.mixed, I.qf, T, (int)L.wq.M, st);
     MARKF("f_wq");
      // kv_only: qsa_prep's query output is not used
     mm(L.wk, I.mixed, I.kk, T, (int)L.wk.M, st);
@@ -2125,7 +2760,7 @@ void Model::attn_layer(const Layer& L, int T, int pos0, bool sparse, bool graph,
     // indexer: pool the blocks this chunk completes; select blocks once a token sees more than the budget
     const int ID = hp.idx_dim;
     const int nvmax = opt.max_ctx / 4 + 1;
-    float* pk = I.pk + (size_t)ai * (I.ks.on ? PK_GROUP / 4 : (size_t)nvmax * ID);
+    uint8_t* pk = I.pk + (size_t)ai * (I.ks.on ? pk_group() : pk_layer(opt.max_ctx));
     MARKF("f_a_prep");
     mm(L.idx_k, I.mixed, I.kraw, T, ID, st);
     MARKF("f_idx_k");
@@ -2133,6 +2768,28 @@ void Model::attn_layer(const Layer& L, int T, int pos0, bool sparse, bool graph,
              I.max_T, I.d_pos_all, opt.max_ctx, hp.rope_sections, st);
     MARK("a_idxpool");
     if (kv_only) return;
+    static const int sel_split = env_int("NEO_DUO_SEL", 1);
+    if (I.half && sel_split && sparse && kv.lo == 0 && kv.int8) {  // each card selects for its own rows, and attends for them while the lists travel
+        DuoHalf& H = *I.half;
+        const int a = H.own.a, n = H.own.n;
+        mm(L.idx_q, I.mixed + (size_t)a * E, I.qidx + (size_t)a * hp.idx_heads * ID, n, hp.idx_heads * ID, st);
+        MARKF("f_idx_q");
+        idx_select(I.qidx + (size_t)a * hp.idx_heads * ID, L.idx_q_norm, pk, I.kst, I.iscore, I.iscore_cap, nvmax, I.cells + (size_t)a * I.lmax,
+                   I.ncell + a, dpos + a, pos0 + a, n, hp.idx_heads, hp.idx_topk / hp.kpool, I.lmax, hp.eps, hp.rope_base, hp.n_rot, I.max_T,
+                   hp.rope_sections, st);
+        const unsigned c0 = H.start(I.cells, I.lmax), c1 = H.start(I.ncell, 1);
+        MARK("a_select");
+        for (int k = 0; k < 2; ++k) {
+            const DuoHalf::Rows& r = k ? H.oth : H.own;
+            if (k) H.finish(c0), H.finish(c1);
+            qsa_attend(I.qatt, kv, I.att_o, I.part, pos0, dpos + 3 * I.max_T, T, hp.n_head, hp.n_kv, 1.0f / sqrtf((float)hp.head_dim), st, I.cells,
+                       I.ncell, I.lmax, 0, r.a, r.a + r.n, k);
+        }
+        MARK("a_attend");
+        gate_sigmoid_mul(I.att_o, I.qf, T, hp.n_head, hp.head_dim, st);
+        H.out(I.blk_out, [&](int a, int n) { mm(L.wo, I.att_o + (size_t)a * L.wo.K, I.blk_out + (size_t)a * E, n, E, st); });
+        return;
+    }
     if (sparse) {
         mm(L.idx_q, I.mixed, I.qidx, T, hp.idx_heads * ID, st);
         MARKF("f_idx_q");
@@ -2165,22 +2822,118 @@ void Model::attn_layer(const Layer& L, int T, int pos0, bool sparse, bool graph,
     MARK("a_attend");
     gate_sigmoid_mul(I.att_o, I.qf, T, hp.n_head, hp.head_dim, st);
     MARKF("f_att_gate");
-    mm(L.wo, I.att_o, I.blk_out, T, E, st);
+    if (I.half) I.half->out(I.blk_out, [&](int a, int n) { mm(L.wo, I.att_o + (size_t)a * L.wo.K, I.blk_out + (size_t)a * E, n, E, st); });
+    else I.mail_arm(T), mm(L.wo, I.att_o, I.blk_out, T, E, st);
 }
 
-void Model::ffn_layer(const Layer& L, int T) {
+// The expert matrices of a model that streams them: to system memory as the kernels read them, by way of the card (whose slots
+// serve as the scratch), and the first experts into the slots.
+void Model::load_experts(const std::vector<const GTensor*>& up, std::map<std::string, const uint8_t*>& dev, std::map<std::string, uint32_t>& ls_t, int n_all) {
+    Impl& I = *im;
+    Experts& X = I.ex;
+    const double t0 = now_s();
+    std::vector<const GTensor*> ts;
+    size_t bytes = 0;
+    for (auto* t : up)
+        if (t->name.find("_exps.weight") != std::string::npos) ts.push_back(t), bytes += (t->nbytes + 4095) / 4096 * 4096;
+    X.host = host_experts(I.file, bytes);
+    X.layers = n_all;
+    X.L.assign(n_all, {});
+    size_t off = 0;
+    for (auto* t : ts) {
+        const int il = atoi(t->name.c_str() + 4), k = t->name.find("ffn_gate_") != std::string::npos ? 0 : t->name.find("ffn_up_") != std::string::npos ? 1 : 2;
+        const size_t eb = t->nbytes / EX_N;
+        if (t->ne[2] != EX_N || eb % 16) throw std::runtime_error("expert streaming: unexpected shape of " + t->name);
+        uint8_t* dst = I.arena + I.arena_used;
+        I.arena_used += (X.slots * eb + 255) / 256 * 256;
+        HostExperts::Mat& M = X.host->mats[t->name];
+        uint8_t* h = X.host->p + off;
+        if (!M.filled) {
+            M.off = off, M.eb = eb, M.type = t->type;
+            const bool gu = k < 2;
+            std::vector<uint8_t> m;
+            for (int e0 = 0; e0 < EX_N; e0 += X.slots) {
+                const int n = std::min(X.slots, EX_N - e0);
+                const uint8_t* src = t->data + e0 * eb;
+                if (t->iq1s) {
+                    m.resize(n * eb);
+                    iq1s_to_m(t->iq1s + e0 * eb / 56 * 50, m.data(), n * eb / 56);
+                    src = m.data();
+                }
+                memcpy(h + e0 * eb, src, n * eb);  // pinned: the copy to the card is at full speed from there
+                CK(cudaMemcpyAsync(dst, h + e0 * eb, n * eb, cudaMemcpyHostToDevice, I.st));
+                uint32_t ty = t->type;
+                const int64_t rows = t->ne[1] * n;
+                if (!env_int("NEO_MOE_GROUPED", 0) && t->ne[0] == (gu ? 2048 : 512)) {
+                    if (ty == T_IQ3_S && env_int("NEO_I3L", 1)) ty = i3l_repack(dst, t->ne[0], rows, I.st);
+                    else if (d2l_of(ty) && env_int("NEO_D2L", 1)) ty = d2l_repack(ty, dst, t->ne[0], rows, I.st);
+                }
+                if (env_int("NEO_GEMM_H2", 1)) {
+                    DW w = to_dw(*t, dst);
+                    w.type = ty, w.E = n;
+                    CK(cudaStreamSynchronize(I.st));  // the check runs on the default stream: the matrix has to be there (a repack waits, not every type has one)
+                    gemm_h2_check(w, t->name.c_str());
+                }
+                CK(cudaMemcpyAsync(h + e0 * eb, dst, n * eb, cudaMemcpyDeviceToHost, I.st));
+                CK(cudaStreamSynchronize(I.st));
+                M.type = ty;
+            }
+            M.filled = true;
+        } else if (M.eb != eb || M.off != off) {
+            throw std::runtime_error("expert streaming: the shared copy is of another file");
+        }
+        CK(cudaMemcpyAsync(dst, h, X.slots * eb, cudaMemcpyHostToDevice, I.st));
+        off += (t->nbytes + 4095) / 4096 * 4096;
+        dev[t->name] = dst;
+        if (M.type != t->type) ls_t[t->name] = M.type;
+        X.L[il].host[k] = h, X.L[il].dev[k] = dst, X.L[il].eb[k] = eb;
+    }
+    CK(cudaStreamSynchronize(I.st));
+    fprintf(stderr, "neo: %zu expert matrices (%.2f GB) in system memory, every row checked (%.1f s)%c", ts.size(), bytes / 1e9, now_s() - t0, 10);
+}
+
+void Model::ffn_layer(const Layer& L, int T) { im->ex.on ? ffn_layer_t<true>(L, T) : ffn_layer_t<false>(L, T); }
+
+template <bool X>  // X: experts are streamed
+void Model::ffn_layer_t(const Layer& L, int T) {
     Impl& I = *im;
     cudaStream_t st = I.st;
     const int E = hp.n_embd;
+    float* sho = I.sh_o;
     const bool srf = T < g_gemm_min && g_fused_shared && shared_router_fusable(L.gate_sh, L.up_sh, L.down_sh, L.router);
     if (srf)
         shared_gu_router(L.gate_sh, L.up_sh, L.sh_gate, L.router, I.mixed, I.sh_h, I.sg, I.rlog, T, st);
-    else
+    else if (I.half) {  // the shared expert too, before the others: its rows lie behind theirs
+        // eg, eu and eh are laid out for the largest step, not for this one
+        float* const s0 = I.qkvz + std::max((size_t)3 * I.max_T * hp.n_used * hp.n_ff, (size_t)T * E * hp.hc);
+        const int F = hp.n_ff_sh;
+        sho = s0 + (size_t)2 * T * F;
+        unsigned rt[2] = {};
+        DW sgw;
+        sgw.type = T_F32, sgw.K = E, sgw.M = 1, sgw.d = (const uint8_t*)L.sh_gate, sgw.row_bytes = (size_t)E * 4;
+        I.half->in([&](int a, int n) {
+            const float* x = I.mixed + (size_t)a * E;
+            float *sg = s0 + (size_t)a * F, *su = sg + (size_t)T * F, *sh = I.sh_h + (size_t)a * F;
+            if (a == I.half->own.a) {  // the routing of the other rows comes from the other card
+                mm(L.router, x, I.rlog + (size_t)a * hp.n_expert, n, hp.n_expert, st);
+                router_topk(I.rlog + (size_t)a * hp.n_expert, I.eid + (size_t)a * hp.n_used, I.ew + (size_t)a * hp.n_used, n, hp.n_expert, hp.n_used, st);
+                rt[0] = I.half->start(I.eid, hp.n_used), rt[1] = I.half->start(I.ew, hp.n_used);
+            }
+            mm(L.gate_sh, x, sg, n, F, st);
+            mm(L.up_sh, x, su, n, F, st, 0, true);
+            silu_mul(sg, su, sh, n * F, st);
+            mm(L.down_sh, sh, sho + (size_t)a * E, n, E, st);
+            mm(sgw, x, I.sg + a, n, 1, st);
+        });
+        I.half->finish(rt[0]), I.half->finish(rt[1]);
+        MARKF("f_router_shared");
+    } else
         { MARKF("f_hc_mix"); mm(L.router, I.mixed, I.rlog, T, hp.n_expert, st); MARKF("f_router_mm"); }
-    router_topk(I.rlog, I.eid, I.ew, T, hp.n_expert, hp.n_used, st);
+    if (!I.half) router_topk(I.rlog, I.eid, I.ew, T, hp.n_expert, hp.n_used, st);
     MARK("router");
     static const char* dump_eid = getenv("NEO_DUMP_EIDS");  // test: append each prompt chunk's expert ids to a file
-    if (dump_eid && T >= g_gemm_min) {
+    static const int dump_min = env_int("NEO_DUMP_EIDS_MIN", g_gemm_min);
+    if (dump_eid && T >= dump_min && !opt.rank) {
         std::vector<int> ids((size_t)T * hp.n_used);
         CK(cudaStreamSynchronize(st));
         CK(cudaMemcpy(ids.data(), I.eid, ids.size() * 4, cudaMemcpyDeviceToHost));
@@ -2190,15 +2943,19 @@ void Model::ffn_layer(const Layer& L, int T) {
         fwrite(ids.data(), 4, ids.size(), f);
         fclose(f);
     }
-    if (T >= g_gemm_min) {
+    if (X && T >= g_gemm_min) {
+        ex_prompt(L, T);
+    } else if (T >= g_gemm_min) {
         // tokens grouped by expert, 64-token tiles
         // about T*8/256 tokens per expert: 32-token tiles once that reaches ~24, else 16
         // NEO_ETINY=n (<= 8): an expert's last tile of at most n tokens goes to k_gemmS (gemms.cuh), the rest to k_gemmN
         static const int etiny = std::min(env_int("NEO_ETINY", 8), 8);
+        static const int ebt_env = env_int("NEO_EBT_MIN", 0);
+        const int ebt_min = ebt_env ? ebt_env : opt.link ? 17 : 768;
         static const int ebt = env_int("NEO_EBT", 0);  // test: expert tile width from 768 tokens on (0: 32)
         // k_gemmC (NEO_GN_CE) takes tiles of 64 and computes only the token columns a tile fills
         const bool ec = gemm_c_expert(L.gate_e) && gemm_c_expert(L.up_e) && gemm_c_expert(L.down_e);
-        const int NU = hp.n_used, MBT = T >= 768 ? (ebt ? ebt : ec ? 64 : 32) : 16, mt = moe_max_tiles(T, NU, hp.n_expert, MBT);
+        const int NU = hp.n_used, MBT = T >= ebt_min ? (ebt ? ebt : ec ? 64 : 32) : 16, mt = moe_max_tiles(T, NU, hp.n_expert, MBT);
         if (etiny > 0 && T * NU <= 32 * 1024 && gemm_small_ok(L.gate_e) && gemm_small_ok(L.up_e) && gemm_small_ok(L.down_e)) {
             const int moff = moe_mix_off(T, NU, hp.n_expert, MBT);
             moe_build_tiles_mixed(I.eid, T, NU, hp.n_expert, MBT, etiny, I.pairs, I.xrow_tok, I.tiles, I.ntiles, st);
@@ -2228,15 +2985,25 @@ void Model::ffn_layer(const Layer& L, int T) {
         } else {
             moe_build_tiles(I.eid, T, NU, hp.n_expert, MBT, I.pairs, I.xrow_tok, I.tiles, I.ntiles, st);
             gemm_tiles(L.gate_e, I.mixed, E, I.xrow_tok, I.eg, hp.n_ff, I.pairs, I.tiles, I.ntiles, mt, 0, st, MBT, 1, nullptr, 0, T);
+            MARKF("f_e_gate");
             gemm_tiles(L.up_e, I.mixed, E, I.xrow_tok, I.eu, hp.n_ff, I.pairs, I.tiles, I.ntiles, mt, 0, st, MBT, 1, nullptr, 0, T,
                        false);
+            MARKF("f_e_up");
             silu_mul(I.eg, I.eu, I.eh, T * NU * hp.n_ff, st);
             gemm_tiles(L.down_e, I.eh, hp.n_ff, I.pairs, I.yp, E, I.pairs, I.tiles, I.ntiles, mt, 0, st, MBT, 1, nullptr, 0, T * NU);
         }
         MARKF("f_e_pre_comb");
+        if (I.half) {
+            I.half->out(I.moe, [&](int a, int n) {
+                if (NU == 8) return moe_combine_shared(I.yp + (size_t)a * NU * E, I.ew + (size_t)a * NU, sho + (size_t)a * E, I.sg + a, I.moe + (size_t)a * E, n, E, st);
+                moe_combine(I.yp + (size_t)a * NU * E, I.ew + (size_t)a * NU, I.moe + (size_t)a * E, n, NU, E, st);
+                ffn_combine(I.moe + (size_t)a * E, sho + (size_t)a * E, I.sg + a, n, E, st);
+            });
+            return;
+        }
         moe_combine(I.yp, I.ew, I.moe, T, NU, E, st);
         MARKF("f_e_comb");
-    } else if (T >= 2 && g_moe_grouped) {
+    } else if (!X && T >= 2 && g_moe_grouped && !moe_halves(L.gate_e, L.down_e)) {
         // a window: tokens grouped by expert, each expert read once
         const int NU = hp.n_used, mt = std::min(hp.n_expert, T * NU);
         moe_build_tiles(I.eid, T, NU, hp.n_expert, 16, I.pairs, I.xrow_tok, I.tiles, I.ntiles, st);
@@ -2246,11 +3013,23 @@ void Model::ffn_layer(const Layer& L, int T) {
         moe_combine(I.yp, I.ew, I.moe, T, NU, E, st);
     } else {
         const int NU = hp.n_used;
-        moe_gate_up(L.gate_e, L.up_e, I.mixed, I.eid, I.eh, T, NU, st);
-        moe_down(L.down_e, I.eh, I.eid, I.ew, I.moe, T, NU, st);
+        const int* id = I.eid;
+        if constexpr (X) {
+            ex_load(I.ex, L.index, I.eid, T * NU, I.ex.ids, st);
+            id = I.ex.ids;
+            MARK("ex_load");
+        }
+        if (!X && moe_window_ok(L.gate_e, L.up_e, L.down_e, T, NU)) {
+            moe_window(L.gate_e, L.up_e, L.down_e, I.mixed, id, I.eh, I.yp, T, I.pairs, I.tiles, I.ntiles, st);
+            moe_combine(I.yp, I.ew, I.moe, T, NU, E, st);
+        } else {
+            moe_gate_up(L.gate_e, L.up_e, I.mixed, id, I.eh, T, NU, st);
+            moe_down(L.down_e, I.eh, id, I.ew, I.moe, T, NU, st);
+        }
     }
     MARK("experts");
     if (srf) {
+        I.mail_arm(T);
         shared_down_q8l(L.down_sh, I.sh_h, I.sg, I.moe, T, st);
         return;
     }
@@ -2284,6 +3063,7 @@ namespace neo {
 
 // replay the first n tokens of the last deferred forward into the recurrent state (GDN conv + delta, PLE conv)
 void Model::commit(int n) {
+    Both both(peer.get(), [=](Model& m) { m.commit(n); });
     Impl& I = *im;
     cudaStream_t st = I.st;
     const int C = 2 * hp.ssm_kh * hp.ssm_state + hp.ssm_vh * hp.ssm_state;
@@ -2291,7 +3071,13 @@ void Model::commit(int n) {
     I.SeqState::lg_gen = I.penalized ? -1 : I.Impl::lg_gen;
     I.lg_pos = I.win_pos0 + n;
     I.lg_row = I.col0 + n - 1;
-    for (int il = 0; il < hp.n_layer; ++il) {
+    const bool kept = n <= I.kept && !I.col0;
+    I.kept = 0;
+    if (kept) {
+        std::swap(I.ssm_state, I.ssm_alt[n - 1]);
+        gdn_conv_commit(I.conv_state, I.pend_x, (int)std::count_if(layers.begin(), layers.begin() + hp.n_layer, [](const Layer& L) { return L.recr; }), Impl::GRAPH_T, n, C, st);
+    }
+    for (int il = 0; il < hp.n_layer && !kept; ++il) {
         const Layer& L = layers[il];
         if (!L.recr) continue;
         const int ri = I.recr_index[il];
@@ -2329,14 +3115,14 @@ void Model::mtp_forward(const int* tokens, int T, int pos0, const float* h_dev, 
                       !memcmp(I.rows_tok.data(), tokens, (size_t)T * sizeof(int));
     if (!same)
         for (int t = 0; t < T; ++t)
-            memcpy(I.h_rows + (size_t)t * E, I.embd + (size_t)real_tok(tokens[t]) * E * 2, E * 2);
+            memcpy((uint8_t*)I.h_rows + (size_t)t * tok_rb, I.embd + (size_t)real_tok(tokens[t]) * tok_rb, tok_rb);
     fill_positions(pos0, T);  // the same positions as the main model's cells
     // four separate blocks of max_ctx, not one contiguous run
     for (int k = 0; k < 4; ++k)
         CK(cudaMemcpyAsync(I.d_pos_all + (size_t)k * opt.max_ctx, I.h_pos_all + (size_t)k * opt.max_ctx,
                            (size_t)(pos0 + T) * sizeof(int), cudaMemcpyHostToDevice, st));
     if (!same) {
-        CK(cudaMemcpyAsync(I.d_rows, I.h_rows, (size_t)T * E * 2, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(I.d_rows, I.h_rows, (size_t)T * tok_rb, cudaMemcpyHostToDevice, st));
         I.rows_ok = false;
     }
     // four separate blocks of max_T, not one contiguous run of 4*T
@@ -2377,7 +3163,20 @@ void Model::mtp_body(int T, int pos0, bool sparse, bool logits, bool graph, bool
     cudaStream_t st = I.st;
     const int E = hp.n_embd, HC = hp.hc * E, n_lo = hp.hc_lr;
     const Layer& L = layers[hp.n_layer];
-    bf16_rows_to_f32(I.d_rows, I.x0, T * E, st);
+    rows_f32(T);
+    if (I.mtp_split) {
+        const int a = I.mtp_a, n = I.mtp_n;
+        mtp_prep(I.x0 + (size_t)a * E, I.mtp_hin + (size_t)a * HC, L.enorm, L.hnorm, I.eh_in, n, E, hp.hc, hp.eps, st);
+        mm(L.eh_proj, I.eh_in, I.res, n * hp.hc, E, st);
+        hc_norm(I.res, L.hc_attn_norm, I.xn, n, E, hp.hc, hp.eps, st);
+        mm(L.hc_attn_di, I.xn, I.li, n, (int)L.hc_attn_di.M, st);
+        hc_lo(I.li, (int)L.hc_attn_di.M, n_lo, hp.hc, L.hc_attn_di.M > n_lo, I.lo, I.inject, n, st);
+        mm(L.hc_attn_up, I.lo, I.gate, n, HC, st);
+        hc_mix(I.xn, I.gate, I.mixed + (size_t)a * E, n, E, hp.hc, st);
+        duo_give(*opt.link, opt.rank, I.mixed, E, a, n, st);
+        attn_layer(L, T, pos0, sparse, graph, nullptr, true);
+        return;
+    }
     mtp_prep(I.x0, I.mtp_hin, L.enorm, L.hnorm, I.eh_in, T, E, hp.hc, hp.eps, st);
     mm(L.eh_proj, I.eh_in, I.res, T * hp.hc, E, st);
     auto hc_pre = [&](const float* nw, const DW& di, const DW& upw) {
@@ -2396,9 +3195,11 @@ void Model::mtp_body(int T, int pos0, bool sparse, bool logits, bool graph, bool
     hc_pre(L.hc_attn_norm, L.hc_attn_di, L.hc_attn_up);
     attn_layer(L, T, pos0, sparse, graph, nullptr, kv_only);
     if (kv_only) return;
+    share_out(I.blk_out, T);
     hc_post(I.res, I.blk_out, I.inject, T, E, hp.hc, st);
     hc_pre(L.hc_ffn_norm, L.hc_ffn_di, L.hc_ffn_up);
     ffn_layer(L, T);
+    share_out(I.moe, T);
     hc_post(I.res, I.moe, I.inject, T, E, hp.hc, st);
     CK(cudaMemcpyAsync(I.mtp_hout, I.res, (size_t)T * HC * 4, cudaMemcpyDeviceToDevice, st));
     if (logits) {
@@ -2411,11 +3212,13 @@ void Model::mtp_body(int T, int pos0, bool sparse, bool logits, bool graph, bool
 namespace neo {
 
 // sample the logits rows of the last forward (or MTP) call on the GPU
-void Model::sample(int rows, const SampleParams& sp, uint64_t seed, int* tok, float* top_p, const RowPen* pen) {
+void Model::sample(int rows, const SampleParams& sp, uint64_t seed, int* tok, float* top_p, const RowPen* pen,
+                   const AdjEntry* adj, const AdjPar* adj_par) {
     Impl& I = *im;
     float* lg = I.logits + (size_t)I.col0 * hp.n_vocab;
-    I.penalized = pen != nullptr;
-    if (pen) I.SeqState::lg_gen = -1;
+    I.penalized = pen != nullptr || adj != nullptr;
+    if (I.penalized) I.SeqState::lg_gen = -1;  // changed rows are nobody's logits: no snapshot may keep them
+    if (adj && !I.last_draft) adjust_rows(lg, rows, I.last_V, adj, *adj_par, I.st);
     if (pen && !I.last_draft) penalize_rows(lg, rows, I.last_V, *pen, I.st);
     sample_rows(lg, rows, I.last_V, sp, seed, I.d_tok, I.d_p, I.st);
     CK(cudaMemcpyAsync(I.h_tok, I.d_tok, rows * sizeof(int), cudaMemcpyDeviceToHost, I.st));
@@ -2453,26 +3256,38 @@ int Model::resample(int row, const SampleParams& sp, uint64_t seed, const uint32
 // MTP catch-up after a trunk forward of n tokens at pos0: token k pairs with the residual of position pos0+k-1
 // (the pending row for k = 0); the pending row becomes the residual of the last of the n positions
 void Model::mtp_catchup(const int* toks, int n, int pos0) {
+    Both both(peer.get(), [=](Model& m) { m.mtp_catchup(toks, n, pos0); });
     Impl& I = *im;
     const int HC = hp.hc * hp.n_embd;
     const float* h = I.shared_step ? I.h_keep + (size_t)I.col0 * HC : I.h_all;
+    const int cut = I.shared_step ? 0 : I.res_cut;
+    static const int msplit = env_int("NEO_DUO_MTP", 1), kv_env = env_int("NEO_MTP_KV", 1);
+    I.mtp_split = cut && msplit && kv_env && n == I.res_T;
+    const int a = cut && opt.rank ? cut : 0, m = cut ? (opt.rank ? I.res_T - cut : cut) : n;  // this card's rows
+    if (cut && !I.mtp_split) duo_give(*opt.link, opt.rank, I.res, HC, a, m, I.st);
+    I.res_cut = 0;
     CK(cudaMemcpyAsync(I.mtp_hin, I.mtp_pending, (size_t)HC * 4, cudaMemcpyDeviceToDevice, I.st));
-    if (n > 1)
+    if (I.mtp_split) {
+        const int f = std::max(a, 1);
+        CK(cudaMemcpyAsync(I.mtp_hin + (size_t)f * HC, h + (size_t)(f - 1) * HC, (size_t)(a + m - f) * HC * 4, cudaMemcpyDeviceToDevice, I.st));
+        I.mtp_a = a, I.mtp_n = m;
+    } else if (n > 1)
         CK(cudaMemcpyAsync(I.mtp_hin + HC, h, (size_t)(n - 1) * HC * 4, cudaMemcpyDeviceToDevice, I.st));
     CK(cudaMemcpyAsync(I.mtp_pending, h + (size_t)(n - 1) * HC, (size_t)HC * 4, cudaMemcpyDeviceToDevice, I.st));
     // a later draft step 0 starts from the trunk residual (mtp_pending), so only the K/V rows of these tokens matter
     static const bool kv_only = env_int("NEO_MTP_KV", 1);  // 0 = the whole block
     mtp_forward(toks, n, pos0, I.mtp_hin, nullptr, kv_only);
+    I.mtp_split = false;
     static const char* dump = getenv("NEO_DUMP_MTP");  // test: the MTP layer's K/V rows, index keys and ring after this call
-    if (dump && !I.ks.on) {
-        const int ai = layers[hp.n_layer].attn_index, nvmax = opt.max_ctx / 4 + 1, N = pos0 + n;
+    if (dump && !I.ks.on && pk_bits() == 32) {
+        const int ai = layers[hp.n_layer].attn_index, N = pos0 + n;
         const size_t rb = (size_t)hp.n_kv * I.kv_row_bytes, off = (size_t)ai * opt.max_ctx * rb;
         std::vector<uint8_t> b(N * rb * 2);
         std::vector<float> k((size_t)(N / hp.kpool) * hp.idx_dim + 8 * hp.idx_dim);
         CK(cudaStreamSynchronize(I.st));
         CK(cudaMemcpy(b.data(), (uint8_t*)I.kcache + off, N * rb, cudaMemcpyDeviceToHost));
         CK(cudaMemcpy(b.data() + N * rb, (uint8_t*)I.vcache + off, N * rb, cudaMemcpyDeviceToHost));
-        CK(cudaMemcpy(k.data(), I.pk + (size_t)ai * nvmax * hp.idx_dim, (size_t)(N / hp.kpool) * hp.idx_dim * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(k.data(), I.pk + (size_t)ai * pk_layer(opt.max_ctx), (size_t)(N / hp.kpool) * hp.idx_dim * 4, cudaMemcpyDeviceToHost));
         CK(cudaMemcpy(k.data() + (size_t)(N / hp.kpool) * hp.idx_dim, I.ring + (size_t)ai * 8 * hp.idx_dim, (size_t)8 * hp.idx_dim * 4, cudaMemcpyDeviceToHost));
         FILE* f = fopen(dump, "wb");
         fwrite(b.data(), 1, b.size(), f);
@@ -2484,6 +3299,7 @@ void Model::mtp_catchup(const int* toks, int n, int pos0) {
 // one MTP draft step: token at pos with the pending residual (step 0) or the previous step's output; the logits
 // stay on the device for sample()
 void Model::mtp_draft(int tok, int pos, int step) {
+    Both both(peer.get(), [=](Model& m) { m.mtp_draft(tok, pos, step); });
     Impl& I = *im;
     const int HC = hp.hc * hp.n_embd;
     I.use_ws(true);
@@ -2502,6 +3318,9 @@ void Model::mtp_draft(int tok, int pos, int step) {
     }
 }
 
-void Model::mtp_reset() { CK(cudaMemset(im->mtp_pending, 0, (size_t)hp.hc * hp.n_embd * 4)); }
+void Model::mtp_reset() {
+    Both both(peer.get(), [=](Model& m) { m.mtp_reset(); });
+    CK(cudaMemset(im->mtp_pending, 0, (size_t)hp.hc * hp.n_embd * 4));
+}
 
 }  // namespace neo

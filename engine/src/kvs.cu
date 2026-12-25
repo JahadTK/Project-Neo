@@ -1,6 +1,8 @@
 // Project Neo: K/V streaming kernels (see kvs.h).
+#include <stdexcept>
 #include "kvs.h"
 #include "bscan.cuh"
+#include "pkfmt.h"
 #include "util.h"
 
 #include <algorithm>
@@ -8,11 +10,10 @@
 namespace neo {
 namespace {
 
-constexpr int HW = KVS_HALF / 16;  // 16-byte words of a block's K (or V)
-
 __global__ void k_kvs_out(KVView kv, int b0, int b1) {
     for (int b = b0 + blockIdx.x; b < b1; b += gridDim.x) {
-        const size_t r = (size_t)((4 * b) % kv.ring) * (KVS_HALF / 4);
+        const size_t r = (size_t)((4 * b) % kv.ring) * (kv.half / 4);
+        const int HW = kv.half / 16;  // 16-byte words of a block's K (or V)
         const uint4 *k = (const uint4*)((const uint8_t*)kv.k + r), *v = (const uint4*)((const uint8_t*)kv.v + r);
         uint4* d = (uint4*)kvs_host(kv, b);
         for (int i = threadIdx.x; i < HW; i += blockDim.x) d[i] = k[i];
@@ -22,7 +23,8 @@ __global__ void k_kvs_out(KVView kv, int b0, int b1) {
 
 __global__ void k_kvs_in(KVView kv, int b0, int b1) {
     for (int b = b0 + blockIdx.x; b < b1; b += gridDim.x) {
-        const size_t r = (size_t)((4 * b) % kv.ring) * (KVS_HALF / 4);
+        const size_t r = (size_t)((4 * b) % kv.ring) * (kv.half / 4);
+        const int HW = kv.half / 16;  // 16-byte words of a block's K (or V)
         uint4 *k = (uint4*)((uint8_t*)kv.k + r), *v = (uint4*)((uint8_t*)kv.v + r);
         const uint4* h = (const uint4*)kvs_host(kv, b);
         for (int i = threadIdx.x; i < 2 * HW; i += blockDim.x) {
@@ -32,12 +34,20 @@ __global__ void k_kvs_in(KVView kv, int b0, int b1) {
         }
     }
 }
-__global__ void k_kvs_keys(float* pk, size_t kst, uint8_t* const* __restrict__ pages, size_t koff, int b0, int b1, int out) {
+__global__ void k_kvs_keys(uint8_t* pk, size_t kst, uint8_t* const* __restrict__ pages, size_t koff, int b0, int b1, int bits, int out) {
+    const int kb = (int)pk_key_bytes(bits);
     for (int b = b0 + blockIdx.x; b < b1; b += gridDim.x) {
-        float4* v = (float4*)(pk + (size_t)(b >> 10) * kst + (size_t)(b & 1023) * 128) + threadIdx.x;
-        float4* h = (float4*)(pages[b >> 10] + koff + (size_t)(b & 1023) * 512) + threadIdx.x;
-        if (out) *h = *v;
-        else *v = *h;
+        uint8_t *g = pk + (size_t)(b >> 10) * kst, *p = pages[b >> 10] + koff;  // the block's group, here and there
+        if ((int)threadIdx.x < kb / 16) {
+            const size_t o = (size_t)(b & 1023) * kb + threadIdx.x * 16;
+            if (out) *(uint4*)(p + o) = *(const uint4*)(g + o);
+            else *(uint4*)(g + o) = *(const uint4*)(p + o);
+        }
+        if (bits == 8 && threadIdx.x == 0) {
+            const size_t o = PK_SCALES + (size_t)(b & 1023) * 4;
+            if (out) *(float*)(p + o) = *(const float*)(g + o);
+            else *(float*)(g + o) = *(const float*)(p + o);
+        }
     }
 }
 __global__ void k_kvs_forget(KvsCache c, int b0) {
@@ -57,7 +67,8 @@ __global__ void k_kvs_gather(KVView kv, const int* __restrict__ list, const int*
         const int b = list[2 * j], s = list[2 * j + 1];
         const uint4* h = (const uint4*)kvs_host(kv, b);
         const bool sg = s & KVS_STAGE;
-        const long o = sg ? (long)(s & ~KVS_STAGE) * KVS_HALF : s * kv.cstep;
+        const int HW = kv.half / 16;
+        const long o = sg ? (long)(s & ~KVS_STAGE) * kv.half : s * kv.cstep;
         uint4 *k = (uint4*)((sg ? kv.sk : kv.ck) + o), *v = (uint4*)((sg ? kv.sv : kv.cv) + o);
         for (int i = threadIdx.x; i < 2 * HW; i += blockDim.x) {
             const uint4 x = h[i];
@@ -168,10 +179,12 @@ __global__ void k_kvs_first(int lo, const int* __restrict__ cells, int t1, int l
     }
 }
 
+// MT: the most tokens of a step (4,096 on one card; two cards that work as one read up to 6,144)
+template <int MT>
 __global__ void __launch_bounds__(1024) k_kvs_stage(int lo, KvsCache c, int T, int t1, int cap, const int* __restrict__ first,
                                                     int* __restrict__ stage_of, int* __restrict__ list, int* __restrict__ empties,
                                                     int stamp, int* __restrict__ dn, int* __restrict__ res) {
-    constexpr int MT = 4096;
+    static_assert(MT % 1024 == 0, "cleared by 1,024 threads");
     __shared__ int hist[MT];
     __shared__ int sh_t2;
     const int tid = threadIdx.x, nb = lo / 4;
@@ -235,8 +248,8 @@ void kvs_write_out(const KVView& kv, int b0, int b1, cudaStream_t st) {
     if (b1 > b0) k_kvs_out<<<std::min(b1 - b0, 112), 128, 0, st>>>(kv, b0, b1);
 }
 
-void kvs_keys(float* pk, size_t kst, uint8_t* const* pages, size_t koff, int b0, int b1, bool out, cudaStream_t st) {
-    if (b1 > b0) k_kvs_keys<<<std::min(b1 - b0, 448), 32, 0, st>>>(pk, kst, pages, koff, b0, b1, out ? 1 : 0);
+void kvs_keys(uint8_t* pk, size_t kst, uint8_t* const* pages, size_t koff, int b0, int b1, bool out, cudaStream_t st) {
+    if (b1 > b0) k_kvs_keys<<<std::min(b1 - b0, 448), 32, 0, st>>>(pk, kst, pages, koff, b0, b1, pk_bits(), out ? 1 : 0);
 }
 void kvs_read_in(const KVView& kv, int b0, int b1, cudaStream_t st) {
     if (b1 > b0) k_kvs_in<<<std::min(b1 - b0, 112), 128, 0, st>>>(kv, b0, b1);
@@ -262,7 +275,11 @@ void kvs_stage_plan(const KVView& kv, const KvsCache& c, const int* cells, int T
     const int nb = kv.lo / 4;
     CK(cudaMemsetAsync(first, 0x7f, (size_t)nb * 4, st));
     k_kvs_first<<<T - t1, 128, 0, st>>>(kv.lo, cells, t1, lmax, top, first);
-    k_kvs_stage<<<1, 1024, 0, st>>>(kv.lo, c, T, t1, cap, first, stage_of, list + 2, empties, stamp, list, res);
+    if (T - t1 > 8192) throw std::runtime_error("K/V streaming: a step of more than 8,192 tokens");
+    if (T - t1 > 4096)
+        k_kvs_stage<8192><<<1, 1024, 0, st>>>(kv.lo, c, T, t1, cap, first, stage_of, list + 2, empties, stamp, list, res);
+    else
+        k_kvs_stage<4096><<<1, 1024, 0, st>>>(kv.lo, c, T, t1, cap, first, stage_of, list + 2, empties, stamp, list, res);
     kvs_gather(kv, list + 2, list, 112, st);
 }
 

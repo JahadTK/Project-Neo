@@ -49,13 +49,13 @@ public:
     };
     using Class = std::array<uint64_t, 5>;  // a set of bytes; [4] bit 0: also every whole UTF-8 character of 2 to 4 bytes
     // the tokens made only of bytes in cls (and whole UTF-8 characters, if cls says so), as a bitset, and a trie of all the
-    // others; made once per class, then kept
+    // others; made once per class, and the last 32 used are kept
     struct Split {
         std::vector<uint32_t> inside;
         Trie rest;
     };
     const Trie& trie() const { return all_; }
-    const Split& split(const Class& cls);
+    std::shared_ptr<const Split> split(const Class& cls);
 
 private:
     std::vector<std::string> toks_;
@@ -63,7 +63,7 @@ private:
     int n_vocab_;
     Trie all_;
     std::mutex mu_;
-    std::vector<std::pair<Class, std::unique_ptr<Split>>> splits_;
+    std::vector<std::pair<Class, std::shared_ptr<const Split>>> splits_;  // the last used at the end
     void build(Trie& t, const std::vector<int>& ids) const;
 };
 
@@ -134,6 +134,7 @@ private:
     std::vector<Stack> stk_;
     std::unordered_map<uint64_t, int> stk_ids_;
     std::vector<Vocab::Class> loops_;
+    size_t pairs_ = 0;  // in all configurations
     std::vector<uint32_t> mask_;
     std::vector<std::pair<int, std::vector<uint32_t>>> mask_cache_;  // by config, most recent last
 

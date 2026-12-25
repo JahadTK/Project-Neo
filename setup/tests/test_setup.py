@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from unittest import mock
 
@@ -22,10 +23,17 @@ os.makedirs(os.environ["HOME"])
 os.makedirs(os.environ["NEO_INSTALL"])
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 sys.dont_write_bytecode = True
-from neolib import conf, doctor, engine, hardware, models, net, proc, system as S, ui  # noqa: E402
+from neolib import conf, doctor, engine, fit, forget, hardware, models, net, proc, system as S, ui  # noqa: E402
 from neolib.ui import Stop  # noqa: E402
 
 DATA = {models.SPLIT1: os.urandom(3_000_000), models.NGRAM: os.urandom(5_000_000)}
+
+
+def settings(m="ista", cards="0", **kw):
+    """The settings of a new installation as model m has them (conf.view)."""
+    c = {k: v[0] for k, v in {**conf.KEYS, **conf.OF_MODELS}.items()}
+    c.update({k: v for k, v in kw.items() if k in c})
+    return dict(conf.view(c, m, cards), **kw)
 
 
 class Files(http.server.BaseHTTPRequestHandler):
@@ -377,9 +385,9 @@ class Variants(Base):
             d = tempfile.mkdtemp(dir=TMP)
             open(os.path.join(d, v.model), "wb").write(b"w" * 10)
             open(os.path.join(d, v.split2), "wb").write(b"t" * 12)
-            with mock.patch.object(models, "SIZE", {**models.SIZE, v.model: 10, models.NGRAM: 12}):
+            with mock.patch.object(models, "SIZE", {**models.SIZE, v.model: 10, v.table: 12}):
                 e = models.from_folder(d)
-            self.assertEqual(e["files"], {v.model: os.path.join(d, v.model), models.NGRAM: os.path.join(d, v.split2)})
+            self.assertEqual(e["files"], {v.model: os.path.join(d, v.model), v.table: os.path.join(d, v.split2)})
 
     def switch_setup(self, swift_there):
         """An ISTA installation as setup leaves it (table in ngram/, split 2 a link to it); maybe Swift beside it."""
@@ -391,7 +399,7 @@ class Variants(Base):
         os.symlink(models.NGRAM, os.path.join(d, a.split2))
         if swift_there:
             open(os.path.join(d, s.model), "wb").write(b"s" * 11)
-        c = {k: v[0] for k, v in conf.KEYS.items()}
+        c = settings()
         c.update(model=os.path.join(d, a.model))
         return d, c, mock.patch.object(models, "SIZE", {a.model: 10, s.model: 11, models.NGRAM: 12})
 
@@ -439,8 +447,8 @@ class Variants(Base):
         os.makedirs(os.path.dirname(conf.CONF), exist_ok=True)
         open(conf.CONF, "w").write("model = /m/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf\ncontext = 65536\n")
         c = conf.load(quiet=True)
-        self.assertEqual(c["variant"], "ista")
-        self.assertEqual(models.variant_of(c).model, models.SPLIT1)
+        self.assertEqual((c["loaded"], conf.view(c)["variant"], conf.view(c)["model"]), ("ista:0", "ista", "/m/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"))
+        self.assertEqual(models.variant_of(conf.view(c)).model, models.SPLIT1)
 
 
 CARD = "0, Tesla P100-PCIE-16GB, 16384, 16270, 0, 580.196.07, 16, 16, 3, 00000000:17:00.0, 0x15F810DE, GPU-aaaa"
@@ -519,14 +527,14 @@ class Machines(Base):
             for p in machine(*a, **kw):
                 st.enter_context(p)
             st.enter_context(mock.patch.object(time, "sleep", lambda s: None))
-            return quiet(proc.card, dict({k: v[0] for k, v in conf.KEYS.items()}, **c))[0]
+            return quiet(proc.card, [dict(settings(), **c)])[0]
 
     def test_card_checks(self):
         self.assertEqual(self.need({}, CARD)[0]["index"], 0)
         self.assertIn("not there", str(self.need({"gpus": "3"}, CARD)))
         r = self.need({}, CARD.replace("16270, 0", "300, 15970"), apps="GPU-aaaa, 999999, /x/python3, 15970")
         self.assertIn("python3 (process 999999) holds 15970 MiB", str(r))
-        self.assertIn("No 16 GB P100", self.need({}, "0, GeForce, 8000, 7000, 1, 580.1, 16, 16, 4, 0:1, 0x250310DE, GPU-c").todo[0])
+        self.assertIn("No P100 was found", self.need({}, "0, GeForce, 8000, 7000, 1, 580.1, 16, 16, 4, 0:1, 0x250310DE, GPU-c").todo[0])
 
     def test_several_cards_are_checked_one_by_one(self):
         two = CARD + "\n" + CARD.replace("0, Tesla", "1, Tesla", 1).replace("aaaa", "bbbb")
@@ -539,30 +547,48 @@ class Machines(Base):
 
 class Settings(Base):
     def test_round_trip(self):
-        c = {k: v[0] for k, v in conf.KEYS.items()}
-        c.update(model="/a b/é.gguf", api_key="s3cret-key-#1", extra_args='--alias "my model"')
+        c = settings()
+        c.update({"q4.model": "/a b/é.gguf"}, api_key="s3cret-key-#1", extra_args='--alias "my model"')
+        c = conf.with_loaded({k: c[k] for k in {**conf.KEYS, **conf.OF_MODELS}}, [("q4", "0+1"), ("ista", "2,3")])
         conf.save(c)
         self.assertEqual(conf.load(), c)
         self.assertEqual(os.stat(conf.CONF).st_mode & 0o777, 0o600)
 
+    def test_a_value_is_one_line(self):
+        for x in ("\n", "\r", "\x0b", "\x00", "\x85", "\u2028"):
+            for k in ("extra_args", "conversations_folder", "q4.model"):
+                with self.assertRaises(ValueError, msg=repr(x)):
+                    conf.check(k, f"a{x}api_key = 12345678")
+
+    def test_from_the_web_page(self):
+        """How server/monitor.py calls ./neo config: a value may begin with a dash, and the key comes by the standard input."""
+        conf.save(settings())
+        neo = os.path.join(conf.ROOT, "setup", "neo_cli.py")
+
+        def config(*a, **kw):
+            return subprocess.run([sys.executable, "-B", neo, "config", "--", *a], capture_output=True, text=True, timeout=60, **kw)
+        r = config("extra_args", "--no-mtp", input="")
+        self.assertEqual((r.returncode, conf.load()["extra_args"]), (0, "--no-mtp"), r.stdout + r.stderr)
+        r = config("api_key", "-", input="a-new-key-123\n")
+        self.assertEqual((r.returncode, conf.load()["api_key"]), (0, "a-new-key-123"), r.stdout + r.stderr)
+        self.assertNotIn("a-new-key-123", r.stdout + r.stderr)
+        self.assertEqual((config("api_key", "", input="").returncode, conf.load()["api_key"]), (0, ""))
+        self.assertEqual(config("api_key", "-", input="short\n").returncode, 1)
+
     def test_old_and_unknown_names(self):
         open(conf.CONF, "w").write("gpu = 2\nctx=98304\nsomething = 1\nnonsense\n# c\n")
         c, out = quiet(conf.load)
-        self.assertEqual((c["gpus"], c["context"], c["port"]), ("2", "98304", "8094"))
-        self.assertIn("'gpu' is now called 'gpus'", out)
+        self.assertEqual((c["loaded"], c["context"], c["port"]), ("ista:2", "98304", "8094"))
+        self.assertIn("'ctx' is now called 'context'", out)
         self.assertIn("unknown setting 'something'", out)
         self.assertIn("line 4", out)
 
     def test_contexts(self):
         """The web page offers the sizes of conf.CONTEXTS, which the release's clean-image test starts one by one."""
-        with open(os.path.join(conf.ROOT, "server", "web", "settings.js"), encoding="utf-8") as f:
-            line = next(x for x in f.read().splitlines() if x.strip().startswith("context: ["))
-        page = {name: int(v) for v, name in json.loads(line.strip()[len("context: "):].rstrip(","))}
+        with open(os.path.join(conf.ROOT, "server", "web", "models.js"), encoding="utf-8") as f:
+            line = next(x for x in f.read().splitlines() if x.startswith("const CONTEXTS = "))
+        page = {name: int(v) for v, name in json.loads(line[len("const CONTEXTS = "):].rstrip(";"))}
         self.assertEqual(page, conf.CONTEXTS)
-        with open(os.path.join(conf.ROOT, "server", "web", "settings.js"), encoding="utf-8") as f:  # and the most each slot count fits
-            line = next(x for x in f.read().splitlines() if x.startswith("const SLOT_MAX = "))
-        most = {int(v) for v, _ in json.loads(line[len("const SLOT_MAX = "):].rstrip(";"))}
-        self.assertEqual(most, set(conf.SLOT_CONTEXT.values()))
         for name, v in conf.CONTEXTS.items():
             self.assertEqual(conf.check("context", name), str(v))
 
@@ -583,17 +609,316 @@ class Settings(Base):
             with self.assertRaises(ValueError):
                 conf.check(k, v)
 
+    def test_fit(self):
+        """Fewer bits never fit less, more slots never fit more, and less free memory never fits more."""
+        from neolib import fit
+        for free in (None, 15900, 15000, 12000):
+            for avail in (200 << 30, 40 << 30, 10 << 30, 1 << 30):
+                for n in (1, 2, 3, 4):
+                    got = [min(fit.on_card(b, n, free), fit.in_memory(b, n, avail)) for b in ("32", "16", "8")]
+                    self.assertEqual(got, sorted(got))
+                    self.assertTrue(all(0 <= x <= 1048576 and (x == 1048576 or x % 1024 == 0) for x in got))
+                    if n > 1:
+                        self.assertLessEqual(fit.on_card("8", n, free), fit.on_card("8", n - 1, free))
+        self.assertEqual(fit.on_card("8", 2), 1048576)
+        self.assertEqual(fit.on_card("32", 2, 16269), 478208)
+        self.assertLess(fit.on_card("32", 2, 15000), 200000)
+        # what the engine itself planned with 780 and 1,280 MiB less: never promised more, and not much less
+        for bits, n, short, engine in (("32", 2, 780, 199680), ("32", 4, 780, 48128), ("16", 2, 780, 396288), ("16", 3, 780, 195584), ("16", 1, 1280, 293888),
+                                       ("8", 1, 1280, 547840), ("8", 2, 780, 736256), ("8", 3, 780, 367616), ("8", 4, 780, 183296)):
+            got = fit.on_card(bits, n, 16249 - short)
+            self.assertLessEqual(got, engine, (bits, n))
+            self.assertGreater(got, engine - 80000, (bits, n))
+        self.assertEqual(fit.in_memory("32", 1, 64 << 30), 1048576)
+        self.assertLess(fit.in_memory("8", 2, 16 << 30), 1048576 * 0.7)
+        self.assertEqual(models.table_bytes({}), 42e9)
+        self.assertLess(models.table_bytes({"ngram_table": "small"}), 23e9)
+
+    def test_report_holds_nothing_private(self):
+        """Every kind of private text a log can hold is planted, and none may be in the report; what helps with a bug must be."""
+        from neolib import report
+        import getpass
+        c = dict(settings(), api_key="sk-Geheim-4711xyz", extra_args="--kv-window 7 --foo /srv/zulu",
+                 conversations_folder="/mnt/walrus/chats", host="0.0.0.0")
+        c.update({"ista.alias": "annas-model", "q4.alias": "benno-gross", "q4.model": "/mnt/walrus/q.gguf"})
+        clean = report.Clean(c)
+        planted = ["Zebulon", "quokka", "walrus", "Geheim", "4711xyz", "annas", "10.1.2.3", "zulu", "benno", "mail.example", "fe80", "marzipan", getpass.getuser()]
+        log = os.path.join(conf.STATE, "x.log")
+        os.makedirs(conf.STATE, exist_ok=True)
+        with open(log, "w", encoding="utf-8") as f:
+            f.write("""neo: loaded in 42.1 s: weights 14.51 GB in VRAM, K/V 0.04 GB (int8, 478208 ctx), batch 512, free 175 MiB
+neo: draft set /mnt/walrus/neo/engine/data/draft_set_qwen4.txt, 65536 tokens (110.1 MB)
+Project Neo server on 10.1.2.3:8094 (ctx 65536, batch 2048, index 32 bits, effort xhigh)
+12:00:01 "POST /v1/chat/completions HTTP/1.1" 200 -
+12:00:02 "POST /v1/chat/completions HTTP/1.1" 200 -
+12:00:03 "GET /quokka/secret?q=marzipan HTTP/1.1" 404 -
+12:00:04 400: messages[0]: "my quokka Zebulon" is not a role
+12:00:05 400: the model 'annas-model' has no Zebulon for Quokka at anna@mail.example
+12:00:06 404: There is nothing at /home/USER/marzipan.
+Traceback (most recent call last):
+  File "/home/USER/neo/server/neo_server.py", line 1219, in quokka
+    say("marzipan")
+  File "/usr/lib/python3/json/zulu.py", line 12, in walrus
+ValueError: cannot read 'the Zebulon file' from fe80::1:2:3:4 key sk-Geheim-4711xyz, dear Zebulon
+neo: card 0 could not be added: out of memory in USER's quokka
+[benno-gross] neo: card 1 could not be added: out of memory
+terminate called after throwing an instance of 'std::runtime_error'
+""".replace("USER", getpass.getuser()))
+        lines, asked = report.log(log, clean)
+        text = "\n".join(lines) + "\n".join(f"{a} {b}" for a, b in asked) + "\n".join(report.setting(k, c[k]) for k in {**conf.KEYS, **conf.OF_MODELS})
+        for x in planted:
+            self.assertNotIn(x.lower(), text.lower())
+        self.assertEqual(asked[("POST /v1/chat/completions", "200")], 2)
+        for x in ("loaded in 42.1 s: weights 14.51 GB", "batch 512", "in neo_server.py, line 1219", "ValueError", "card 0 could not be added: out of memory", "400: messages[0]", "terminate called",
+                  "--kv-window --foo (values left out)", "open to the network"):
+            self.assertIn(x, text)
+        self.assertEqual(report.log(log + ".none", clean)[0], None)
+        with open(log, "w", encoding="utf-8") as f:  # a token's number is a word; lines of a kind are counted
+            f.writelines(f"neo: the prompt shares {i} tokens with the last sequence ({i + 3} tokens; then token 99{i}7 there, 88{i}8 here): 0 of 9 tokens kept\n" for i in range(9))
+        lines = report.log(log, clean)[0]
+        self.assertEqual(len(lines), 3)
+        self.assertIn("(6 more like it before this one)", lines[2])
+        self.assertNotIn("9987", "".join(lines).replace("token", ""))
+        self.assertNotIn("there", "".join(lines))
+        whole = report.build(c)
+        for x in planted[1:]:
+            self.assertNotIn(x.lower(), whole.lower())
+
+    def test_bench_groups(self):
+        from neolib import bench
+        self.assertEqual([bench.groups(1, 1), bench.groups(1, 4), bench.groups(3, 1), bench.groups(4, 2)], [[], [2, 3, 4], [3], [4, 8]])
+        self.assertTrue(os.path.getsize(bench.TEXT) > max(bench.READS) * 3.6)
+
+    def test_idle_unload(self):
+        for v, want in (("0", "0"), ("off", "0"), ("15", "15"), ("30 min", "30"), ("1.5", "1.5"), ("20 minutes", "20")):
+            self.assertEqual(conf.check("idle_unload", v), want)
+        for v in ("0.5", "-1", "x", "10081", ""):
+            self.assertRaises(ValueError, conf.check, "idle_unload", v)
+
+    def test_load_on_request(self):
+        for v, want in (("off", "off"), ("First", "first"), ("last", "last"), ("0, 1", "last")):
+            self.assertEqual(conf.check("load_on_request", v), want)
+        for v in ("x", "", "first,1", "-1"):
+            self.assertRaises(ValueError, conf.check, "load_on_request", v)
+
+    def test_forget_touches_only_its_own_files(self):
+        """The folder may hold anything: only exact names, only plain files, and never what a link points to."""
+        d = os.path.join(conf.STATE, "chats")
+        os.makedirs(os.path.join(d, "sub"))
+        put = lambda n, b=b"x": open(os.path.join(d, n), "wb").write(b)
+        idx = b"NEO-CONV 1\n" + bytes(40)
+        mine = ["neo-0123456789abcdef", "neo-00000000000000aa"]
+        for m in mine:
+            put(m + ".idx", idx), put(m + ".dat", bytes(9000))
+        put("neo-00000000000000bb.dat")  # never finished
+        others = ["neo-notes.dat", "neo-0123456789abcdef.idx.bak", "neo-0123456789ABCDEF.dat", "neo-0123456789abcde.dat", "notes.txt", "xneo-0123456789abcdef.dat",
+                  "neo-00000000000000cc.idx", "sub/neo-0123456789abcdef.dat", "neo-0123456789abcdef.dat2"]
+        for n in others:
+            put(n, b"mine, not Neo's")
+        put("precious", idx)
+        os.symlink(os.path.join(d, "precious"), os.path.join(d, "neo-00000000000000dd.idx"))
+        os.symlink(os.path.join(d, "precious"), os.path.join(d, "neo-00000000000000dd.dat"))
+        os.makedirs(os.path.join(d, "neo-00000000000000ee.dat"))
+        self.assertEqual(forget.stored(d, dry=True)[0], 2)
+        self.assertEqual(forget.stored(d, older=86400), (0, 0))
+        old = time.time() - 3 * 86400
+        for e in (".idx", ".dat"):
+            os.utime(os.path.join(d, mine[0] + e), (old, old))
+        self.assertEqual(forget.stored(d, older=86400)[0], 1)
+        self.assertFalse(os.path.exists(os.path.join(d, mine[0] + ".dat")))
+        self.assertTrue(os.path.exists(os.path.join(d, mine[1] + ".dat")))
+        self.assertEqual(forget.stored(d)[0], 1)
+        left = set(os.listdir(d))
+        self.assertEqual(left, {n for n in others if "/" not in n} | {"sub", "precious", "neo-00000000000000dd.idx", "neo-00000000000000dd.dat", "neo-00000000000000ee.dat"})
+        self.assertTrue(os.path.exists(os.path.join(d, "sub", "neo-0123456789abcdef.dat")))
+        self.assertEqual(forget.stored(d + "/none"), (0, 0))
+
+    def test_conversations_days(self):
+        for v, want in (("0", "0"), ("off", "0"), ("30", "30"), ("7 days", "7")):
+            self.assertEqual(conf.check("conversations_days", v), want)
+        for v in ("-1", "1.5", "x", "", "4000"):
+            self.assertRaises(ValueError, conf.check, "conversations_days", v)
+
+    def test_after_unload(self):
+        for v, want in (("wait", "wait"), ("Load", "load"), ("hand", "wait"), ("request", "load")):
+            self.assertEqual(conf.check("after_unload", v), want)
+        self.assertRaises(ValueError, conf.check, "after_unload", "x")
+        c = settings()
+        self.assertEqual(c["after_unload"], "wait")
+    def test_small_table(self):
+        """ngram_table small|full: the other file is found or fetched, each is checked by its own size, and variants keep the choice."""
+        d = os.path.join(self.dir, "tables")
+        os.makedirs(os.path.join(d, "ngram"))
+        v = models.VARIANTS["ista"]
+        size = {**models.SIZE, v.model: 10, models.NGRAM: 12, models.NGRAM_Q8: 7}
+        for n in (v.model, models.NGRAM, models.NGRAM_Q8):
+            open(os.path.join(d, n), "wb").write(b"t" * size[n])
+        c = dict(settings(), model=os.path.join(d, v.model))
+        with mock.patch.object(models, "SIZE", size):
+            self.assertEqual(models.files(c)[models.NGRAM], os.path.join(d, models.NGRAM))
+            s = models.switch_table(c, "small", check=False)
+            self.assertEqual((s["ngram_table"], s["ngram_file"]), ("small", ""))
+            self.assertEqual(models.files(s)[models.NGRAM_Q8], os.path.join(d, models.NGRAM_Q8))
+            self.assertEqual(models.status(s)["missing"], [])
+            e = models.engine_path(s)
+            self.assertEqual(os.path.getsize(e.replace("00001-of", "00002-of")), 7)
+            self.assertEqual(os.path.getsize(models.engine_path(c).replace("00001-of", "00002-of")), 12)
+            self.assertEqual(models.switch_table(s, "full", check=False)["ngram_table"], "full")
+            self.assertIn(models.NGRAM_Q8, models.from_folder(d)["files"])
+            os.remove(os.path.join(d, models.NGRAM_Q8))
+            os.symlink(models.NGRAM, os.path.join(d, v.split2))
+            self.assertEqual(models.status(s)["missing"], [models.NGRAM_Q8])  # the full one is not taken for it
+            with mock.patch.object(models, "look", lambda c, *a: []), mock.patch.object(models, "NO_DOWNLOAD", True):
+                self.assertRaises(Stop, models.switch_table, c, "small", False)
+        self.assertIn("Q8_0", v.url(models.NGRAM_Q8))
+        self.assertRaises(ValueError, conf.check, "ngram_table", "tiny")
+        self.assertEqual(models.table_place(dict(c, ngram_table="small"), 35e9)[0], "ram")
+        self.assertEqual(models.table_place(c, 35e9)[0], "drive")
+
+    def test_iq2s(self):
+        """The IQ2_S file: its own download and limits (2.1 GB less on the card), the same table."""
+        from neolib import fit
+        v = models.VARIANTS["iq2s"]
+        self.assertIn("IQ2_S", v.model)
+        self.assertIn("ISTA-DASLab", v.url(v.model))
+        self.assertEqual(v.files()[1], models.NGRAM)
+        c = dict(settings("iq2s"), slots="2", context="1048576", index_bits="32")
+        conf.validate_model(c)  # 32 bits fit 2 x 1M with this file
+        self.assertRaises(Stop, conf.validate_model, dict(c, variant="ista"))
+        self.assertEqual(fit.resolve(dict(c, index_bits="auto", load_at_start="off"))[0], "16")
+        self.assertEqual(fit.resolve(dict(c, variant="ista", index_bits="auto", load_at_start="off"))[0], "8")
+        for b in fit.BITS:
+            for n in (1, 2, 3, 4):
+                self.assertGreaterEqual(fit.most_of(c)[b][n], fit.MOST[b][n])
+
+    def small(self, cards, total, free):
+        """This computer with the given cards: {number: 'small' or 'big'}, and so much system memory."""
+        from neolib import fit
+        S = fit.S
+        rows = [dict(index=g, name="Tesla P100-PCIE-12GB" if k == "small" else "Tesla P100-PCIE-16GB", total=12198 if k == "small" else 16384, free=12198 if k == "small" else 16268,
+                     p100=True, small=k == "small", driver="580.1", width=16, width_max=16, uuid=str(g)) for g, k in cards.items()]
+        return [mock.patch.object(S, "smi", lambda: (rows, "")), mock.patch.object(S, "_SMALL", None), mock.patch.object(S, "ram", lambda: (total, free)),
+                mock.patch.object(S, "users", lambda x: [])]
+
+    def test_12gb_cards(self):
+        """A 12 GB P100 is accepted, with its own limits; its experts are counted in system memory once, and both kinds may be used together."""
+        from neolib import fit, proc
+        S = fit.S
+        c = dict(settings(), gpus="1")
+        GB = 10 ** 9
+        with contextlib.ExitStack() as st:
+            for m in self.small({0: "big", 1: "small"}, 64 * GB, 60 * GB):
+                st.enter_context(m)
+            self.assertEqual(S.small_cards(), {1})
+            self.assertEqual([x["index"] for x in proc.card([c])], [1])
+            self.assertEqual(fit.most_of(c), fit.MOST_SMALL)
+            self.assertEqual(fit.most_of(dict(c, gpus="0")), fit.MOST)
+            both = fit.most_of(dict(c, gpus="0,1"))
+            for b in fit.BITS:
+                for n in (1, 2, 3, 4):
+                    self.assertEqual(both[b][n], min(fit.MOST[b][n], fit.MOST_SMALL[b][n]))
+                    self.assertLessEqual(fit.on_card(b, n, 11000, fit.MOST_SMALL, True), fit.MOST_SMALL[b][n])
+                self.assertEqual(fit.on_card(b, 2, fit.EMPTY_SMALL + fit.START_MIB, fit.MOST_SMALL, True), fit.MOST_SMALL[b][2])
+            self.assertEqual(models.experts_ram(dict(c, gpus="0")), 0)
+            self.assertEqual(models.experts_ram(dict(c, gpus="0,1")), models.experts_ram(c))
+            self.assertGreater(models.experts_ram(c), 12e9)
+            self.assertEqual(models.table_place(c)[0], "drive")                     # 60 GB, 12.6 of them for the experts
+            self.assertEqual(models.table_place(dict(c, gpus="0"))[0], "ram")
+            self.assertEqual(models.table_place(dict(c, ngram_table="small"))[0], "ram")
+            f = fit.limits(c)
+            self.assertEqual(f["small"], [1])
+            self.assertEqual(f["empty"][0]["16"]["4"], fit.MOST["16"][4])
+            self.assertEqual(f["card"][1]["16"]["2"], fit.MOST_SMALL["16"][2])
+        with contextlib.ExitStack() as st:
+            for m in self.small({0: "big", 1: "small"}, 16 * GB, 13 * GB):
+                st.enter_context(m)
+            with self.assertRaises(Stop) as e:
+                proc.card([dict(c, gpus="0,1")])
+            self.assertIn("12.6 GB", str(e.exception))
+            self.assertEqual(len(proc.card([dict(c, gpus="0")])), 1)
+
+    def test_vram_list(self):
+        """NEO_TEST_VRAM: one number for every card, or one for each."""
+        from neolib import fit
+        S = fit.S
+        line = lambda g: f"{g}, Tesla P100-PCIE-16GB, 16384, 16268, 116, 580.1, 16, 16, 3, 0000:0{g}:00.0, 0x15F810DE, GPU-{g}\n"
+        for v, want in (([0], [16384, 16384]), ([12190], [12190, 12190]), ([0, 12190], [16384, 12190]), ([12190, 0], [12190, 16384])):
+            with mock.patch.object(S, "TEST_VRAM", v), mock.patch.object(S, "run", lambda *a, **k: (0, line(0) + line(1), "")):
+                x = S.smi()[0]
+                self.assertEqual([y["total"] for y in x], want)
+                self.assertEqual([y["small"] for y in x], [t < 15000 for t in want])
+
+    def test_index_auto(self):
+        """auto: 16 bits, or 8 where they do not fit; 32 only when set."""
+        from neolib import fit
+        c = settings()
+        self.assertEqual(c["index_bits"], "auto")
+        real, fit.S.smi = fit.S.smi, lambda: ([dict(index=0, free=16266, small=False), dict(index=1, free=free1, small=False)], "")
+        free1 = 16266
+        try:
+            for slots, ctx, want in (("1", 65536, "16"), ("1", 1048576, "16"), ("2", 478208, "16"), ("2", 947200, "16"),
+                                     ("2", 948224, "8"), ("2", 1048576, "8"), ("3", 289792, "16"), ("3", 563200, "8"), ("4", 369664, "16"), ("4", 685056, "8")):
+                got = dict(c, slots=slots, context=str(ctx))
+                conf.validate_model(got)
+                self.assertEqual(fit.resolve(got)[0], want, (slots, ctx))
+                self.assertEqual(fit.resolve(dict(got, index_bits="8")), ("8", "as set"))
+            self.assertEqual(fit.resolve(dict(c, index_bits="32")), ("32", "as set"))
+            full = dict(c, gpus="0,1", slots="2", context="947200")
+            free1 = 16230  # a few MiB less: no change
+            self.assertEqual(fit.resolve(full)[0], "16")
+            free1 = 15900  # another program on one of the cards: one choice for both
+            self.assertEqual(fit.resolve(full)[0], "8")
+            self.assertEqual(fit.resolve(dict(full, gpus="0"))[0], "16")
+            self.assertEqual(fit.resolve(dict(full, load_at_start="off"))[0], "16")
+            free1 = 9000  # no start is possible there: the start says so
+            self.assertEqual(fit.resolve(full)[0], "16")
+        finally:
+            fit.S.smi = real
+        self.assertRaises(Stop, conf.validate_model, dict(c, slots="4", context="1048576"))
+
+    def test_memory_note(self):
+        """Full conversations of every card count together; the note never refuses anything."""
+        from neolib import fit
+        c = dict(settings(), slots="2", context="1048576", index_bits="8")
+        self.assertEqual(fit.need_ram("8", 6, 1048576), 6 * fit.need_ram("8", 1, 1048576))
+        self.assertIsNone(fit.memory_note([c], 90e9))                                       # 26 GB and the table
+        self.assertEqual(fit.memory_note([c], 60e9)[0], "table")
+        self.assertIsNone(fit.memory_note([dict(c, ngram="drive")], 60e9))
+        self.assertIsNone(fit.memory_note([c], 35e9))                                       # the table is on the drive then anyway
+        kind, text = fit.memory_note([dict(c, gpus="0,1,2")], 70e9)                          # one card fits, three do not
+        self.assertEqual(kind, "short")
+        self.assertIn("6 full conversations of 1024K (2 on each of 3 cards)", text)
+        self.assertIsNone(fit.memory_note([dict(c, context="65536", gpus="0,1,2")], 64e9))
+        self.assertIsNone(fit.memory_note([c], 0))
+        two = [dict(c, slots="1"), dict(settings("q4", "1+2"), slots="1", context="1048576", index_bits="8")]  # another model beside it
+        self.assertIsNone(fit.memory_note(two, 120e9))
+        kind, text = fit.memory_note(two, 70e9)
+        self.assertEqual((kind, "n-gram tables (55 GB)" in text, "all these models" in text), ("table", True, True), text)
+
+    def test_index_bits(self):
+        c = settings()
+        for v, want in (("8", "8"), ("16-bit", "16"), ("32 bits", "32")):
+            self.assertEqual(conf.check("index_bits", v), want)
+        for v in ("4", "0", "x", ""):
+            self.assertRaises(ValueError, conf.check, "index_bits", v)
+        self.assertEqual(conf.check("index_bits", "Auto"), "auto")
+        conf.validate_model(dict(c, slots="2", context="1048576", index_bits="8"))
+        with self.assertRaises(Stop) as e:
+            conf.validate_model(dict(c, slots="2", context="1048576", index_bits="32"))
+        self.assertIn("ista.index_bits auto", str(vars(e.exception)) + str(e.exception.args))
+
     def test_slots_and_context(self):
-        c = {k: v[0] for k, v in conf.KEYS.items()}
+        c = settings()
+        c["index_bits"] = "32"
         for slots, ctx, fits in (("1", "1048576", True), ("2", "393216", True), ("2", "524288", False), ("3", "262144", True), ("4", "262144", False), ("4", "131072", True)):
             if fits:
-                conf.validate(dict(c, slots=slots, context=ctx))
+                conf.validate_model(dict(c, slots=slots, context=ctx))
             else:
                 with self.assertRaises(Stop):
-                    conf.validate(dict(c, slots=slots, context=ctx))
+                    conf.validate_model(dict(c, slots=slots, context=ctx))
 
     def test_table_place(self):
-        c = {k: v[0] for k, v in conf.KEYS.items()}
+        c = settings()
         for gb, mode, want in ((62, "auto", "ram"), (47, "auto", "drive"), (14, "auto", "drive"), (14, "ram", "ram"), (90, "drive", "drive")):
             place, why = models.table_place(dict(c, ngram=mode), gb * 1e9)
             self.assertEqual(place, want, (gb, mode))
@@ -603,7 +928,7 @@ class Settings(Base):
             conf.check("ngram", "/some/file.gguf")
 
     def test_refusals(self):
-        c = {k: v[0] for k, v in conf.KEYS.items()}
+        c = settings()
         # several cards on one port are supported now (docs/UNITY-PLAN.md); a malformed list is still refused
         self.assertEqual(conf.gpus(dict(c, gpus="0,1")), [0, 1])
         with self.assertRaisesRegex(ValueError, "a card is a number"):
@@ -625,7 +950,7 @@ class Images(Base):
         os.symlink(models.NGRAM, os.path.join(d, models.SPLIT2))
         if with_projector:
             open(os.path.join(d, models.PROJECTOR), "wb").write(b"p" * 9)
-        c = {k: v[0] for k, v in conf.KEYS.items()}
+        c = settings()
         c.update(model=os.path.join(d, models.SPLIT1))
         return d, c, mock.patch.object(models, "SIZE", {**models.SIZE, models.SPLIT1: 10, models.NGRAM: 12, models.PROJECTOR: 9})
 
@@ -650,9 +975,9 @@ class Images(Base):
             self.assertIsNone(models.projector(c))
             self.assertIn("off", models.images_line(c))
             with mock.patch.object(engine, "python", lambda: "py"):
-                cmd, _ = proc.command(c, {"path": "lib.so"})
+                cmd, _ = proc.worker(c, "lib.so")
                 self.assertNotIn("--mmproj", cmd)
-                cmd, _ = proc.command(dict(c, images="on"), {"path": "lib.so"})
+                cmd, _ = proc.worker(dict(c, images="on"), "lib.so")
                 self.assertEqual(cmd[cmd.index("--mmproj") + 1], os.path.join(d, models.PROJECTOR))
 
     def test_on_with_the_file_there(self):
@@ -690,19 +1015,28 @@ class Images(Base):
         with size:
             self.assertIn("missing", models.images_line(dict(c, images="on")))
 
-    def test_always_the_several_card_server(self):
-        """One card or several: multi_gpu_server.py with every card visible, numbered as nvidia-smi shows them."""
+    def test_a_models_process(self):
+        """Its cards as they are named, every card visible and numbered as nvidia-smi shows them, on this computer only, with folders of its own."""
         d, c, size = self.installed(True)
         with size, mock.patch.object(engine, "python", lambda: "py"), mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "3"}):
-            for g in ("1", "0,2"):
-                cmd, env = proc.command(dict(c, gpus=g), {"path": "lib.so"})
+            c = dict(c, host="0.0.0.0", api_key="secret-key", conversations_disk="5")
+            for g in ("1", "0,2", "0+2"):
+                cmd, env = proc.worker(dict(c, gpus=g), "lib.so")
                 self.assertTrue(cmd[2].endswith("multi_gpu_server.py"))
                 self.assertNotIn("CUDA_VISIBLE_DEVICES", env)
-                self.assertEqual((env["NEO_GPUS"], env["CUDA_DEVICE_ORDER"]), (g, "PCI_BUS_ID"))
+                self.assertEqual((env["NEO_GPUS"], env["CUDA_DEVICE_ORDER"], env["NEO_PART"]), (g, "PCI_BUS_ID", "ista"))
+                self.assertEqual((cmd[cmd.index("--host") + 1], cmd[cmd.index("--alias") + 1]), ("127.0.0.1", "qwen4-35b-a3b-iq3_xxs"))
+                self.assertEqual(os.path.basename(env["NEO_PARK_DIR"]), "ista")
+                self.assertNotIn("secret-key", " ".join(cmd))
+            cmd, env = proc.worker(dict(c, gpus="0+2"), "lib.so", wait=True)
+            self.assertEqual(cmd[-3:], ["--no-load", "--load-on-request", "0+2"])
+            cmd, env = proc.command(c, {"path": "lib.so"})
+            self.assertTrue(cmd[2].endswith("front.py"))
+            self.assertEqual((env["NEO_API_KEY"], cmd[cmd.index("--host") + 1]), ("secret-key", "0.0.0.0"))
 
     def test_memory(self):
         """With images on the encoder's 2 GB count before the table is kept in memory."""
-        c = {k: v[0] for k, v in conf.KEYS.items()}
+        c = settings()
         need = models.TABLE + models.SPARE
         self.assertEqual(models.table_place(c, need + 1e8)[0], "ram")
         self.assertEqual(models.table_place(dict(c, images="on"), need + 1e8)[0], "drive")
@@ -760,8 +1094,8 @@ class Processes(Base):
 
 
 class FakeNeo(http.server.BaseHTTPRequestHandler):
-    """A running server's answers to ./neo load, unload and status: cards load and come off at once."""
-    cards, can_empty, loads = set(), True, []
+    """A running server's answers to ./neo load, unload and status: models load at once."""
+    on, asked = {}, []
 
     def log_message(self, *a):
         pass
@@ -776,37 +1110,41 @@ class FakeNeo(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         k = FakeNeo
         if self.path == "/health":
-            return self.reply(200, {"status": "ok", "loaded": True, "busy": 0, "waiting": 0}) if k.cards else \
-                self.reply(503, {"status": "empty", "loaded": False})
-        if self.path.startswith("/neo/stats"):
-            return self.reply(200, {"cards": [{"gpu": g} for g in sorted(k.cards)], "card_changes": [], "can_empty": k.can_empty})
-        return self.reply(503, {"error": {"message": "No model is loaded"}})
+            return self.reply(200, {"status": "ok", "loaded": True, "busy": 0, "waiting": 0, "images": False, "models": {conf.NAMES[m]: "ready" for m in k.on}}) if k.on else \
+                self.reply(503, {"status": "empty", "loaded": False, "images": False, "models": {}})
+        self.reply(200, {"models": [{"key": m, "title": m.upper(), "name": conf.NAMES[m], "state": "ready" if m in k.on else "off", "cards": k.on.get(m, ""), "context": 65536, "slots": 1,
+                                     "index_bits": 16, "last": "", "there": m != "swift", "size": 15e9, "error": ""} for m in conf.MODELS],
+                         "cards": [{"gpu": 0, "name": "P100", "mem_mib": 16384, "free_mib": 100, "model": next(iter(k.on), None), "foreign": False}]})
 
     def do_POST(self):
-        p = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        k = FakeNeo
-        if p["action"] == "load":
-            k.loads.append(p["gpu"])
-            k.cards.add(p["gpu"])
-        else:
-            k.cards.discard(p["gpu"])
-        self.reply(200, {"ok": True})
+        p, k = json.loads(self.rfile.read(int(self.headers["Content-Length"]))), FakeNeo
+        k.asked.append((self.path, p))
+        if self.path == "/neo/unload":
+            k.on.pop(p["model"], None)
+            return self.reply(200, {"ok": True})
+        cards = p["cards"] or "0"
+        if k.on.get(p["model"]) == cards:
+            return self.reply(200, {"ok": True, "already": True, "cards": cards})
+        if cards in k.on.values() and not p["switch"]:
+            return self.reply(409, {"error": "Before that, something is unloaded.", "switch": True})
+        k.on = {m: g for m, g in k.on.items() if g != cards}
+        k.on[p["model"]] = cards
+        self.reply(200, {"ok": True, "cards": cards, "note": ""})
 
 
 class LoadAtStart(Base):
-    """load_at_start = off: the server starts with no model; ./neo load and ./neo unload put it on the cards and take it off."""
+    """load_at_start = off: the server starts with no model; ./neo load and ./neo unload put models on the cards and take them off."""
 
     def setUp(self):
         super().setUp()
         self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeNeo)
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
-        FakeNeo.cards, FakeNeo.can_empty, FakeNeo.loads = set(), True, []
-        c = {k: v[0] for k, v in conf.KEYS.items()}
-        conf.save(dict(c, gpus="0", load_at_start="off"))
-        self.w = {"pid": os.getpid(), "gpu": 0, "gpus": [0], "host": "127.0.0.1", "port": self.srv.server_address[1], "context": 65536,
-                  "table": "drive", "version": conf.version(), "root": conf.ROOT, "time": time.time()}
-        self.p = [mock.patch.object(proc, "workers", lambda: [self.w]), mock.patch.object(proc, "alive", lambda w: True),
-                  mock.patch.object(proc, "card", lambda c: None), mock.patch.object(S, "smi", lambda: ([], ""))]
+        FakeNeo.on, FakeNeo.asked = {}, []
+        c = settings()
+        c.update({"ista.model": "/m/a.gguf", "q4.model": "/m/q.gguf"}, load_at_start="off")
+        conf.save(conf.with_loaded(c, [("ista", "0")]))
+        self.w = {"pid": os.getpid(), "gpus": [], "host": "127.0.0.1", "port": self.srv.server_address[1], "version": conf.version(), "root": conf.ROOT, "time": time.time()}
+        self.p = [mock.patch.object(proc, "workers", lambda: [self.w]), mock.patch.object(proc, "alive", lambda w: True), mock.patch.object(S, "smi", lambda: ([], ""))]
         for p in self.p:
             p.start()
 
@@ -825,46 +1163,48 @@ class LoadAtStart(Base):
 
     def test_the_server_is_told(self):
         c = conf.load()
-        with mock.patch.object(engine, "python", lambda: "py"), mock.patch.object(models, "engine_path", lambda c: "m.gguf"):
+        with mock.patch.object(engine, "python", lambda: "py"):
             self.assertIn("--no-load", proc.command(c, {"path": "lib.so"})[0])
             self.assertNotIn("--no-load", proc.command(dict(c, load_at_start="on"), {"path": "lib.so"})[0])
 
     def test_start_waits_for_the_empty_server(self):
         r, out = quiet(proc.wait_ready, conf.load(), self.w)
         self.assertIs(r, True)
-        self.assertIn("no model loaded", out)
+        self.assertIn("no model is loaded", out)
         self.assertIn("./neo load", out)
 
     def test_status(self):
         r, out = quiet(proc.status)
-        self.assertIn("state     no model loaded", out)
-        FakeNeo.cards = {0}
+        self.assertIn("state     no model is loaded", out)
+        FakeNeo.on = {"q4": "0+1"}
         r, out = quiet(proc.status)
         self.assertIn("state     ready", out)
+        self.assertIn("q4        ready on cards 0+1 as one", out)
 
     def test_load_and_unload(self):
         r, out = quiet(proc.load)
         self.assertIs(r, True, out)
-        self.assertEqual((FakeNeo.cards, FakeNeo.loads), ({0}, [0]))  # the gpus setting
-        r, out = quiet(proc.load, "0,1")
-        self.assertEqual((FakeNeo.cards, FakeNeo.loads), ({0, 1}, [0, 1]))  # card 0 is not loaded twice
-        r, out = quiet(proc.load, "0")
+        self.assertEqual(FakeNeo.on, {"ista": "0"})  # what was loaded last
+        r, out = quiet(proc.load, ["q4", "1+2"], context="256K", slots="2")
+        self.assertEqual((FakeNeo.on, FakeNeo.asked[-1][1]), ({"ista": "0", "q4": "1+2"}, {"model": "q4", "cards": "1+2", "switch": False, "context": "262144", "slots": "2"}))
+        self.assertIn(conf.NAMES["q4"], out)
+        r, out = quiet(proc.load, ["ista"])
         self.assertIn("already loaded", out)
+        r, out = quiet(proc.load, ["iq2s", "0"])
+        self.assertIsInstance(r, Stop)
+        self.assertIn("./neo load iq2s 0 --switch", " ".join(r.todo))
+        r, out = quiet(proc.load, ["iq2s", "0"], switch=True)
+        self.assertEqual(FakeNeo.on, {"q4": "1+2", "iq2s": "0"})
+        r, out = quiet(proc.unload, conf.NAMES["q4"])
+        self.assertEqual(FakeNeo.on, {"iq2s": "0"})
+        self.assertIn("Still loaded: iq2s", out)
         r, out = quiet(proc.unload)
-        self.assertIs(r, True, out)
-        self.assertEqual(FakeNeo.cards, set())
+        self.assertEqual(FakeNeo.on, {})
         self.assertIn("No model is loaded now", out)
         r, out = quiet(proc.unload)
         self.assertIn("No model is loaded; the cards are free", out)
-        r, out = quiet(proc.load, "x")
-        self.assertIsInstance(r, Stop)
-
-    def test_a_server_started_with_the_model_keeps_a_card(self):
-        FakeNeo.cards, FakeNeo.can_empty = {0}, False
-        r, out = quiet(proc.unload)
-        self.assertIsInstance(r, Stop)
-        self.assertIn("load_at_start = on", str(r))
-        self.assertEqual(FakeNeo.cards, {0})
+        for bad in (["x"], ["0"], ["q4", "0+1", "2"], ["q4", "0+0"], ["q4", "0+1,2"]):
+            self.assertIsInstance(quiet(proc.load, bad)[0], Stop, bad)
 
     def test_not_running(self):
         with mock.patch.object(proc, "workers", lambda: []):
@@ -917,6 +1257,232 @@ class Hardware(Base):
             self.assertFalse(os.path.exists(p), p)
         with open(cfg, encoding="utf-8") as f:
             self.assertEqual(json.load(f), {"apply_at_boot": False, "cpu": {"turbo": False}})
+
+
+class Service(unittest.TestCase):
+    """A second Project Neo folder leaves the first one's service alone."""
+
+    def test_of_another_folder(self):
+        d = tempfile.mkdtemp(dir=TMP)
+        mine, other, unit = os.path.join(d, "a"), os.path.join(d, 'b "x" 100%'.replace('"', "'")), os.path.join(d, "u.service")
+        for x in (mine, other):
+            os.makedirs(x)
+            open(os.path.join(x, "neo"), "w").close()
+        calls = []
+
+        def run(cmd, *a, **k):
+            calls.append(cmd)
+            return 0, "", ""
+
+        def write(folder):
+            q = os.path.join(folder, "neo").replace("\\", "\\\\").replace("%", "%%")
+            open(unit, "w").write(f'[Service]\nExecStart="{q}" start --foreground\n')
+        with mock.patch.object(proc, "unit_path", lambda: unit), mock.patch.object(conf, "HOME", mine), mock.patch.object(S, "run", run):
+            write(other)
+            self.assertEqual(proc.service_of_another(), os.path.join(other, "neo"))
+            self.assertFalse(proc.service_enabled() or proc.service_active())
+            before = open(unit).read()
+            for on in (True, False):
+                self.assertRaises(Stop, proc.service, on)
+            proc.service_patience()
+            self.assertEqual(open(unit).read(), before)
+            self.assertEqual([x for x in calls if set(x) & {"start", "stop", "enable", "disable"}], [])
+            write(mine)
+            self.assertTrue(proc.service_enabled() and proc.service_active())
+            write(os.path.join(d, "gone"))  # its folder was moved
+            self.assertEqual(proc.service_of_another(), "")
+            os.remove(unit)
+            self.assertEqual(proc.service_of_another(), "")
+
+
+class UpdateFromThePage(unittest.TestCase):
+    """./neo update --page: what the web page's button runs, and what the page is told."""
+
+    def run_page(self, how, back=False, version=("1.0.0", "1.0.0")):
+        from neolib import update
+        saved, seen, v = {}, [], iter(version)
+
+        def save(name, x):
+            saved[name] = json.loads(json.dumps(x))
+            seen.append(x.get("step"))
+        with mock.patch.object(conf, "save_state", save), mock.patch.object(conf, "version", lambda *a: next(v)), mock.patch.dict(update._page, clear=True), \
+                mock.patch.object(proc, "started_at", lambda pid: "1"), mock.patch.object(proc, "boot", lambda: "b"), \
+                mock.patch.object(update, "rollback" if back else "update", how):
+            rc = update.from_page(back)
+        return rc, saved["update-page"], seen
+
+    def test_endings(self):
+        from neolib import update
+        rc, u, seen = self.run_page(lambda: update.step("getting", to="1.1.0") or 0, version=("1.0.0", "1.1.0"))
+        self.assertEqual((rc, u["running"], u["ok"], u["from"], u["to"], u["message"]), (0, False, True, "1.0.0", "1.1.0", "Version 1.1.0 is installed."))
+        self.assertEqual(seen, ["looking", "getting", "getting"])
+        self.assertIn("newest", self.run_page(lambda: 0)[1]["message"])
+
+        def bad():
+            raise Stop("It did not pass its test.", "Nothing was replaced.")
+        rc, u, _ = self.run_page(bad)
+        self.assertEqual((rc, u["running"], u["ok"], u["message"]), (1, False, False, "It did not pass its test.\nNothing was replaced."))
+        self.assertTrue(self.run_page(lambda: 0, back=True)[1]["back"])
+
+    def test_state(self):
+        from neolib import update
+        st = {"update-page": {"running": True, "step": "testing", "to": "1.1.0", "pid": 1}, "previous": {"version": "0.9.0"}}
+        with mock.patch.object(conf, "state", lambda n, d=None: st.get(n, d)):
+            with mock.patch.object(proc, "alive", lambda w: True):
+                u = update.page_state()
+                self.assertEqual((u["running"], u["step"], u["previous"]), (True, "testing", "0.9.0"))
+            with mock.patch.object(proc, "alive", lambda w: False):  # killed, or the computer went off
+                u = update.page_state()
+                self.assertEqual((u["running"], u["ok"]), (False, False))
+                self.assertIn("interrupted", u["message"])
+
+
+class Models(Base):
+    """Every model on its own: its settings, its cards, its name for apps."""
+
+    def test_loaded(self):
+        for v, want in (("ista:0 q4:1+2", "ista:0 q4:1+2"), ("ista: 0, 1", "ista:0,1"), ("", ""), ("q4:0 + 1", "q4:0+1")):
+            self.assertEqual(conf.check("loaded", v), want)
+        for v in ("ista", "x:0", "ista:0 q4:0+1", "ista:0 ista:1", "ista:0+0", "q4:0+1,2"):
+            self.assertRaises(ValueError, conf.check, "loaded", v)
+        c = conf.with_loaded(settings(), [("q4", "1+2"), ("ista", "0")])
+        self.assertEqual((conf.loaded(c), conf.main(c), c["q4.cards"], conf.every_gpu(c)), ([("q4", "1+2"), ("ista", "0")], "q4", "1+2", [0, 1, 2]))
+        self.assertEqual((conf.units(conf.view(c, "q4")), conf.paired(conf.view(c, "q4")), conf.units(conf.view(c, "ista"))), ([(1, 2)], True, [(0, None)]))
+
+    def test_own_settings(self):
+        c = conf.with_loaded(dict(settings(), context="131072"), [("q4", "0+1")])
+        c["q4.context"], c["q4.slots"] = conf.check("q4.context", "512K"), "2"
+        q, a = conf.view(c, "q4"), conf.view(c, "ista")
+        self.assertEqual((q["context"], q["slots"], a["context"], a["slots"], a["gpus"]), ("524288", "2", "131072", "1", ""))
+        self.assertEqual(conf.check("q4.context", "default"), "")
+        self.assertRaises(ValueError, conf.check, "q4.context", "2M")
+        conf.save(c)
+        self.assertEqual(conf.view(conf.load(), "q4")["context"], "524288")
+
+    def test_names(self):
+        """Each quant has a name of its own, which can be changed, but no two the same."""
+        c = settings()
+        self.assertEqual(len({conf.view(c, m)["alias"] for m in conf.MODELS}), len(conf.MODELS))
+        for m in conf.MODELS:
+            self.assertIn(models.VARIANTS[m].quant.lower(), conf.view(c, m)["alias"])
+            self.assertEqual((conf.by_name(c, conf.NAMES[m].upper()), conf.by_name(c, m)), (m, m))
+        c["q4.alias"] = "my-model"
+        self.assertEqual((conf.by_name(c, "My-Model"), conf.by_name(c, conf.NAMES["q4"]), conf.by_name(c, "gpt-4"), conf.by_name(c, None)), ("q4", "q4", None, None))
+        conf.validate(c)
+        self.assertRaises(Stop, conf.validate, dict(c, **{"ista.alias": "MY-model"}))
+
+    def test_cards_that_fit(self):
+        with mock.patch.object(S, "small_cards", lambda: frozenset({3})):
+            for m, g, fine in (("q4", "0+1", True), ("q4", "0", True), ("q4", "0,1", True), ("ista", "0+1", True), ("ista", "3", True), ("ista", "0,3", True), ("q4", "3", False), ("q4", "2+3", False),
+                               ("ista", "2+3", False)):
+                d = settings(m, g)
+                if fine:
+                    conf.validate_model(d)
+                else:
+                    self.assertRaises(Stop, conf.validate_model, d)
+            self.assertEqual([models.experts_ram(settings(m, g)) for m, g in (("q4", "0+1"), ("q4", "0"), ("ista", "0"), ("ista", "3"))], [0, 23e9, 0, 12.6e9])
+            conf.validate_model(dict(settings("q4", "0+1"), slots="4", context="786432"))
+            self.assertRaises(Stop, conf.validate_model, dict(settings("q4", "0"), slots="4", context="786432"))
+
+    def test_a_file_from_before(self):
+        """neo.conf of 0.11: its one model becomes that model's own settings; the old file is kept for going back."""
+        os.makedirs(os.path.dirname(conf.CONF), exist_ok=True)
+        old = "variant = swift\nmodel = /m/s.gguf\nngram_file = /t/n.gguf\ngpus = 0,2\nalias = my-app\ncontext = 478208\nslots = 2\nload_on_request = 1\nport = 8099\n"
+        with open(conf.CONF, "w") as f:
+            f.write(old)
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(conf.BEFORE)
+        c, out = quiet(conf.load)
+        d = conf.view(c)
+        self.assertEqual((c["loaded"], d["variant"], d["model"], d["ngram_file"], d["gpus"], d["alias"], d["context"], d["slots"], c["load_on_request"], c["port"]),
+                         ("swift:0,2", "swift", "/m/s.gguf", "/t/n.gguf", "0,2", "my-app", "478208", "2", "last", "8099"))
+        self.assertNotIn("unknown", out)
+        conf.save(c)
+        self.assertEqual(open(conf.BEFORE).read(), old)
+        self.assertEqual(conf.load(), c)
+        conf.save(dict(c, port="8100"))
+        self.assertEqual(open(conf.BEFORE).read(), old)  # only the first time
+
+    def test_its_files(self):
+        v = models.VARIANTS["q4"]
+        self.assertEqual(v.with_table(models.NGRAM_Q8).files(), (v.model, v.split2))  # its own table, whatever ngram_table says
+        self.assertTrue(v.url(v.split2).endswith("/unsloth/Qwen4-35B-A3B-GGUF/resolve/" + v.rev + "/UD-Q4_K_XL/" + v.split2))
+        self.assertLess(models.table_bytes(settings("q4")), 13e9)
+
+    def test_get(self):
+        """./neo get: another model's files are found here and set up beside those there are; each keeps its own n-gram table."""
+        a, q = models.VARIANTS["ista"], models.VARIANTS["q4"]
+        d, e = tempfile.mkdtemp(dir=TMP), tempfile.mkdtemp(dir=TMP)
+        for p, n in ((os.path.join(d, a.model), 10), (os.path.join(d, a.split2), 12), (os.path.join(e, q.model), 11), (os.path.join(e, q.split2), 7)):
+            open(p, "wb").write(b"x" * n)
+        size = {**models.SIZE, a.model: 10, models.NGRAM: 12, q.model: 11, q.split2: 7}
+        with mock.patch.object(models, "SIZE", size), mock.patch.object(models, "look", lambda c, seconds=8: [x for f in (d, e) for x in models.scan(f)]):
+            c = conf.with_loaded(settings(), [("ista", "0")])
+            c["ista.model"] = os.path.join(d, a.model)
+            n = models.fetch(c, "q4", check=False)
+            self.assertEqual((conf.there(n), models.status(conf.view(n, "q4"))["missing"], models.status(conf.view(n, "ista"))["missing"]), (["ista", "q4"], [], []))
+            self.assertEqual(models.engine_path(conf.view(n, "q4")), os.path.join(e, q.model))
+            self.assertEqual(n["loaded"], "ista:0")
+
+    def test_tables(self):
+        """Models with the same n-gram table share it; the Q4 model's own comes on top."""
+        a, w, q = settings("ista", "0"), settings("swift", "1"), settings("q4", "1+2")
+        for d, others, ram, want in ((q, [a], 90e9, "ram"), (q, [a], 52e9, "drive"), (w, [a], 52e9, "ram"), (a, [q], 52e9, "drive"), (a, [], 52e9, "ram")):
+            with mock.patch.object(S, "ram", lambda: (int(ram), int(ram))), mock.patch.object(S, "small_cards", lambda: frozenset()):
+                self.assertEqual(models.place_beside(d, others)[0], want, (d["variant"], ram))
+
+    def test_the_drive_is_shared(self):
+        """conversations_disk counts for all models together: the oldest of models that are not loaded go first, and only as many as needed."""
+        d = tempfile.mkdtemp(dir=TMP)
+        c, mb = dict(settings(), conversations_folder=d), 1 << 20
+        for k, (m, age) in enumerate((("swift", 50), ("swift", 10), ("iq2s", 30), ("q4", 90))):
+            os.makedirs(os.path.join(d, m), exist_ok=True)
+            for e, b in (("idx", forget.MAGIC), ("dat", b"x" * mb)):
+                p = os.path.join(d, m, f"neo-{k:016x}.{e}")
+                open(p, "wb").write(b)
+                os.utime(p, (time.time() - age,) * 2)
+        self.assertEqual({m: n for m, (n, _) in forget.used(c).items()}, {"": 0, "ista": 0, "swift": 2, "iq2s": 1, "q4": 1})
+        all_ = sum(b for _, b in forget.used(c).values())
+        self.assertEqual(forget.trim(c, all_, {"q4"}), 0)
+        self.assertGreaterEqual(forget.trim(c, all_ - mb, {"q4"}), mb)  # q4 is loaded and stays, though it is the oldest
+        self.assertEqual({m: n for m, (n, _) in forget.used(c).items() if n}, {"swift": 1, "iq2s": 1, "q4": 1})
+        self.assertEqual(forget.shares(20, {"q4": 5, "swift": 19}), {"q4": 10, "swift": 15})
+        self.assertEqual(forget.shares(20, {"q4": 25}), {"q4": 20})
+
+    def test_projector_beside_another_model(self):
+        """The image projector is one for all models: beside any of them is enough."""
+        d, e = tempfile.mkdtemp(dir=TMP), tempfile.mkdtemp(dir=TMP)
+        p = os.path.join(d, models.PROJECTOR)
+        open(p, "wb").write(b"x" * 9)
+        c = dict(settings(), images="on")
+        c.update({"swift.model": os.path.join(d, "s.gguf"), "q4.model": os.path.join(e, "q.gguf")})
+        with mock.patch.object(models, "good", lambda f, n: os.path.exists(f)):
+            for m in ("swift", "q4"):
+                self.assertEqual(models.projector(conf.view(c, m)), p)
+
+    def test_stored_before(self):
+        """Conversations that an earlier version stored go to the model's own folder, once."""
+        d = tempfile.mkdtemp(dir=TMP)
+        c = dict(settings(), conversations_folder=d)
+        for n in ("neo-0123456789abcdef.idx", "neo-0123456789abcdef.dat", "mine.txt"):
+            open(os.path.join(d, n), "w").close()
+        forget.move_in(c, "swift")
+        self.assertEqual((sorted(os.listdir(d)), sorted(os.listdir(os.path.join(d, "swift")))), (["mine.txt", "swift"], ["neo-0123456789abcdef.dat", "neo-0123456789abcdef.idx"]))
+        open(os.path.join(d, "neo-0123456789abcdee.idx"), "w").close()
+        forget.move_in(c, "q4")
+        self.assertEqual(sorted(os.listdir(d)), ["mine.txt", "neo-0123456789abcdee.idx", "swift"])
+
+    def test_what_moved(self):
+        """./neo config with a setting that was the one model's says where it went."""
+        import neo_cli
+        conf.save(conf.with_loaded(dict(settings(), **{"ista.model": "/m/a.gguf"}), [("ista", "0")]))
+        for name, value, says in (("variant", "swift", "./neo load swift"), ("gpus", "0+1", "./neo load ista 0+1"), ("alias", "x", "./neo config ista.alias x")):
+            r, _ = quiet(neo_cli.config, types.SimpleNamespace(name=name, value=value))
+            self.assertIsInstance(r, Stop)
+            self.assertIn(says, " ".join(r.todo))
+        with mock.patch.object(proc, "workers", lambda: []), mock.patch.object(S, "smi", lambda: ([], "")):
+            r, out = quiet(neo_cli.config, types.SimpleNamespace(name=conf.NAMES["q4"] + ".context", value="256K"))
+        self.assertEqual((r, conf.load()["q4.context"]), (0, "262144"), out)
 
 
 if __name__ == "__main__":
