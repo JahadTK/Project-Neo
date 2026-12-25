@@ -509,12 +509,22 @@ class Machines(Base):
             "Restart the computer": dict(smi="Failed to initialize NVML: Driver/library version mismatch", rc=18),
             "Above 4G Decoding": dict(smi="No devices were found", rc=6),
             "driver 470.256.02 is too old": dict(smi=CARD.replace("580.196.07", "470.256.02")),
-            "12 GB model": dict(smi=CARD.replace("16GB, 16384, 16270", "12GB, 12288, 12200").replace("15F8", "15F7"), pci=("15f7",)),
         }.items():
             rc, out = self.report(**kw)
             self.assertIn(want, out)
             self.assertEqual(rc, 1, want)
             self.assertIn("FAIL", out)
+
+    def test_12_gb_card(self):
+        """It runs since 1.0.0, if the computer has the memory for the experts that are not on it."""
+        small = dict(smi=CARD.replace("16GB, 16384, 16270", "12GB, 12288, 12200").replace("15F8", "15F7"), pci=("15f7",))
+        for gb, fails in ((64, False), (8, True)):
+            with mock.patch.object(S, "ram", lambda: (gb << 30, gb << 30)):
+                rc, out = self.report(**small)
+            self.assertIn("the 12 GB model", out)
+            self.assertEqual("of system memory that stays reserved" in out, fails, out)
+            if fails:
+                self.assertEqual(rc, 1)
 
     def test_hints_never_open_module(self):
         for fam, i in (("ubuntu", "ubuntu"), ("debian", "debian"), ("fedora", "fedora"), ("arch", "arch"), ("other", "x")):
