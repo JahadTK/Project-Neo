@@ -269,6 +269,12 @@ class Engine:
         if self.can_forget:
             L.neo_forget.argtypes = [ctypes.c_void_p, ctypes.c_double, ctypes.c_int, ctypes.POINTER(ctypes.c_long)]
             L.neo_forget_stored.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_double, ctypes.c_int, ctypes.POINTER(ctypes.c_long)]
+        self.can_list = hasattr(L, "neo_conv_list")
+        if self.can_list:
+            L.neo_conv_list.restype = ctypes.c_long
+            L.neo_conv_list.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_long]
+            L.neo_conv_start.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int]
+            L.neo_conv_forget.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p, ctypes.POINTER(ctypes.c_long)]
         # constrained output (0.7.0): response_format, strict tools
         self.can_constrain = hasattr(L, "neo_constrain")
         if self.can_constrain:
@@ -549,7 +555,10 @@ def loop_settings(p):
     return g
 
 
-def conversation_key(prompt_ids, sys_end, header=None):
+KEYS = collections.OrderedDict()  # what the last requests' keys were made of: key -> (sys_end, tokens hashed, the name the client gave), for conversations()
+
+
+def conversation_key(prompt_ids, sys_end, header=None, note=True):
     """Which conversation a request belongs to, for routing only (docs/UNITY-PLAN.md section 7).
 
     A harness reuses one system prompt across all its conversations, so hashing from the start would put every one of them
@@ -557,13 +566,39 @@ def conversation_key(prompt_ids, sys_end, header=None):
     the engine still matches conversations by their longest common token prefix, so a wrong key costs one handover, never a
     wrong answer. A client that knows its own id can send X-Conversation-Id and that is used instead.
     """
-    if header:
-        return "id:" + header[:128]
     start = min(sys_end, len(prompt_ids))
     part = prompt_ids[start:start + 512]
     if not part:
-        part = prompt_ids[:512]
-    return hashlib.blake2b(b"".join(t.to_bytes(4, "little") for t in part), digest_size=8).hexdigest()
+        start, part = 0, prompt_ids[:512]
+    k = hash_ids(part)
+    if note:
+        with KEYS_MU:
+            KEYS.pop(k, None)
+            KEYS[k] = (start, len(part), "id:" + header[:128] if header else None)
+            while len(KEYS) > 500:
+                KEYS.popitem(last=False)
+    return "id:" + header[:128] if header else k
+
+
+KEYS_MU = threading.Lock()
+
+
+def hash_ids(ids):
+    return hashlib.blake2b(b"".join(int(t).to_bytes(4, "little") for t in ids), digest_size=8).hexdigest()
+
+
+def key_of(ids):
+    """The key of the conversation that begins with these tokens: as its last request had it, or as a request without a long system prompt has."""
+    with KEYS_MU:
+        seen = list(reversed(KEYS.items()))
+    made = {}
+    for k, (a, n, name) in seen:
+        if len(ids) >= a + n:
+            if (a, n) not in made:
+                made[a, n] = hash_ids(ids[a:a + n])
+            if made[a, n] == k:
+                return name or k
+    return conversation_key(ids, 0, note=False)
 
 
 def check_length(prompt_ids, n_ctx):
@@ -1321,8 +1356,17 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/neo/cards":
             code, obj = MON.card(p.get("action"), p.get("gpu"), p.get("second"))
             return self._json(code, obj)
+        if path == "/neo/conversations":
+            return self._json(200, {"conversations": conversations()})
+        if path == "/neo/forget" and "ids" in p:  # just these, of /neo/conversations
+            if not isinstance(p["ids"], list) or not all(isinstance(x, str) for x in p["ids"]):
+                return self._fail(400, "ids: a list of ids from /neo/conversations")
+            return self._json(200, forget_these(p["ids"]))
         if path == "/neo/forget":  # {"dry": true}: only what it would delete
-            return self._json(200, forget(dry=bool(p.get("dry"))))
+            older = p.get("older", 0)  # seconds without use
+            if isinstance(older, bool) or not isinstance(older, (int, float)) or not 0 <= older < 1e9:
+                return self._fail(400, "older: seconds, 0 or more")
+            return self._json(200, forget(float(older), bool(p.get("dry"))))
         if path == "/neo/live" and PART:  # settings that apply while it runs, from front.py
             return self._json(200, {"results": MON.set_live(p)})
         if path == "/neo/restart":
@@ -1709,8 +1753,77 @@ def forget(older=0.0, dry=False):
     r = {"memory": ram[0], "memory_bytes": ram[1], "stored": disk[0], "stored_bytes": disk[1], "responses": kept, "running": busy}
     if not dry and (r["memory"] or r["stored"]):
         print(f"neo: deleted {r['memory']} conversations in memory ({r['memory_bytes'] / 1e9:.1f} GB) and {r['stored']} on the drive "
-              f"({r['stored_bytes'] / 1e9:.1f} GB)" + (f", unused for {older / 86400:g} days (conversations_days)" if older > 0 else ""), file=sys.stderr, flush=True)
+              f"({r['stored_bytes'] / 1e9:.1f} GB)" + (f", unused for {older / 86400:.3g} days" if older >= 86400 else f", unused for {older / 60:.3g} minutes" if older > 0 else ""), file=sys.stderr, flush=True)
     return r
+
+
+NAMES = {}  # id or file of a conversation -> its key: found once
+
+
+def conversations():
+    """The conversations that no request uses now, wherever they are, for the page's list: {"name", "where" (card, memory, drive), "gpu", "tokens",
+    "bytes" (of system memory), "drive_bytes", "age" (seconds since its last use), "ids": what forget_these() takes}. No text of them."""
+    rows, held = [], []
+    with FORGET, FIGURES:
+        es = [(w.gpu, w.engine) for w in (POOL.workers if POOL else []) if w.engine is not None and getattr(w.engine, "can_list", False)]
+        if not es and DISK is None:
+            return rows
+        L = library().L if not es else es[0][1].L
+
+        def lines(h, stored):
+            n = 1 << 16
+            while True:
+                buf = ctypes.create_string_buffer(n)
+                got = L.neo_conv_list(DISK, h, stored, buf, n)
+                if got < n:
+                    return [x.split() for x in buf.value.decode().splitlines()] if got > 0 else []
+                n = got + 4096
+
+        def name(h, stored, i):
+            if i not in NAMES:
+                buf = (ctypes.c_int * 65536)()
+                n = min(L.neo_conv_start(DISK, h, stored, i.encode(), buf, 65536), 65536)
+                if n <= 0:
+                    return None
+                if len(NAMES) > 5000:
+                    NAMES.clear()
+                NAMES[i] = key_of(buf[:n])
+            return NAMES[i]
+        for gpu, e in es:
+            for where, i, tokens, size, age, file in lines(e.h, 0):
+                rows.append({"key": name(e.h, 0, i), "where": ["card" if where == "c" else "memory"], "gpu": monitor.phys(gpu), "tokens": int(tokens), "bytes": int(size),
+                             "drive_bytes": 0, "age": float(age), "ids": ["c:" + i], "file": None if file == "-" else file})
+        h = es[0][1].h if es else None
+        for file, tokens, size, age, busy in lines(h, 1):
+            r = next((r for r in rows if r["file"] == file), None)
+            if r is not None:
+                r["where"].append("drive")
+                r["drive_bytes"] = int(size)
+                r["ids"].append("f:" + file)
+            elif busy == "0":  # else a request's: it is being read back, or its answer is being written
+                rows.append({"key": name(h, 1, file) if tokens != "0" else None, "where": ["drive"], "gpu": None, "tokens": int(tokens) or None, "bytes": 0,
+                             "drive_bytes": int(size), "age": max(0.0, float(age)), "ids": ["f:" + file], "file": file})
+    for r in rows:
+        k = r.pop("key")
+        r.pop("file")
+        r["name"] = monitor.short(k) if k else None
+    return sorted(rows, key=lambda r: r["age"])
+
+
+def forget_these(ids):
+    """Deletes the conversations with these ids of conversations(), except those that a request has taken up since: they have other ids, or are held."""
+    mine = " ".join(x[2:] for x in ids if re.fullmatch(r"c:[0-9a-f]{16}", x)).encode()
+    files = " ".join(x[2:] for x in ids if re.fullmatch(r"f:neo-[0-9a-f]{16}", x)).encode()
+    ram, disk = (ctypes.c_long * 2)(), (ctypes.c_long * 2)()
+    with FORGET, FIGURES:
+        es = [w.engine for w in (POOL.workers if POOL else []) if w.engine is not None and getattr(w.engine, "can_list", False)]
+        for e in es if mine else ():  # memory first: what it holds of a file keeps the file
+            e.L.neo_conv_forget(None, e.h, 0, mine, ram)
+        if files and (es or DISK is not None):
+            (es[0].L if es else library().L).neo_conv_forget(DISK, es[0].h if es else None, 1, files, disk)
+    if ram[0] or disk[0]:
+        print(f"neo: deleted {ram[0]} chosen conversations in memory ({ram[1] / 1e9:.1f} GB) and {disk[0]} on the drive ({disk[1] / 1e9:.1f} GB)", file=sys.stderr, flush=True)
+    return {"memory": ram[0], "memory_bytes": ram[1], "stored": disk[0], "stored_bytes": disk[1]}
 
 
 def set_forget_days(days):
@@ -1723,7 +1836,7 @@ FORGET_SOON = threading.Event()
 
 
 def forget_watch():
-    """conversations_days: looks a minute after the start and then every hour."""
+    """conversations_days: looks a minute after the start and then every hour, or more often for a time of less than ten hours."""
     FORGET_SOON.wait(60)
     while True:
         FORGET_SOON.clear()
@@ -1733,7 +1846,7 @@ def forget_watch():
                 forget(days * 86400)
             except Exception as e:  # noqa: BLE001 - the server goes on
                 print(f"neo: conversations_days: {e}", file=sys.stderr, flush=True)
-        FORGET_SOON.wait(3600)
+        FORGET_SOON.wait(min(3600, max(30, days * 8640)) if days > 0 else 3600)
 
 
 def end_answers(limit=20.0):

@@ -15,6 +15,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -65,7 +66,12 @@ public:
     void clear();
     // Deletes the conversations that were last used older_s seconds ago or earlier (0: all), also those of other models and settings,
     // but none that anything still holds: one a slot goes on with, one being read back or written. dry: only counts them.
-    void forget(double older_s, bool dry, long& n, size_t& bytes);
+    // only: just these, by the names of their files (neo-XXXXXXXXXXXXXXXX)
+    void forget(double older_s, bool dry, long& n, size_t& bytes, const std::set<std::string>* only = nullptr);
+    struct Listed { std::string file; int tokens; size_t bytes; double age_s; bool held; };  // tokens 0: another model's or setting's; held: in use
+    std::vector<Listed> listed();
+    std::vector<int> tokens_of(const std::string& file);
+    static std::string file_of(const DiskConv& c) { return c.name.substr(c.name.rfind('/') + 1); }
     void drain();  // until nothing is being written
     size_t pending_bytes();  // of RAM that is given back once written
     // the longest common start of `prompt` with a conversation that is still being written

@@ -74,6 +74,7 @@ struct DuoLink {
     static constexpr size_t BOX = 16 * (260 + 1024);
     std::atomic<unsigned long long*> inbox[2] = {};  // [rank]: the same mailboxes in that card's memory, written by the other
     int direct[2] = {0, 0};                // [rank]: 1: they are used, -1: the cards cannot reach each other's memory
+    std::atomic<int> at[2] = {}, good[2] = {};  // [rank]: how far its test of that is, and what it found
     unsigned* err = nullptr;               // [rank]: rounds that gave up waiting
     // many rows (duo_start): what the host threads tell each other about a round
     static constexpr int NOTES = 256;
@@ -82,7 +83,16 @@ struct DuoLink {
         float* p = nullptr;                // where this card wants the other's rows
         cudaEvent_t ready = nullptr;       // in this card's stream: p is free, and the rows it sends are computed
         cudaEvent_t done = nullptr;        // in its lane: its copy has arrived
+        // through system memory (the cards cannot reach each other): what this card has put into `stage` for the other to fetch
+        const float* stage = nullptr;
+        size_t n = 0, at = 0, stride = 0;
+        int rows = 0;
+        std::atomic<unsigned> landed{0};
+        cudaEvent_t fetched = nullptr;     // in this card's stream: it has fetched the other's
     };
+    static constexpr int STAGES = 4;       // more than the copies under way at once
+    float* stage[2][STAGES] = {};
+    size_t stage_n[2][STAGES] = {};        // floats
     Note board[2][NOTES];
     cudaStream_t lane[2] = {};             // [rank]: the copies' own stream
     unsigned sent[2] = {0, 0}, sums[2] = {0, 0};

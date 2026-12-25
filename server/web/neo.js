@@ -151,11 +151,14 @@ function render(d) {
     `<div><span>${esc(w.text)}</span><span class="warn-x"><button class="linkish" data-never="${esc(w.id)}">Don't show again</button>
       <button class="x" data-hide="${esc(w.id)}" aria-label="Hide">×</button></span></div>`).join("");
   const t = d.totals;
-  $("t-writing").innerHTML = `${fmt(t.writing)} <span class="unit">tok/s</span>`;
-  $("t-writing-sub").textContent = !d.cards.length ? "no model is loaded" : slots.length > d.cards.length ? `${writing} conversation${writing === 1 ? "" : "s"} on ${d.cards.filter((c) => c.rate).length} of ${d.cards.length} card${d.cards.length > 1 ? "s" : ""}`
-    : `${writing} of ${d.cards.length} card${d.cards.length > 1 ? "s" : ""} writing`;
-  $("t-reading").innerHTML = t.reading == null ? `– <span class="unit">tok/s</span>` : `${fmt(t.reading)} <span class="unit">tok/s</span>`;
-  $("t-reading-sub").textContent = t.reading == null ? "no prompt read in the last minute" : "over the last minute";
+  // now, or the last total there was (dimmed), as the tiles of the conversations have it
+  const k = t.last || {}, readNow = d.cards.reduce((a, c) => a + (c.read_rate || 0), 0), ago = (x) => `last total, ${secs(Math.max(1, d.now - x.time))} ago`;
+  const total = (id, now, was) => { $(id).classList.toggle("was", !now && !!was); $(id).innerHTML = `${now || was ? fmt(now || was.rate) : "–"} <span class="unit">tok/s</span>`; };
+  total("t-writing", t.writing, k.write);
+  $("t-writing-sub").textContent = t.writing ? `${writing} conversation${writing === 1 ? "" : "s"}${slots.length > 1 ? ` on ${d.cards.filter((c) => c.rate).length} of ${d.cards.length} card${d.cards.length > 1 ? "s" : ""}` : ""}`
+    : k.write ? ago(k.write) : !d.cards.length ? "no model is loaded" : "nothing written yet";
+  total("t-reading", readNow, k.read);
+  $("t-reading-sub").textContent = readNow ? `${reading} conversation${reading === 1 ? "" : "s"}` : k.read ? ago(k.read) : !d.cards.length ? "no model is loaded" : "no prompt read yet";
   for (const [id, r, c] of [["t-writing-top", (d.records || {}).write, "w"], ["t-reading-top", (d.records || {}).read, "r"]]) {
     $(id).hidden = !r;
     if (r) {
@@ -298,7 +301,7 @@ for (const ev of ["mouseover", "click"]) {
 $("tl-window").addEventListener("change", tick);
 
 // ---------------------------------------------------------------- pop-ups
-const POP_TITLE = {cpu: "Processor", ram: "Memory", drives: "Drives", gpu: "Cards", power: "Power", requests: "The last 100 requests", request: "Request"};
+const POP_TITLE = {cpu: "Processor", ram: "Memory", drives: "Drives", gpu: "Cards", power: "Power", convs: "Conversations", requests: "The last 100 requests", request: "Request"};
 document.addEventListener("click", (e) => {
   const tr = e.target.closest && e.target.closest("tr[data-req]");
   if (tr) openPop("request", isNaN(tr.dataset.req) ? tr.dataset.req : +tr.dataset.req);
@@ -311,6 +314,7 @@ function openPop(kind, arg) {
   $("pop-panel").className = "panel";
   $("pop").hidden = false;
   $("pop-body").innerHTML = `<p class="muted">Reading…</p>`;
+  if (kind === "convs") { picked.clear(); convNote = ""; loadConvs(); }
   tick();
 }
 function closePop() {
@@ -331,6 +335,69 @@ document.addEventListener("keydown", (e) => {
   if ((e.key === "Enter" || e.key === " ") && e.target.matches && e.target.matches("[data-pop]")) { e.preventDefault(); openPop(e.target.dataset.pop, e.target.dataset.gpu != null ? +e.target.dataset.gpu : null); }
 });
 $("more-requests").addEventListener("click", () => openPop("requests"));
+$("more-convs").addEventListener("click", () => openPop("convs"));
+
+// ---------------------------------------------------------------- the conversations: a list to choose from and delete. Asked for when it is opened
+// and after a deletion, not every second: the rows hold still while one chooses
+let convs = [], convNote = "", convAsk = null, convOld = {unused: "0", unused_s: 0};
+const picked = new Set();
+const WHERE = {card: "on the card", memory: "in memory", drive: "on the drive"};
+const convId = (c) => `${c.model} ${c.ids.join(" ")}`;
+async function loadConvs() {
+  convAsk = null;
+  try { const r = await api("/neo/conversations", {}); convs = r.conversations; convOld = r; }
+  catch (e) { if (popKind === "convs" && e.message !== "key") $("pop-body").innerHTML = `<p class="bad">${esc(e.message)}</p>`; return; }
+  const there = new Set(convs.map(convId));
+  for (const k of [...picked]) if (!there.has(k)) picked.delete(k);
+  if (popKind === "convs") drawConvs();
+}
+function drawConvs() {
+  const body = $("pop-body"), gbs = (x) => `${gb(x, x < 1e8 ? 2 : 1)} GB`, old = body.querySelector(".tablewrap"), scroll = old ? old.scrollTop : 0;
+  const several = new Set(convs.map((c) => c.model)).size > 1, chosen = convs.filter((c) => picked.has(convId(c)));
+  const old_ = convs.filter((c) => c.age >= convOld.unused_s), limit = convOld.unused_s > 0;
+  const sum = (l) => [["bytes", "in memory"], ["drive_bytes", "on the drive"]].map(([k, t]) => [l.reduce((a, c) => a + c[k], 0), t]).filter(([n]) => n).map(([n, t]) => `${gbs(n)} ${t}`).join(", ");
+  const running = last ? last.cards.reduce((a, c) => a + c.slots.filter((x) => x.phase !== "idle").length, 0) : 0;
+  body.innerHTML = `<p class="muted">${convs.length ? `${convs.length} conversation${convs.length > 1 ? "s" : ""} that no request is using: ${sum(convs) || "nothing"}.` : "There are no conversations set aside."}${running ? ` ${running} in use now ${running > 1 ? "are" : "is"} not in the list.` : ""}</p>
+    ${convs.length ? `<div class="tablewrap sticky"><table id="conv-table"><tr><th><input type="checkbox" id="conv-all" aria-label="Choose all"></th><th>conv.</th>${several ? "<th>model</th>" : ""}<th>where</th><th class="num">tokens</th><th class="num">memory</th><th class="num">drive</th><th class="num">last used</th></tr>
+      ${convs.map((c, i) => `<tr class="pickable"><td><input type="checkbox" data-conv="${i}"${picked.has(convId(c)) ? " checked" : ""} aria-label="Conversation ${esc(c.name || i + 1)}"></td><td class="mono">${esc(c.name || "–")}</td>
+        ${several ? `<td>${((m) => m ? `${esc(m.short)} ${esc(m.quant)}` : esc(c.model || "older version"))(last && modelOf(last, c.model))}</td>` : ""}<td>${c.where.map((w) => w === "card" && c.gpu != null ? `on card ${c.gpu}` : WHERE[w] || esc(w)).join(", ")}</td>
+        <td class="num">${c.tokens ? fmt(c.tokens) : "–"}</td><td class="num">${c.bytes ? gbs(c.bytes) : "–"}</td><td class="num">${c.drive_bytes ? gbs(c.drive_bytes) : "–"}</td><td class="num">${secs(c.age)} ago</td></tr>`).join("")}</table></div>` : ""}
+    ${convNote ? `<p class="muted" role="status">${esc(convNote)}</p>` : ""}
+    ${convAsk ? `<p>Delete ${convAsk === "all" ? (limit ? `the ${old_.length} unused for ${esc(convOld.unused)} or longer` : `all ${convs.length}`) : `the ${chosen.length} chosen`}? Your apps keep their own chats; one that goes on is read again from its start. This cannot be undone.</p>
+      <div class="conv-act"><button class="btn danger" id="conv-yes">Delete</button><button class="btn" id="conv-no">Cancel</button></div>`
+    : convs.length ? `<div class="conv-act"><button class="btn danger" id="conv-del"${chosen.length ? "" : " disabled"}>Delete chosen${chosen.length ? ` (${chosen.length})` : ""}</button><button class="btn danger" id="conv-clear"${old_.length ? "" : " disabled"} title="Advanced, Conversations, says how long is unused">${limit ? `Delete unused for ${esc(convOld.unused)}` : "Delete all unused"} (${old_.length})</button>
+      <button class="btn" id="conv-again">Refresh</button></div>` : ""}
+    <p class="muted small">The names are those of the cards' tiles and of the recent requests. The text of a conversation is not shown here.</p>`;
+  const wrap = body.querySelector(".tablewrap"), on = (id, f) => { const b = $(id); if (b) b.addEventListener("click", f); };
+  if (wrap) wrap.scrollTop = scroll;
+  const all = $("conv-all");
+  if (all) {
+    all.checked = chosen.length === convs.length; all.indeterminate = chosen.length > 0 && chosen.length < convs.length;
+    all.addEventListener("change", () => { picked.clear(); if (all.checked) convs.forEach((c) => picked.add(convId(c))); convAsk = null; drawConvs(); });
+    $("conv-table").addEventListener("click", (e) => {  // anywhere in a row
+      const tr = e.target.closest("tr.pickable"); if (!tr) return;
+      const i = +tr.querySelector("input").dataset.conv, k = convId(convs[i]);
+      if (!picked.delete(k)) picked.add(k);
+      convAsk = null; drawConvs();
+      const b = body.querySelector(`input[data-conv="${i}"]`); if (b) b.focus();
+    });
+  }
+  const ask = (what) => () => { convAsk = what; convNote = ""; drawConvs(); $("conv-no").focus(); };
+  on("conv-del", ask("chosen")); on("conv-clear", ask("all")); on("conv-again", () => { convNote = ""; loadConvs(); });
+  on("conv-no", () => { convAsk = null; drawConvs(); });
+  on("conv-yes", async () => {
+    $("conv-yes").disabled = $("conv-no").disabled = true;
+    const by = {};
+    for (const c of chosen) (by[c.model] = by[c.model] || []).push(...c.ids);
+    try {
+      const r = convAsk === "all" ? await api("/neo/forget", {dry: false, unused: true}) : await api("/neo/forget", {pick: Object.entries(by).map(([model, ids]) => ({model, ids}))});
+      const gone = [r.memory ? `${r.memory} in memory (${gbs(r.memory_bytes)})` : "", r.stored ? `${r.stored} on the drive (${gbs(r.stored_bytes)})` : ""].filter(Boolean).join(", ");
+      convNote = gone ? `Deleted: ${gone}.` : "Nothing was deleted: they have been used again since the list was made.";
+      picked.clear();
+    } catch (e) { if (e.message === "key") return; convNote = `Not deleted: ${e.message}`; }
+    loadConvs(); tick();
+  });
+}
 
 function graphBlock(title, lines, unit, max) {
   const id = `g${Math.random().toString(36).slice(2)}`;

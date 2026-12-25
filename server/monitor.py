@@ -45,10 +45,10 @@ DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # it is o
 
 # settings the page can change without a restart; every other one restarts the server
 LIVE = {"reasoning", "api_key", "loop_guard", "loop_escalate", "image_fetch", "image_max_mb", "image_encoder", "balance", "prompt_order",
-        "responses_mb", "idle_unload", "load_on_request", "after_unload", "conversations_days"}
+        "responses_mb", "idle_unload", "load_on_request", "after_unload", "conversations_days", "conversations_unused"}
 # settings the page offers (the rest stay with ./neo config)
 OFFERED = ("load_at_start", "idle_unload", "load_on_request", "after_unload", "ngram", "ngram_table", "images", "reasoning", "conversations_ram", "conversations_disk",
-           "conversations_folder", "conversations_days", "balance", "prompt_order", "responses_mb", "host", "port", "api_key",
+           "conversations_folder", "conversations_days", "conversations_unused", "balance", "prompt_order", "responses_mb", "host", "port", "api_key",
            "draft_mtp", "draft_lookup", "loop_guard", "loop_escalate", "batch", "stop_grace", "ngram_warm",
            "image_encoder", "image_fetch", "image_max_mb", "image_cache_mb", "image_max_tokens", "image_threads",
            "projector_file", "extra_args")
@@ -194,6 +194,7 @@ class Monitor:
         # since the server started, for /metrics: requests by how they ended, tokens, images, drafts
         self.totals = collections.Counter()
         self.finishes = collections.Counter()
+        self.known = {}                                  # "write" | "read" -> the last total there was: {"rate", "time"}
         threading.Thread(target=self._sample_loop, daemon=True, name="monitor").start()
 
     # ---- requests ------------------------------------------------------------------------------------
@@ -282,6 +283,28 @@ class Monitor:
                  "disks": {d: (v["read_mb"], v["write_mb"]) for d, v in (h.get("disks") or {}).items()}}
         self.series.append(point)
         self.last = h
+        self.know([self.now_speeds()])
+
+    def now_speeds(self):
+        """What all conversations write and read now, tokens a second, and the last write and read that are over: (speed, when it began)."""
+        with self.lock:
+            live, done = list(self.live.values()), list(self.reqs)[-32:]
+        w = max(((r.rate(), r.t_read) for r in done if r.t_read and r.rate()), key=lambda x: x[1], default=None)
+        d = max(((r.read_rate(), r.t_start) for r in done + live if r.t_read and r.read_rate()), key=lambda x: x[1], default=None)
+        # the first half second of an answer says little
+        return {"write": [sum(r.rate() or 0 for r in live if r.phase == "writing" and r.t_read < time.time() - 0.5), w],
+                "read": [sum(r.read_rate() or 0 for r in live if r.phase == "reading"), d]}
+
+    def know(self, got):
+        """Keeps the last total of all conversations, for when nothing runs. got: now_speeds() of every process. One that began and ended between
+        two looks counts by its own speed."""
+        for k in ("write", "read"):
+            was = self.known.get(k) or {"rate": 0, "time": 0}
+            now, over = sum(x[k][0] for x in got), max((x[k][1] for x in got if x[k][1]), key=lambda x: x[1], default=None)
+            if now:
+                self.known[k] = {"rate": now, "time": time.time()}
+            elif over and over[1] > was["time"]:
+                self.known[k] = {"rate": over[0], "time": time.time()}
 
     def spans(self, now):
         """The prompts read in the last minute: when (image encoding left out), and how many tokens."""
@@ -293,7 +316,7 @@ class Monitor:
         """For the records: tokens a second being written now, by requests that have written enough to tell, and the prompts of the last minute."""
         with self.lock:
             write = sum(r.steady() for r in self.live.values() if r.phase == "writing")
-        return {"write": write, "read_spans": self.spans(time.time())}
+        return {"write": write, "read_spans": self.spans(time.time()), "now": self.now_speeds()}
 
     def energy(self):
         """Over the last minute: watts on average, tokens written, and tokens per watt-hour of Neo's cards and the processor."""
@@ -423,7 +446,7 @@ class Monitor:
             "restarting": self.restarting,
             "totals": {"writing": writing, "reading": read_total(spans), "read_spans": spans,
                        "draft": accepted / drafted if drafted else None, "drafted": drafted,
-                       "parked_ram": parked_total, "stored": stored},
+                       "parked_ram": parked_total, "stored": stored, "last": dict(self.known)},
             "queue": [{"conv": r.conv, "waiting_s": now - r.t_queued, "images": r.images} for r in live if r.phase == "queued"],
             "cards": cards,
             "system": self.system(h, stored),
@@ -634,7 +657,7 @@ class Monitor:
         if k == "prompt_order" and hasattr(self.s, "set_prompt_order"):
             self.s.set_prompt_order((conf.load(quiet=True) or {})[k])
         if k == "conversations_days" and hasattr(self.s, "set_forget_days"):
-            self.s.set_forget_days((conf.load(quiet=True) or {})[k])
+            self.s.set_forget_days(conf.seconds((conf.load(quiet=True) or {})[k]) / 86400)
         if k == "after_unload" and hasattr(self.s, "set_after_unload"):
             self.s.set_after_unload((conf.load(quiet=True) or {})[k])
         if k == "load_on_request" and hasattr(self.s, "set_load_on_request"):

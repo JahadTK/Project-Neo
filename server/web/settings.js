@@ -41,11 +41,14 @@ const OPTS = {
 };
 
 const SWITCHES = new Set(["images", "service", "load_at_start", "draft_mtp", "draft_lookup", "ngram_warm", "image_fetch"]);
-const NUMBERS = new Set(["port", "loop_escalate", "stop_grace", "image_max_mb", "image_cache_mb", "image_max_tokens", "responses_mb", "idle_unload", "conversations_days"]);
+const NUMBERS = new Set(["port", "loop_escalate", "stop_grace", "image_max_mb", "image_cache_mb", "image_max_tokens", "responses_mb", "idle_unload"]);
+const SPANS = new Set(["conversations_days", "conversations_unused"]), SPAN = ["weeks", "days", "hours", "minutes"];  // a time: a number and its unit
+const spanOf = (v) => { const [n, u] = String(v || 0).split(" "); return [n, SPAN.find((x) => u && x[0] === u[0]) || "days"]; };
+const spanText = (n, u) => !+n ? "0" : u === "days" ? String(+n) : `${+n} ${+n === 1 ? u.slice(0, -1) : u}`;  // as conf.check stores it
 const WIDE = new Set(["conversations_folder", "projector_file", "extra_args"]);
 const LABEL = {load_at_start: "Load at the start what was loaded", idle_unload: "Unload when idle after", load_on_request: "Load for a request", after_unload: "After unloading by hand", ngram: "N-gram table", ngram_table: "N-gram table size (IQ3, IQ2)", images: "Images", reasoning: "Default reasoning",
                balance: "When one reads and others write", prompt_order: "When several prompts wait",
-               conversations_ram: "Parked in memory", conversations_disk: "Parked on the drive", conversations_folder: "Folder on the drive", conversations_days: "Delete when unused for",
+               conversations_ram: "Parked in memory", conversations_disk: "Parked on the drive", conversations_folder: "Folder on the drive", conversations_days: "Delete when unused for", conversations_unused: "“Delete unused” means unused for",
                responses_mb: "Kept for apps to continue",
                host: "Open to the network", port: "Port", api_key: "API key", service: "Start with the computer",
                draft_mtp: "MTP drafting", draft_lookup: "N-gram drafting", loop_guard: "Loop guard", loop_escalate: "End a loop after",
@@ -53,11 +56,12 @@ const LABEL = {load_at_start: "Load at the start what was loaded", idle_unload: 
                image_fetch: "Fetch images from addresses", image_max_mb: "Largest image file", image_cache_mb: "Memory for recent images",
                image_max_tokens: "Most tokens per image", image_threads: "Threads for images", image_encoder: "Pictures are encoded on",
                projector_file: "Where the image projector is", extra_args: "Extra server options"};
-const UNIT = {conversations_days: "days", idle_unload: "min", loop_escalate: "tokens", stop_grace: "s", image_max_mb: "MB", image_cache_mb: "MB", image_max_tokens: "tokens", responses_mb: "MB", conversations_ram: "GB", conversations_disk: "GB"};
+const UNIT = {idle_unload: "min", loop_escalate: "tokens", stop_grace: "s", image_max_mb: "MB", image_cache_mb: "MB", image_max_tokens: "tokens", responses_mb: "MB", conversations_ram: "GB", conversations_disk: "GB"};
 const TIP = {
   load_at_start: "On: the models that were loaded last are loaded on the same cards when the server starts. Off: it starts with none, and the cards stay free until you load one.",
   idle_unload: "A model that gets no request for so many minutes is unloaded, so that its cards are free. 0: never. The other models are not touched.",
-  conversations_days: "Conversations that nobody went on with for so many days are deleted, in memory and on the drive. 0: never. One in use is never deleted. Your apps keep their own chats; one that goes on later is read again from its start.",
+  conversations_days: "Conversations that nobody went on with for so long are deleted by themselves, in memory and on the drive. 0: never. One in use is never deleted. Your apps keep their own chats; one that goes on later is read again from its start.",
+  conversations_unused: "What the Delete unused buttons take, here and in the list of conversations on the Monitor: the conversations that nobody went on with for so long. 0: every one that no request is using.",
   load_on_request: "When a request names a model that is not loaded, the model is loaded and the request waits, usually 10 to 60 seconds. Only on cards that nothing else uses: a request never takes a card from another model. Off: such requests get an error.",
   after_unload: "Only with Load for a request. After you unload a model by hand, requests for it wait for you to load it again (the default), or load it themselves.",
   ngram: "Where the n-gram table is read from. In memory is fastest; from the drive saves the memory. Answers are the same.",
@@ -91,7 +95,7 @@ const TIP = {
   api_key: "A password that apps and this page must give. Changing it takes effect at once.",
 };
 const GROUPS = [["Loading and engine", ["load_at_start", "idle_unload", "load_on_request", "after_unload", "ngram", "ngram_table", "images", "reasoning"]],
-                ["Conversations", ["balance", "prompt_order", "conversations_ram", "conversations_disk", "conversations_folder", "conversations_days", "responses_mb"]],
+                ["Conversations", ["balance", "prompt_order", "conversations_ram", "conversations_disk", "conversations_folder", "conversations_days", "conversations_unused", "responses_mb"]],
                 ["Names for apps", []],
                 ["Access", ["host", "port", "api_key", "service"]]];
 const MORE = [["Drafting and loops", ["draft_mtp", "draft_lookup", "loop_guard", "loop_escalate"]],
@@ -138,26 +142,26 @@ async function loadAdvanced() {
 }
 
 // "Delete now": asks on the box itself, as "Unload the model" does on its card; says how many and how much first
-const FORGET_ROW = `<div class="setting"><span class="name">Delete all now ${info("Deletes every conversation that no request is using, in memory, on the cards and on the drive, and the responses kept for apps to continue. The same as ./neo forget.")}</span><button class="btn" id="forget" type="button">Delete conversations…</button></div>
+const FORGET_ROW = `<div class="setting"><span class="name">Delete unused now ${info("Deletes the conversations that nobody went on with for the time above, in memory, on the cards and on the drive. With 0 that is every one that no request is using, and the responses kept for apps to continue, as ./neo forget. To choose single ones: Conversations on the Monitor.")}</span><button class="btn" id="forget" type="button">Delete unused…</button></div>
   <div id="forget-done" class="muted small" hidden></div>`;
 async function askForget() {
   const box = $("box-conv"), gb = (x) => `${(x / 1e9).toFixed(1)} GB`;
   let r;
   $("forget").disabled = true;
-  try { r = await api("/neo/forget", {dry: true}); } catch (e) { if (e.message !== "key") flash(e.message, true); return; } finally { $("forget").disabled = false; }
+  try { r = await api("/neo/forget", {dry: true, unused: true}); } catch (e) { if (e.message !== "key") flash(e.message, true); return; } finally { $("forget").disabled = false; }
   const parts = [r.stored ? `${r.stored} on the drive (${gb(r.stored_bytes)})` : "", r.memory ? `${r.memory} in memory and on the cards` : "", r.responses ? `${r.responses} responses kept for apps` : ""].filter(Boolean);
   const say = (t) => { $("forget-done").hidden = false; $("forget-done").textContent = t; };
-  if (!parts.length) return say("There are no conversations to delete" + (r.running ? `; ${r.running} in use stay.` : "."));
+  if (!parts.length) return say((r.unused_s ? `No conversation has been unused for ${r.unused}` : "There are no conversations to delete") + (r.running ? `; ${r.running} in use stay.` : "."));
   box.classList.add("asking");
   box.insertAdjacentHTML("beforeend", `<div class="card-ask" role="alertdialog" aria-labelledby="forget-q" aria-describedby="forget-d">
-    <div class="card-ask-q"><h3 id="forget-q">Delete the conversations?</h3><p class="muted" id="forget-d">${parts.join(", ")}.${r.running ? ` ${r.running} that a request is using stay${r.running === 1 ? "s" : ""}.` : ""}
+    <div class="card-ask-q"><h3 id="forget-q">Delete the conversations${r.unused_s ? ` unused for ${esc(r.unused)}` : ""}?</h3><p class="muted" id="forget-d">${parts.join(", ")}.${r.running ? ` ${r.running} that a request is using stay${r.running === 1 ? "s" : ""}.` : ""}
       Your apps keep their own chats; one that goes on is read again from its start. This cannot be undone.</p></div>
     <div class="card-ask-btns"><button class="btn danger" id="forget-yes">Delete</button><button class="btn" id="forget-no">Cancel</button></div></div>`);
   const close = () => { box.classList.remove("asking"); const a = box.querySelector(".card-ask"); if (a) a.remove(); $("forget").focus(); };
   $("forget-no").addEventListener("click", close);
   $("forget-yes").addEventListener("click", async () => {
     $("forget-yes").disabled = $("forget-no").disabled = true;
-    try { r = await api("/neo/forget", {dry: false}); close(); say(`Deleted: ${r.stored} on the drive (${gb(r.stored_bytes)}), ${r.memory} in memory.`); }
+    try { r = await api("/neo/forget", {dry: false, unused: true}); close(); say(`Deleted: ${r.stored} on the drive (${gb(r.stored_bytes)}), ${r.memory} in memory.`); }
     catch (e) { close(); if (e.message !== "key") flash(e.message, true); }
   });
   $("forget-no").focus();
@@ -246,7 +250,10 @@ function row(k) {
   if (OPTS[k]) ctl = `<select id="set-${k}">${OPTS[k].map(([val, t]) => `<option value="${val}"${val === String(v) ? " selected" : ""}>${esc(t)}</option>`).join("")}</select>`;
   else if (SWITCHES.has(k)) ctl = sw(`set-${k}`, v === "on", LABEL[k]);
   else if (k === "host") ctl = sw(`set-${k}`, !["127.0.0.1", "localhost", "::1"].includes(v), LABEL[k]);
-  else if (k === "api_key") ctl = `<span><span class="muted" id="key-state">${v ? "set" : "none"}</span> <button class="btn" id="set-api_key" type="button">${v ? "Change" : "Set"}</button></span>`;
+  else if (SPANS.has(k)) {
+    const [n, u] = spanOf(v);
+    ctl = `<span style="display:flex;gap:6px"><input type="number" min="0" step="1" id="set-${k}" value="${esc(n)}" style="width:64px;min-width:0" aria-label="${esc(LABEL[k])}"><select id="set-${k}-unit" aria-label="Unit">${SPAN.map((x) => `<option${x === u ? " selected" : ""}>${x}</option>`).join("")}</select></span>`;
+  } else if (k === "api_key") ctl = `<span><span class="muted" id="key-state">${v ? "set" : "none"}</span> <button class="btn" id="set-api_key" type="button">${v ? "Change" : "Set"}</button></span>`;
   else ctl = `<span><input type="${NUMBERS.has(k) ? "number" : "text"}" id="set-${k}" value="${esc(v)}" ${k === "conversations_folder" ? 'placeholder=".neo/conversations"' : ""}${k === "extra_args" ? 'placeholder="none"' : ""} style="width:${WIDE.has(k) ? 220 : 110}px;min-width:0">${UNIT[k] ? ` <span class="muted small">${UNIT[k]}</span>` : ""}</span>`;
   return `<div class="setting" id="row-${k}"><span class="name">${esc(LABEL[k])} ${info(TIP[k])} <span class="tag${live ? " live" : ""}" hidden>${live ? "applies now" : "restart"}</span></span>${ctl}</div>`;
 }
@@ -277,6 +284,7 @@ function bindNames() {
 function value(k) {
   if (SWITCHES.has(k)) return isOn(`set-${k}`) ? "on" : "off";
   if (k === "host") return isOn("set-host") ? "0.0.0.0" : "127.0.0.1";
+  if (SPANS.has(k)) return spanText($(`set-${k}`).value.trim(), $(`set-${k}-unit`).value);
   return $(`set-${k}`).value.trim();
 }
 
@@ -291,8 +299,10 @@ function bind(k) {
     $(`row-${k}`).querySelector(".tag").hidden = same;
     applyBar();
   };
-  el.addEventListener("change", on);
-  el.addEventListener("input", on);
+  for (const x of SPANS.has(k) ? [el, $(`set-${k}-unit`)] : [el]) {
+    x.addEventListener("change", on);
+    x.addEventListener("input", on);
+  }
 }
 
 const needsRestart = () => Object.keys(edits).some((k) => !settings.live.includes(k));

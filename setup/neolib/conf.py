@@ -32,7 +32,8 @@ KEYS = {  # name: (default, what)
     "conversations_ram": ("auto", "Memory for conversations that are set aside, in GB: auto, 0 (off) or a number."),
     "conversations_disk": ("0", "Drive space for conversations that do not fit there, in GB, for all models together (the oldest go first). 0: off. The files hold their text."),
     "conversations_folder": ("", "Where those files go (default: .neo/conversations)."),
-    "conversations_days": ("0", "Delete conversations that were not used for so many days, in memory and on the drive; 0: never. One in use is never deleted. ./neo forget deletes all of them now."),
+    "conversations_days": ("0", "Delete conversations by themselves when they were not used for so long, in memory and on the drive: 30 (days), 2 weeks, 12 hours, 45 minutes; 0: never. One in use is never deleted. ./neo forget deletes all of them now."),
+    "conversations_unused": ("0", "What the web page's Delete unused buttons take: conversations not used for so long (as conversations_days: 30, 2 weeks, 12 hours, 45 minutes); 0: every one that no request is using."),
     "responses_mb": ("64", "Memory for responses kept for previous_response_id (OpenAI's Responses API), in MB, oldest given up first; never on the drive. 0: none are kept."),
     "port": ("8094", "The port the server listens on."),
     "host": ("127.0.0.1", "127.0.0.1: only this computer. 0.0.0.0: the whole network (an api_key is advised)."),
@@ -88,6 +89,15 @@ def there(c):
 def main(c):
     """The model meant where none is named: the first that is loaded, else the first there is."""
     return next(iter([m for m, _ in loaded(c)] + there(c)), MODELS[0])
+
+
+SPAN = {"w": 7 * 86400, "d": 86400, "h": 3600, "m": 60}
+
+
+def seconds(v):
+    """A time as check() stores it ("30", "12 hours"), in seconds."""
+    n, _, u = str(v or 0).partition(" ")
+    return float(n) * SPAN[(u or "d")[0]]
 
 
 def view(c, m=None, cards=None):
@@ -289,11 +299,14 @@ def check(k, v):
         v = v.lower()
         if v != "auto" and not (v.isdigit() and 1 <= int(v) <= 256):
             raise ValueError("image_threads is auto or a number of threads")
-    elif k == "conversations_days":
-        v = {"off": "0", "never": "0"}.get(v.lower(), re.sub(r"\s*(d|days?)$", "", v.lower()))
-        if not v.isdigit() or int(v) > 3650:
-            raise ValueError("conversations_days is a number of days up to 3650, or 0 for never")
-        v = str(int(v))
+    elif k in ("conversations_days", "conversations_unused"):
+        m = re.fullmatch(r"(\d{1,7})\s*(w|weeks?|d|days?|h|hours?|m|min|minutes?)?", v.lower())
+        if v.lower() in ("off", "never"):
+            return "0"
+        if not m or int(m[1]) * SPAN[(m[2] or "d")[0]] > 3650 * 86400:
+            raise ValueError(f"{k} is a time such as 30 days, 2 weeks, 12 hours or 45 minutes (10 years at most; a number alone is days), or 0")
+        n, u = int(m[1]), (m[2] or "d")[0]
+        return str(n) if u == "d" or not n else f"{n} { {'w': 'week', 'h': 'hour', 'm': 'minute'}[u]}{'s' if n > 1 else ''}"  # days as before 1.1
     elif k == "after_unload":
         v = {"hand": "wait", "pause": "wait", "request": "load", "reload": "load"}.get(v.lower(), v.lower())
         if v not in ("wait", "load"):

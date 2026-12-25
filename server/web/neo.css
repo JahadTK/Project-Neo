@@ -28,6 +28,7 @@ h3 { color: var(--head); font-size: 14px; margin-bottom: 6px; display: flex; ali
 .small { font-size: 12px; }
 .big { font-size: 26px; font-weight: 600; line-height: 1.15; }
 .mid { font-size: 18px; font-weight: 600; }
+.big.was { opacity: .45; }
 .peak { float: right; display: grid; justify-items: end; line-height: 1.25; margin-left: 8px; font-size: 11.5px; color: var(--grey); }
 .peak[hidden] { display: none; }
 .peak b { font-size: 16px; font-weight: 600; opacity: .85; }
@@ -89,6 +90,8 @@ button, select, input { font: inherit; color: var(--ink); }
 .btn.primary { border-color: var(--orchid); color: var(--orchid); }
 .btn.primary:hover { background: rgba(196, 118, 208, .12); }
 .btn.danger { border-color: var(--red); color: var(--red); }
+.btn:disabled { opacity: .45; cursor: default; }
+.conv-act { display: flex; gap: 8px; flex-wrap: wrap; margin: 12px 0; } tr.pickable { cursor: pointer; } tr.pickable:hover td { background: var(--raised); }
 select, input[type=text], input[type=password], input[type=number] {
   background: var(--stripe-b); border: 1.5px solid var(--border); border-radius: 8px; padding: 5px 9px; min-width: 120px;
 }

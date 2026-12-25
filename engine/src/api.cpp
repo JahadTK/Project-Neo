@@ -11,6 +11,7 @@
 #include "util.h"
 #include "vision.h"
 
+#include <set>
 #include <algorithm>
 #include <cstring>
 #include <mutex>
@@ -538,6 +539,73 @@ int neo_forget_stored(void* disk, void* h, double older_s, int dry, long* out) {
     d->forget(older_s, dry != 0, n, b);
     out[0] += n, out[1] += (long)b;
     return 0;
+}
+// The conversations that no request uses, one a line. stored 0: of context h (every slot of every card is asked, as with neo_forget): "c" (on the card) or
+// "m" (in memory), id, tokens, bytes, seconds since its last use, its file on the drive or "-". stored 1: on the drive (disk, h: as neo_forget_stored):
+// file, tokens (0: another model's or setting's), bytes, seconds, 1 if something holds it. Returns the length; more than cap: nothing is written
+static DiskStore* disk_of(void* disk, void* h) { return disk ? ((std::shared_ptr<DiskStore>*)disk)->get() : h ? ((NeoCtx*)h)->g->disk.get() : nullptr; }
+long neo_conv_list(void* disk, void* h, int stored, char* out, long cap) {
+    std::string s;
+    try {
+        if (stored) {
+            if (DiskStore* d = disk_of(disk, h))
+                for (auto& x : d->listed()) s += fmt("%s %d %zu %.0f %d\n", x.file.c_str(), x.tokens, x.bytes, x.age_s, (int)x.held);
+        } else {
+            for (auto& x : ((NeoCtx*)h)->g->listed())  // needs no card, only the lists' locks: it never waits for a step
+                s += fmt("%c %016llx %d %zu %.0f %s\n", x.on_card ? 'c' : 'm', (unsigned long long)x.id, x.tokens, x.bytes, x.age_s, x.file.empty() ? "-" : x.file.c_str());
+        }
+    } catch (const std::exception& e) {
+        fprintf(stderr, "neo_conv_list: %s%c", e.what(), 10);
+        return -1;
+    }
+    if ((long)s.size() < cap) memcpy(out, s.c_str(), s.size() + 1);
+    return (long)s.size();
+}
+// The first tokens of one of them, by its id or file; returns how many it has (0: it is gone)
+int neo_conv_start(void* disk, void* h, int stored, const char* id, int* out, int cap) {
+    try {
+        std::vector<int> v;
+        if (stored) {
+            if (DiskStore* d = disk_of(disk, h)) v = d->tokens_of(id);
+        } else {
+            v = ((NeoCtx*)h)->g->tokens_of(strtoull(id, nullptr, 16));
+        }
+        std::copy(v.begin(), v.begin() + std::min(v.size(), (size_t)std::max(cap, 0)), out);
+        return (int)v.size();
+    } catch (const std::exception& e) {
+        fprintf(stderr, "neo_conv_start: %s%c", e.what(), 10);
+        return 0;
+    }
+}
+// Deletes just these (ids or files with spaces between them); out as in neo_forget
+int neo_conv_forget(void* disk, void* h, int stored, const char* ids, long* out) {
+    try {
+        std::set<std::string> want;
+        for (const char* p = ids; *p;) {
+            const size_t n = strcspn(p, " ");
+            if (n) want.insert(std::string(p, n));
+            p += n + (p[n] == ' ');
+        }
+        long n = 0;
+        size_t b = 0;
+        if (want.empty()) return 0;
+        if (stored) {
+            DiskStore* d = disk_of(disk, h);
+            if (!d) return -1;
+            d->forget(0, false, n, b, &want);
+        } else {
+            std::set<uint64_t> w;
+            for (auto& x : want) w.insert(strtoull(x.c_str(), nullptr, 16));
+            auto* c = (NeoCtx*)h;
+            neo_set_device(h);
+            c->with_card([&] { c->g->forget(0, false, n, b, &w); }, true);
+        }
+        out[0] += n, out[1] += (long)b;
+        return 0;
+    } catch (const std::exception& e) {
+        fprintf(stderr, "neo_conv_forget: %s%c", e.what(), 10);
+        return -1;
+    }
 }
 void neo_drop_parked(void* h) { ((NeoCtx*)h)->g->drop_parked(); }
 

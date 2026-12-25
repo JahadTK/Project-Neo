@@ -170,7 +170,7 @@ with 55 GB/s. There is nothing to set; `./neo status` says how many experts are 
 | `./neo config slots 2` | up to that many conversations at once on each card (1 to 4; 1 is the default) |
 | `./neo config index_bits auto` | how precisely each conversation's index is kept on the card: `32`, `16` or `8` bits, or `auto` (the default): `16`, or `8` where the context and the slots need it. Fewer bits allow longer contexts with several slots |
 | `./neo config idle_unload 30` | takes a model off its cards after 30 minutes without requests to it, so that other programs can use them; 0 (the default): never |
-| `./neo forget` | deletes the stored conversations, in memory and on the drive, after asking; those in use stay. `./neo config conversations_days 30` deletes those unused for 30 days by itself |
+| `./neo forget` | deletes the stored conversations, in memory and on the drive, after asking; those in use stay. `./neo config conversations_days 30` deletes those unused for 30 days by itself. The web page has a list to choose from |
 | `./neo config load_on_request last` | a request loads the model it names and waits for it, on the cards that model had last (`first`: the first free P100s); `off` is the default. After `./neo unload` requests wait for `./neo load`, unless `./neo config after_unload load` |
 | `./neo config images on` | image input: finds or downloads the 0.9 GB image projector, after asking; `off` turns it off again |
 | `./neo models` | the models Neo knows (`ista`, `swift`, `iq2s`, `q4`), which are here, loaded, and where |
@@ -201,6 +201,7 @@ it fails, the installed version stays and is started again. Models and settings 
 back to the version before. Project Neo never looks for updates by itself; "Check for updates" on the web page's Advanced tab
 asks GitHub when you click it, shows the release notes, and can install the newer version ("Update") or go back to the one before.
 
+- **To 1.1.0:** nothing to do. Conversations stored by 1.0.0 are continued.
 - **To 1.0.0:** settings are carried over; the model you had keeps its cards, and its `alias` if you had set one. Without one, apps now see the model under a name of its
   own, such as `qwen4-35b-a3b-iq3_xxs`; the old name still reaches the model that was loaded first. Stored conversations are read again once.
 - **To 0.11.1:** nothing to do. Images are now encoded on the card; `./neo config image_encoder processor` keeps them on the processor.

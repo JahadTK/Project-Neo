@@ -402,7 +402,7 @@ def config(a):
         if sub in ("context", "slots", "index_bits"):
             ui.say(f"It takes effect when {m} is loaded the next time:  ./neo load {m} --switch")
         elif sub != "cards":
-            ui.say("It takes effect with:  ./neo restart" + (" (on the web page it changes at once)" if k in ("idle_unload", "load_on_request", "after_unload", "conversations_days") else ""))
+            ui.say("It takes effect with:  ./neo restart" + (" (on the web page it changes at once)" if k in ("idle_unload", "load_on_request", "after_unload", "conversations_days", "conversations_unused") else ""))
     return 0
 
 

@@ -28,9 +28,11 @@ class LocalStore : public SlabStore {
         int refs = 0;
         Kind kind = PAGE;
         size_t off = 0;
+        uint8_t* own = nullptr;  // allocated by the driver, not in the reserved space
     };
     int fd_ = -1;
     uint8_t* base_ = nullptr;  // address space for max_ bytes; memory is taken slab by slab
+    bool alloc_ = false;
     size_t max_ = 0, end_ = 0, size_[2], budget_, used_ = 0, pinned_ = 0;
     double pin_s_ = 0;
     std::vector<Slab> slabs_;
@@ -51,7 +53,9 @@ public:
         base_ = (uint8_t*)p;
     }
     ~LocalStore() override {
-        for (auto& s : slabs_) cudaHostUnregister(base_ + s.off);
+        for (auto& s : slabs_)
+            if (s.own) cudaFreeHost(s.own);
+            else cudaHostUnregister(base_ + s.off);
         munmap(base_, max_);
         close(fd_);
     }
@@ -70,17 +74,36 @@ public:
         if (end_ + n > max_ || (avail && avail < n + ((size_t)1 << 30))) return -1;
         const double t0 = now_s();
         uint8_t* p = base_ + end_;
-        if (cudaHostRegister(p, n, cudaHostRegisterMapped) != cudaSuccess) return -1;
-        void* d = nullptr;
-        if (cudaHostGetDevicePointer(&d, p, 0) != cudaSuccess || d != p) {
-            cudaHostUnregister(p);
-            throw std::runtime_error("conversation store: the card sees pinned memory at another address");
+        // The kernels use the processor's addresses. On some computers a card sees registered memory at another one (NVIDIA promises the same address only
+        // for memory that its driver allocates): then the driver allocates every slab from here on
+        static const bool other = env_int("NEO_TEST_PIN_OTHER", 0) != 0;
+        uint8_t* own = nullptr;
+        if (!alloc_) {
+            if (cudaHostRegister(p, n, cudaHostRegisterMapped) != cudaSuccess) return -1;
+            void* d = nullptr;
+            const cudaError_t e = cudaHostGetDevicePointer(&d, p, 0);
+            if (e != cudaSuccess || d != p || other) {
+                cudaHostUnregister(p);
+                cudaGetLastError();
+                alloc_ = true;
+                fprintf(stderr, "neo: the card sees registered system memory at another address (%s), so the driver allocates the memory for conversations\n",
+                        e != cudaSuccess ? cudaGetErrorString(e) : "a different one");
+            }
+        }
+        if (alloc_) {
+            void* q = nullptr;
+            if (cudaHostAlloc(&q, n, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+                cudaGetLastError();
+                return -1;
+            }
+            own = (uint8_t*)q;
         }
         pin_s_ += now_s() - t0;
         Slab s;
         s.refs = 1;
         s.kind = k;
         s.off = end_;
+        s.own = own;
         end_ += n;
         pinned_ += n;
         used_ += n;
@@ -106,7 +129,8 @@ public:
     }
     uint8_t* ptr(int id) const override {
         std::lock_guard<std::mutex> l(mu_);
-        return base_ + slabs_.at(id).off;
+        const Slab& s = slabs_.at(id);
+        return s.own ? s.own : base_ + s.off;
     }
     size_t slab_bytes(Kind k) const override { return size_[k]; }
     size_t used() const override {

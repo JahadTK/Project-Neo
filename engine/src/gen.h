@@ -11,6 +11,7 @@
 #include <iterator>
 #include <list>
 #include <mutex>
+#include <set>
 #include <unordered_map>
 #include <vector>
 
@@ -73,7 +74,12 @@ public:
     std::vector<ConvInfo> parked_info() const;
     // The card's conversations that serve no request and were last used older_s seconds ago or earlier (0: all) are dropped: the parked ones, and
     // the one this slot holds. dry: only counts them. Stored ones: DiskStore::forget, after this on every slot of every card
-    void forget(double older_s, bool dry, long& n, size_t& bytes);
+    // only: just these, by Listed::id
+    void forget(double older_s, bool dry, long& n, size_t& bytes, const std::set<uint64_t>* only = nullptr);
+    // The conversations forget() sees. id: of their tokens, so one that has gone on since has another; file: its copy on the drive, if any
+    struct Listed { uint64_t id; int tokens; size_t bytes; double age_s; bool on_card; std::string file; };
+    std::vector<Listed> listed();
+    std::vector<int> tokens_of(uint64_t id);
     void drop_parked();  // forget all parked conversations, stored ones too
     // One conversation as the store holds it: its tokens, its pages and snapshots (numbers of the store), its last decided
     // token. Public because the C API hands it between cards (api.cpp); nothing else outside this class touches it.

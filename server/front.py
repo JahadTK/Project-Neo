@@ -85,6 +85,8 @@ class Monitor(monitor.Monitor):
         ws = [w for w in list(FLEET.up.values()) if w.ready_at and not w.ending and (w.working or time.time() - w.used < 5)]
         got = [r["speeds"] for w in ws for st, r in [w.call("/neo/part", timeout=2)] if st == 200 and r.get("speeds")]
         self.record(got)
+        if got:
+            self.know([g["now"] for g in got])
 
     def record(self, got):
         """The highest speeds so far, each over all models, cards and conversations together, as the page's two numbers. got: each model's speeds."""
@@ -169,6 +171,8 @@ class Monitor(monitor.Monitor):
         for w in list(FLEET.up.values()):  # there first: a new API key counts for the next call
             w.call("/neo/live", {k: v}, timeout=60)
         c = conf.load(quiet=True) or {}
+        if k == "conversations_days":
+            S.FORGET_SOON.set()
         if k == "api_key":
             S.ARGS.api_key = c.get("api_key") or None
         elif k in ("idle_unload", "load_on_request", "after_unload", "reasoning"):
@@ -200,13 +204,15 @@ def add(d, c, w, mark):
     a["parked_ram"] = {k: (a["parked_ram"].get(k) or 0) + (b["parked_ram"].get(k) or 0) for k in {**a["parked_ram"], **b["parked_ram"]}}
     if b["stored"]:
         a["stored"] = {k: ((a["stored"] or {}).get(k) or 0) + (b["stored"].get(k) or 0) for k in b["stored"]}
-    old, k = c["series"], 0
+    old, k, used = c["series"], 0, {g for y in c["cards"] for g in (y["gpu"], y.get("second")) if g is not None}
     for p in d["series"]:  # one reading a second in both
         while k + 1 < len(old) and abs(old[k + 1]["t"] - p["t"]) <= abs(old[k]["t"] - p["t"]):
             k += 1
         if old and abs(old[k]["t"] - p["t"]) < 1.5:
             q = old[k]
             p.update(write=(p["write"] or 0) + (q["write"] or 0), cards={**p["cards"], **q["cards"]}, slots={**p["slots"], **q["slots"]})
+            if p.get("power"):  # this process has no cards: Neo's are those of the models' processes (a copy: the reading is kept)
+                p["power"] = dict(p["power"], neo=(p["power"].get("neo") or 0) + sum(p["power"]["each"].get(g) or 0 for g in used))
     x, y = d.get("energy") or {}, c.get("energy")
     if y:  # watts of the cards that Neo uses, and of the processor once; tokens of the same last minute
         cpu = y.get("cpu", 0)
@@ -358,26 +364,97 @@ class Handler(S.Handler):
             return self._json(409, {"error": str(e), "todo": e.todo})
         except ValueError as e:
             return self._json(400, {"error": str(e)})
+        if path == "/neo/conversations":
+            return self._json(200, {"conversations": self.conversations(), **self.unused()})
+        if path == "/neo/forget" and "pick" in p:
+            if not isinstance(p["pick"], list) or not all(isinstance(x, dict) and isinstance(x.get("ids"), list) and all(isinstance(i, str) for i in x["ids"]) for x in p["pick"]):
+                return self._json(400, {"error": "pick: a list of {model, ids}, from /neo/conversations"})
+            return self._json(200, self.forget_these(p["pick"]))
         if path == "/neo/forget":
-            return self._json(200, self.forget(bool(p.get("dry"))))
+            return self._json(200, dict(self.forget(bool(p.get("dry")), self.unused()["unused_s"] if p.get("unused") else 0), **self.unused()))
         return super()._neo_post(path, p)
 
     @staticmethod
-    def forget(dry):
-        """Conversations nobody uses now: of the loaded models by their processes, of the others in their folders."""
+    def unused():
+        """What the page's "Delete unused" buttons take (conversations_unused)."""
+        v = FLEET.conf().get("conversations_unused") or "0"
+        return {"unused": v if " " in v or v == "0" else f"{v} day{'s' if v != '1' else ''}", "unused_s": conf.seconds(v)}
+
+    @staticmethod
+    def resting(c):
+        """[(model, its folder)] of the models that are not loaded, and of what versions before 1.0 left ("")."""
+        up = {w.key for w in list(FLEET.up.values())}
+        return [(m, d) for m, d in zip(("", *conf.MODELS), forget.folders(c)) if m not in up]
+
+    @classmethod
+    def conversations(cls):
+        """Every conversation that no request uses, the one used last first (neo_server.conversations), with its model."""
+        out = []
+        for w in list(FLEET.up.values()):
+            st, r = w.call("/neo/conversations", {}, timeout=60)
+            out += [dict(x, model=w.key) for x in r.get("conversations", [])] if st == 200 else []
+        for m, d in cls.resting(FLEET.conf()):
+            for x in forget.listed(d):
+                out.append({"name": monitor.short(S.key_of(x["start"])) if x["start"] else None, "where": ["drive"], "gpu": None, "tokens": x["tokens"], "bytes": 0,
+                            "drive_bytes": x["bytes"], "age": x["age"], "ids": ["f:" + x["file"]], "model": m})
+        return sorted(out, key=lambda x: x["age"])
+
+    @classmethod
+    def forget_these(cls, pick):
+        total, want = dict.fromkeys(("memory", "memory_bytes", "stored", "stored_bytes"), 0), {}
+        for x in pick:
+            want.setdefault(str(x.get("model") or ""), []).extend(x["ids"])
+        for w in list(FLEET.up.values()):
+            ids = want.pop(w.key, None)
+            st, r = w.call("/neo/forget", {"ids": ids}, timeout=600) if ids else (0, {})
+            for k in total if st == 200 else ():
+                total[k] += r.get(k) or 0
+        for m, d in cls.resting(FLEET.conf()):
+            n, b = forget.delete(d, {i[2:] for i in want.get(m, ()) if i.startswith("f:")})
+            total["stored"] += n
+            total["stored_bytes"] += b
+        return total
+
+    @staticmethod
+    def forget(dry, older=0.0):
+        """Conversations nobody uses now, and nobody used for `older` seconds: of the loaded models by their processes, of the others in their folders."""
         c, total = FLEET.conf(), dict.fromkeys(("memory", "memory_bytes", "stored", "stored_bytes", "responses", "running"), 0)
         up = list(FLEET.up.values())
         for w in up:
-            st, r = w.call("/neo/forget", {"dry": dry}, timeout=600)
+            st, r = w.call("/neo/forget", {"dry": dry, "older": older}, timeout=600)
             for k in total if st == 200 else ():
                 total[k] += r.get(k) or 0
         busy = {os.path.join(forget.folder(c), w.key) for w in up}
         for d in forget.folders(c):
             if d not in busy:
-                n, b = forget.stored(d, dry=dry)
+                n, b = forget.stored(d, older, dry)
                 total["stored"] += n
                 total["stored_bytes"] += b
         return total
+
+
+def forget_resting():
+    """conversations_days for the models that are not loaded; a loaded one's process sees to its own (neo_server.forget_watch)."""
+    old = conf.seconds(FLEET.conf().get("conversations_days"))
+    if old <= 0:
+        return 0
+    with FLEET.one:  # no model begins to load meanwhile, whose process would have the files open
+        n = sum(forget.stored(d, old)[0] for _, d in Handler.resting(FLEET.conf()))
+    if n:
+        fleet.say(f"deleted {n} stored conversations of models that are not loaded, unused for longer than conversations_days")
+    return n
+
+
+def forget_watch():
+    S.FORGET_SOON.wait(60)
+    while True:
+        S.FORGET_SOON.clear()  # set when the setting changes (Monitor.apply_live)
+        try:
+            forget_resting()
+        except Exception as e:  # noqa: BLE001 - the server goes on
+            fleet.say(f"conversations_days: {e}")
+        old = conf.seconds((conf.load(quiet=True) or {}).get("conversations_days"))
+        S.FORGET_SOON.wait(min(3600, max(30, old / 10)) if old else 3600)
 
 
 def main():
@@ -431,6 +508,7 @@ def main():
         FLEET.watch()
     threading.Thread(target=begin, daemon=True).start()
     threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=forget_watch, daemon=True).start()
     print(f"Project Neo server on {a.host}:{a.port}" + ("" if first else " with no model loaded: ./neo load or the web page loads one"), file=sys.stderr, flush=True)
     while not stopping.wait(3600):
         pass

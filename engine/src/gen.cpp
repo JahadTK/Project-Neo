@@ -56,10 +56,37 @@ void Generator::free_conv(Conv& c) {
     drop_snaps(c.snaps, -1);
 }
 
-void Generator::forget(double older_s, bool dry, long& n, size_t& bytes) {
+static uint64_t conv_id(const std::vector<int>& seq) { return checksum(seq.data(), seq.size() * sizeof(int)) ^ seq.size(); }
+
+std::vector<Generator::Listed> Generator::listed() {
+    std::vector<Listed> r;
+    {
+        std::lock_guard<std::mutex> l(idle_mu_);
+        if (!serving_ && !seq_.empty())
+            r.push_back({conv_id(seq_), (int)seq_.size(), (seq_.size() / PAGE_TOKENS + 1) * m_.store->slab_bytes(SlabStore::PAGE), now_s() - active_at_, true,
+                         file_ ? DiskStore::file_of(*file_) : ""});
+    }
+    if (slot > 0) return r;  // as in forget()
+    std::lock_guard<std::mutex> l(parked_mu_);
+    for (const Conv& c : parked_)
+        r.push_back({conv_id(c.seq), (int)c.seq.size(), conv_bytes(c), now_s() - c.used, false, c.file ? DiskStore::file_of(*c.file) : ""});
+    return r;
+}
+
+std::vector<int> Generator::tokens_of(uint64_t id) {
+    {
+        std::lock_guard<std::mutex> l(idle_mu_);
+        if (!serving_ && !seq_.empty() && conv_id(seq_) == id) return seq_;
+    }
+    std::lock_guard<std::mutex> l(parked_mu_);
+    for (const Conv& c : parked_) if (conv_id(c.seq) == id) return c.seq;
+    return {};
+}
+
+void Generator::forget(double older_s, bool dry, long& n, size_t& bytes, const std::set<uint64_t>* only) {
     {
         std::lock_guard<std::mutex> l(idle_mu_);  // no request can begin here meanwhile
-        if (!serving_ && !seq_.empty() && now_s() - active_at_ >= older_s) {
+        if (!serving_ && !seq_.empty() && now_s() - active_at_ >= older_s && (!only || only->count(conv_id(seq_)))) {
             ++n, bytes += (seq_.size() / PAGE_TOKENS + 1) * m_.store->slab_bytes(SlabStore::PAGE);
             if (!dry) reset();
         }
@@ -67,7 +94,7 @@ void Generator::forget(double older_s, bool dry, long& n, size_t& bytes) {
     if (slot > 0) return;  // the card's slots share one list: its first slot answers for it
     std::lock_guard<std::mutex> l(parked_mu_);
     for (auto it = parked_.begin(); it != parked_.end();) {
-        if (now_s() - it->used < older_s) {
+        if (now_s() - it->used < older_s || (only && !only->count(conv_id(it->seq)))) {
             ++it;
             continue;
         }

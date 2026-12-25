@@ -231,7 +231,7 @@ def one(c, e, table):
     if c["batch"] != "auto":
         cmd += ["--batch", c["batch"]]
     if c["conversations_days"] != "0":
-        cmd += ["--forget-days", c["conversations_days"]]
+        cmd += ["--forget-days", f"{conf.seconds(c['conversations_days']) / 86400:.9g}"]
     if conf.open_without_key(c):  # the user's choice; start and status say so
         cmd += ["--no-key-on-network"]
     if c["images"] == "on":  # off: nothing of the encoder loads

@@ -19,7 +19,7 @@ CRASH = """terminate called after throwing an instance of what segmentation faul
 corrupted corruption size invalid pointer malloc munmap assertion failed cannot open shared object file no such directory version not found required by
 undefined symbol lookup permission denied input output device space left too many files cuda out memory launch timeout hardware exception stack traceback
 most recent call last timed connection refused reset broken pipe address already in use"""
-SHOWN = {"context", "slots", "index_bits", "balance", "prompt_order", "ngram", "images", "loaded", "load_at_start", "idle_unload", "load_on_request", "after_unload", "conversations_days", "conversations_ram",
+SHOWN = {"context", "slots", "index_bits", "balance", "prompt_order", "ngram", "images", "loaded", "load_at_start", "idle_unload", "load_on_request", "after_unload", "conversations_days", "conversations_unused", "conversations_ram",
          "conversations_disk", "responses_mb", "port", "reasoning", "draft_mtp", "draft_lookup", "loop_guard", "loop_escalate", "batch", "stop_grace",
          "ngram_warm", "image_encoder", "image_fetch", "image_max_mb", "image_cache_mb", "image_max_tokens", "image_threads"}
 

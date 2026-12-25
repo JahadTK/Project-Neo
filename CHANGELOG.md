@@ -1,5 +1,31 @@
 # Changes
 
+## 1.1.0 (2026-12-25)
+
+**New**
+
+- **A list of the conversations on the web page, to delete some or all of them.** Click "Parked" on the Monitor, or "Conversations" further down. Every conversation that no
+  request is using is there, of all models: its name, whether it is on a card, in memory or on the drive, its tokens, its size and when it was last used. Choose some and delete them,
+  or delete those that are unused. One that has gone on since the list was made is not deleted. The text of a conversation is not shown. Before, only
+  "Delete all now" on the Advanced tab did this, for all of them at once.
+- **What "unused" means is yours to say**: the new setting `conversations_unused` (Advanced, Conversations) is the time that nobody went on with a conversation before the "Delete unused"
+  buttons take it, there and in the list. 0, the default, takes every one that no request is using, as before. `./neo forget` still deletes all of them.
+- **Weeks, days, hours and minutes** for that time and for "Delete when unused for" (`conversations_days`), which took only days: `./neo config conversations_days "12 hours"`.
+- **"Writing" and "Prompt reading" at the top of the Monitor keep the last total** when nothing runs, dimmed, with how long ago that was, as the tiles of the conversations do.
+  Reading showed an average of the last minute before, and writing fell to 0. While something runs both show the total of now.
+
+**Fixed**
+
+- **Loading on two linked cards could go on forever** on computers where the cards cannot write into each other's memory, most often because the IOMMU is on (the usual setting on many
+  AMD boards). The driver says that they can, and the data never arrives. Now the cards send each other test data at load; if it does not arrive, all that they exchange goes through system memory,
+  and the log says so. That is slower, so switching the IOMMU off, or `iommu=pt` on the kernel's command line, is still worth it (see the wiki, Models). If the cards lose each other in another way, the load ends with an error after
+  about a minute.
+- **A P100 beside a much older card** (seen with a GTX 750) could not load a model: "the card sees pinned memory at another address". It works now.
+- The Power window said that Neo's cards draw 0 W.
+- `conversations_days` did not delete the stored conversations of models that are not loaded.
+
+Nothing changes in how anything is computed: conversations stored by 1.0.0 are continued.
+
 ## 1.0.0 (2026-12-24)
 
 **What to know before the update**

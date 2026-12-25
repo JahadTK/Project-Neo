@@ -47,6 +47,21 @@ class Records(unittest.TestCase):
         self.assertEqual(monitor.read_total([(0, 4, 2000), (1, 2, 2000)]), 1000)
         self.assertIsNone(monitor.read_total([]))
 
+    def test_the_last_total(self):
+        """While something runs the total of now; then the last there was; one that came and went between two looks by its own speed."""
+        m = monitor.Monitor.__new__(monitor.Monitor)
+        m.known = {}
+        t = time.time()
+        look = lambda w=0, r=0, wo=None, ro=None: m.know([{"write": [w, wo], "read": [r, ro]}])
+        look()
+        self.assertEqual(m.known, {})
+        m.know([{"write": [100, None], "read": [0, None]}, {"write": [60, None], "read": [900, None]}])  # two models
+        self.assertEqual((m.known["write"]["rate"], m.known["read"]["rate"]), (160, 900))
+        look(wo=(55, t - 30), ro=(700, t - 30))  # over, and it was seen while it ran
+        self.assertEqual((m.known["write"]["rate"], m.known["read"]["rate"]), (160, 900))
+        look(wo=(80, time.time() + 1))
+        self.assertEqual((m.known["write"]["rate"], m.known["read"]["rate"]), (80, 900))
+
     def test_kept(self):
         """Over all models together; lower speeds change nothing; a restart does not either."""
         import front

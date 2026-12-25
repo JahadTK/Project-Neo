@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -743,11 +744,38 @@ terminate called after throwing an instance of 'std::runtime_error'
         self.assertTrue(os.path.exists(os.path.join(d, "sub", "neo-0123456789abcdef.dat")))
         self.assertEqual(forget.stored(d + "/none"), (0, 0))
 
+    def test_chosen_conversations(self):
+        """Listed from their files, and deleted by name: only these."""
+        d = os.path.join(conf.STATE, "chosen")
+        os.makedirs(d)
+        name = lambda i: f"neo-{i:016x}"
+        for i, toks in ((1, list(range(3000))), (2, [7, 8, 9])):
+            with open(os.path.join(d, name(i) + ".idx"), "wb") as f:
+                f.write(b"NEO-CONV 1\n".ljust(16, b"\0") + struct.pack("<Q", 5) + b"print" + struct.pack("<QQQ", 1, 2, len(toks)) + struct.pack(f"<{len(toks)}i", *toks) + bytes(64))
+            with open(os.path.join(d, name(i) + ".dat"), "wb") as f:
+                f.write(bytes(9000))
+        for n, b in ((name(3) + ".idx", b"NEO-CONV 9\n"), (name(4) + ".idx", b"not Neo's"), (name(5) + ".dat", b"x")):
+            with open(os.path.join(d, n), "wb") as f:
+                f.write(b)
+        got = {x["file"]: x for x in forget.listed(d)}
+        self.assertEqual({k: x["tokens"] for k, x in got.items()}, {name(1): 3000, name(2): 3, name(3): None})
+        self.assertEqual((got[name(2)]["start"], got[name(1)]["start"][:3], len(got[name(1)]["start"])), ([7, 8, 9], [0, 1, 2], 3000))
+        self.assertEqual(forget.delete(d, {"../" + name(1), "notes", name(9), name(4)}), (0, 0))
+        n, b = forget.delete(d, {name(1)})
+        self.assertEqual(n, 1)
+        self.assertGreater(b, 9000)
+        self.assertEqual({x["file"] for x in forget.listed(d)}, {name(2), name(3)})
+        self.assertTrue(os.path.exists(os.path.join(d, name(4) + ".idx")))
+
     def test_conversations_days(self):
-        for v, want in (("0", "0"), ("off", "0"), ("30", "30"), ("7 days", "7")):
-            self.assertEqual(conf.check("conversations_days", v), want)
-        for v in ("-1", "1.5", "x", "", "4000"):
-            self.assertRaises(ValueError, conf.check, "conversations_days", v)
+        for k in ("conversations_days", "conversations_unused"):
+            for v, want, s in (("0", "0", 0), ("off", "0", 0), ("30", "30", 30 * 86400), ("7 days", "7", 7 * 86400), ("2 weeks", "2 weeks", 14 * 86400), ("1w", "1 week", 7 * 86400),
+                               ("12 Hours", "12 hours", 43200), ("1 hour", "1 hour", 3600), ("45m", "45 minutes", 2700), ("90 min", "90 minutes", 5400), ("0 hours", "0", 0)):
+                self.assertEqual(conf.check(k, v), want)
+                self.assertEqual(conf.check(k, want), want)
+                self.assertEqual(conf.seconds(want), s)
+            for v in ("-1", "1.5", "x", "", "4000", "600 weeks", "3 months", "5 s"):
+                self.assertRaises(ValueError, conf.check, k, v)
 
     def test_after_unload(self):
         for v, want in (("wait", "wait"), ("Load", "load"), ("hand", "wait"), ("request", "load")):

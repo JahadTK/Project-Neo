@@ -51,6 +51,8 @@ python)
   run updates "$VPY" -B server/tests/test_updates.py
   run stop "$VPY" -B server/tests/test_stop.py
   run monitor "$VPY" -B server/tests/test_monitor.py
+  run front "$VPY" -B server/tests/test_front.py
+  run fleet "$VPY" -B server/tests/test_fleet.py
   run http "$VPY" -B server/tests/test_http.py
   run env_names "$VPY" -B server/tests/test_env_names.py
   run security "$VPY" -B server/tests/test_security.py

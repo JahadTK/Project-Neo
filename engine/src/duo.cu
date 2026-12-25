@@ -43,7 +43,7 @@ __global__ void __launch_bounds__(256) k_duo_small(float* __restrict__ y, unsign
         if (i >= n) continue;
         unsigned long long w = ld64(other + i);
         for (unsigned s = 0; (unsigned)(w >> 32) != tag; ++s) {
-            if (s > SPINS) {
+            if (s > SPINS || (!(~s & 0xffff) && *(volatile unsigned*)err)) {  // one wait was in vain: the rest of the step does not wait as long again
                 *err = tag;
                 break;
             }
@@ -130,9 +130,10 @@ DuoLink::~DuoLink() {
         if (mail[r]) cudaFreeHost(mail[r]);
         if (box[r]) cudaFreeHost(box[r]);
         if (inbox[r]) gpu_free(inbox[r].load());
+        for (float* p : stage[r]) if (p) cudaFreeHost(p);
         if (tmp[r]) {
             gpu_free(tmp[r]);
-            for (auto& n : board[r]) cudaEventDestroy(n.ready), cudaEventDestroy(n.done);
+            for (auto& n : board[r]) cudaEventDestroy(n.ready), cudaEventDestroy(n.done), cudaEventDestroy(n.fetched);
             cudaStreamDestroy(lane[r]);
         }
     }
@@ -143,6 +144,7 @@ void DuoLink::check() const {
 }
 
 namespace {
+bool inbox_open(DuoLink& L, int rank);
 void lane_open(DuoLink& L, int rank) {
     if (L.tmp[rank]) return;
     CK(cudaGetDevice(&L.dev[rank]));
@@ -150,8 +152,30 @@ void lane_open(DuoLink& L, int rank) {
     for (auto& n : L.board[rank]) {
         CK(cudaEventCreateWithFlags(&n.ready, cudaEventDisableTiming));
         CK(cudaEventCreateWithFlags(&n.done, cudaEventDisableTiming));
+        CK(cudaEventCreateWithFlags(&n.fetched, cudaEventDisableTiming));
     }
     L.tmp[rank] = (float*)gpu_alloc((size_t)2 * L.max_rows * W * 4, "exchange between the cards");
+    inbox_open(L, rank);  // before the first exchange: whether the cards reach each other
+}
+// this card's buffer for its copy `tag`, free again: the other card has fetched what was in it
+float* stage_of(DuoLink& L, int rank, unsigned tag, size_t n) {
+    const int k = tag % DuoLink::STAGES;
+    const bool grow = L.stage_n[rank][k] < n;
+    if (tag > DuoLink::STAGES) {
+        const unsigned old = tag - DuoLink::STAGES;
+        DuoLink::Note& he = L.board[1 - rank][old % DuoLink::NOTES];
+        spin_until(*L.talk, rank, [&] { return he.landed.load(std::memory_order_acquire) == old; });
+        if (grow) CK(cudaEventSynchronize(he.fetched));
+        else CK(cudaStreamWaitEvent(L.lane[rank], he.fetched, 0));
+    }
+    if (grow) {
+        CK(cudaStreamSynchronize(L.lane[rank]));
+        if (L.stage[rank][k]) cudaFreeHost(L.stage[rank][k]);
+        L.stage[rank][k] = nullptr, L.stage_n[rank][k] = 0;
+        const size_t m = std::max(n, (size_t)1 << 20);
+        L.stage[rank][k] = pinned<float>(m), L.stage_n[rank][k] = m;
+    }
+    return L.stage[rank][k];
 }
 }  // namespace
 float* DuoLink::sum_buffer(int rank) {
@@ -167,6 +191,15 @@ unsigned duo_start(DuoLink& L, int rank, const float* src, size_t n, float* into
     me.p = into;
     CK(cudaEventRecord(me.ready, st));
     me.tag.store(tag, std::memory_order_release);
+    if (L.direct[rank] < 0) {  // out of this card here, into the other one in duo_finish
+        float* p = n ? stage_of(L, rank, tag, n * rows) : nullptr;
+        CK(cudaStreamWaitEvent(L.lane[rank], me.ready, 0));
+        for (int r = 0; n && r < rows; ++r) CK(cudaMemcpyAsync(p + r * n, src + r * stride, n * 4, cudaMemcpyDeviceToHost, L.lane[rank]));
+        me.stage = p, me.n = n, me.at = at, me.stride = stride, me.rows = rows;
+        CK(cudaEventRecord(me.done, L.lane[rank]));
+        me.sent.store(tag, std::memory_order_release);
+        return tag;
+    }
     spin_until(*L.talk, rank, [&] { return he.tag.load(std::memory_order_acquire) == tag; });
     CK(cudaStreamWaitEvent(L.lane[rank], me.ready, 0));
     CK(cudaStreamWaitEvent(L.lane[rank], he.ready, 0));
@@ -180,6 +213,11 @@ void duo_finish(DuoLink& L, int rank, unsigned tag, cudaStream_t st) {
     spin_until(*L.talk, rank, [&] { return he.sent.load(std::memory_order_acquire) == tag; });
     CK(cudaStreamWaitEvent(st, he.done, 0));  // the other card's rows are here
     CK(cudaStreamWaitEvent(st, me.done, 0));  // and this card's source may change
+    if (L.direct[rank] < 0) {
+        for (int r = 0; he.n && r < he.rows; ++r) CK(cudaMemcpyAsync(me.p + he.at + r * he.stride, he.stage + r * he.n, he.n * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaEventRecord(me.fetched, st));
+        me.landed.store(tag, std::memory_order_release);
+    }
 }
 void duo_add(float* y, const float* b, int rows, cudaStream_t st) {
     if (!rows) return;
@@ -191,12 +229,88 @@ void duo_give(DuoLink& L, int rank, float* x, int width, int a, int n, cudaStrea
 }
 
 namespace {
+// What a card's driver says about reaching the other card's memory can be wrong: with an IOMMU between them, or behind some PCIe switches, the
+// writes never arrive. So every word of a mailbox is written by the other card and looked for here, twice, before anything depends on it
+__device__ __forceinline__ unsigned long long test_word(size_t i, int turn) { return (i + 1) * 0x9E3779B97F4A7C15ull ^ (unsigned long long)turn << 40; }
+__global__ void k_peer_write(unsigned long long* there, size_t n, int turn) {
+    for (size_t i = (size_t)blockIdx.x * 256 + threadIdx.x; i < n; i += (size_t)gridDim.x * 256) *(volatile unsigned long long*)(there + i) = test_word(i, turn);
+}
+__global__ void k_peer_look(const unsigned long long* here, size_t n, int turn, unsigned* bad) {
+    unsigned no = 0;
+    for (size_t i = (size_t)blockIdx.x * 256 + threadIdx.x; i < n; i += (size_t)gridDim.x * 256)
+        for (unsigned s = 0; ld64(here + i) != test_word(i, turn); ++s)
+            if (no || s > 200000) {  // some tenths of a second
+                ++no;
+                break;
+            }
+    if (no) atomicAdd(bad, no);
+}
+// both cards have come this far
+void meet(DuoLink& L, int rank) {
+    const int k = L.at[rank].fetch_add(1) + 1;
+    spin_until(*L.talk, rank, [&] { return L.at[1 - rank].load(std::memory_order_acquire) >= k; });
+}
+bool peer_test(DuoLink& L, int rank, size_t n) {
+    // tests: 1: as if the writes did not arrive; 2: the same, and nobody looks
+    static const int lost = env_int("NEO_TEST_PEER_LOST", 0);
+    if (lost == 2) return true;
+    unsigned* bad = (unsigned*)gpu_tmp(4);
+    unsigned no = 0;
+    for (int turn = 1; turn <= 2; ++turn) {
+        if (!lost) k_peer_write<<<64, 256>>>(L.inbox[1 - rank].load(), n, turn);
+        CK(cudaDeviceSynchronize());
+        meet(L, rank);  // the other card has written
+        CK(cudaMemset(bad, 0, 4));
+        k_peer_look<<<64, 256>>>(L.inbox[rank].load(), n, turn, bad);
+        CK(cudaDeviceSynchronize());
+        unsigned b = 0;
+        CK(cudaMemcpy(&b, bad, 4, cudaMemcpyDeviceToHost));
+        no += b;
+        meet(L, rank);
+    }
+    gpu_tmp_free(bad);
+    CK(cudaMemset(L.inbox[rank].load(), 0, n * 8));
+    CK(cudaDeviceSynchronize());
+    L.good[rank].store(no ? -1 : 1, std::memory_order_release);
+    meet(L, rank);  // the mailboxes are empty again, and both know what both found
+    const bool ok = L.good[0].load() > 0 && L.good[1].load() > 0;
+    if (!ok) {
+        CK(cudaDeviceDisablePeerAccess(L.dev[1 - rank]));
+        meet(L, rank);
+        if (!rank)
+            fprintf(stderr, "neo: cards %d and %d cannot write into each other's memory (the driver says they can, but the data did not arrive; often the IOMMU, "
+                            "a BIOS setting, is on). They exchange data through system memory instead, which is a little slower\n", L.dev[0], L.dev[1]);
+    }
+    return ok;
+}
+// the large copies (duo_start), once: a wrong one is an error here and not wrong text later
+void copy_test(DuoLink& L, int rank) {
+    const size_t n = std::min<size_t>(L.max_rows, 64) * W;  // floats
+    auto *a = (unsigned long long*)gpu_tmp(n * 4), *b = (unsigned long long*)gpu_tmp(n * 4);
+    unsigned* bad = (unsigned*)gpu_tmp(4);
+    CK(cudaMemset(b, 0, n * 4));
+    CK(cudaMemset(bad, 0, 4));
+    k_peer_write<<<64, 256>>>(a, n / 2, 3 + rank);
+    cudaStream_t st;
+    CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    CK(cudaDeviceSynchronize());
+    duo_finish(L, rank, duo_start(L, rank, (const float*)a, n, (float*)b, 0, st), st);
+    k_peer_look<<<64, 256, 0, st>>>(b, n / 2, 3 + 1 - rank, bad);
+    CK(cudaStreamSynchronize(st));
+    CK(cudaDeviceSynchronize());
+    unsigned no = 0;
+    CK(cudaMemcpy(&no, bad, 4, cudaMemcpyDeviceToHost));
+    meet(L, rank);
+    CK(cudaStreamDestroy(st));
+    gpu_tmp_free(a), gpu_tmp_free(b), gpu_tmp_free(bad);
+    if (no) throw std::runtime_error("two cards: what one card sends the other arrives wrong. Please report this; the cards can be used one by one meanwhile");
+}
 // the mailboxes in the cards' own memory: a card writes into the other's, and looks for what it waits for in its own. Returns
 // whether both cards can do that; if not, they use the ones in system memory
 bool inbox_open(DuoLink& L, int rank) {
+    if (!L.tmp[rank]) lane_open(L, rank);  // calls this again
     if (L.direct[rank]) return L.direct[rank] > 0;
-    static const int on = env_int("NEO_DUO_INBOX", 1);
-    lane_open(L, rank);
+    static const int on = env_int("NEO_DUO_INBOX", 1);  // 0: everything between the cards goes through system memory
     const size_t n = 2 * (DuoLink::SMALL_T * W + DuoLink::BOX);
     auto* p = (unsigned long long*)gpu_alloc(n * 8, "exchange between the cards");
     CK(cudaMemset(p, 0, n * 8));
@@ -206,13 +320,16 @@ bool inbox_open(DuoLink& L, int rank) {
     int a = 0, b = 0;
     CK(cudaDeviceCanAccessPeer(&a, L.dev[0], L.dev[1]));
     CK(cudaDeviceCanAccessPeer(&b, L.dev[1], L.dev[0]));
-    const bool ok = on && a && b;
+    bool ok = on && a && b;
     if (ok) {
         const cudaError_t e = cudaDeviceEnablePeerAccess(L.dev[1 - rank], 0);
         if (e == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();  // from an earlier load in this process: a later check must not find it
         else CK(e);
+        meet(L, rank);  // both ways are open
+        ok = peer_test(L, rank, n);
     }
     L.direct[rank] = ok ? 1 : -1;
+    copy_test(L, rank);
     return ok;
 }
 }  // namespace
@@ -225,6 +342,8 @@ DuoMail duo_mail(DuoLink& L, int rank, int T) {
     if (T <= std::max(rows, box) && inbox_open(L, rank)) {
         const size_t set = (tag & 1) * (DuoLink::SMALL_T * W + DuoLink::BOX);
         unsigned long long *in = L.inbox[rank].load() + set, *out = L.inbox[1 - rank].load() + set;
+        static const bool lost = env_int("NEO_TEST_PEER_LOST", 0) == 2;
+        if (lost) out = L.mail[rank] + set % (DuoLink::SMALL_T * W);  // where nobody looks
         if (T <= rows) m.mine = out, m.other = in, m.rows_direct = true;
         if (T <= box) m.box = out + DuoLink::SMALL_T * W, m.obox = in + DuoLink::SMALL_T * W, m.box_direct = true;
     }

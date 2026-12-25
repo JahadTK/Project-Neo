@@ -501,13 +501,27 @@ void DiskStore::erase(std::shared_ptr<DiskConv> c) {
     remove_files(*c);
 }
 
-void DiskStore::forget(double older_s, bool dry, long& n, size_t& bytes) {
+std::vector<DiskStore::Listed> DiskStore::listed() {
+    std::lock_guard<std::mutex> l(mu_);
+    std::vector<Listed> r;
+    for (auto& c : list) r.push_back({file_of(*c), (int)c->seq.size(), c->bytes, wall() - c->used, c.use_count() > 1});
+    for (auto& c : others_) r.push_back({file_of(c), 0, c.bytes, wall() - c.used, false});
+    return r;
+}
+
+std::vector<int> DiskStore::tokens_of(const std::string& file) {
+    std::lock_guard<std::mutex> l(mu_);
+    for (auto& c : list) if (file_of(*c) == file) return c->seq;
+    return {};
+}
+
+void DiskStore::forget(double older_s, bool dry, long& n, size_t& bytes, const std::set<std::string>* only) {
     if (older_s <= 0) drain();  // what was just set aside is written first, and then deleted
     std::lock_guard<std::mutex> l(mu_);
     const double t = older_s > 0 ? wall() - older_s : 1e300;
     for (size_t i = 0; i < list.size();) {
         // whoever goes on with a stored conversation, reads it back or writes it has taken its pointer, from this list and under this lock
-        if (list[i].use_count() > 1 || list[i]->used > t) {
+        if (list[i].use_count() > 1 || list[i]->used > t || (only && !only->count(file_of(*list[i])))) {
             ++i;
             continue;
         }
@@ -521,7 +535,7 @@ void DiskStore::forget(double older_s, bool dry, long& n, size_t& bytes) {
         list.erase(list.begin() + i);
     }
     for (size_t i = 0; i < others_.size();) {
-        if (others_[i].used > t) {
+        if (others_[i].used > t || (only && !only->count(file_of(others_[i])))) {
             ++i;
             continue;
         }

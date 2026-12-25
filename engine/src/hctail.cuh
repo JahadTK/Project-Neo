@@ -152,7 +152,7 @@ __global__ void __launch_bounds__(NTHR, 1)
     if (RX) {
         if (rx) {
             for (unsigned n = 0; (unsigned)(got >> 32) != tag; ++n) {
-                if (n > 40000000u) {  // about a minute: the other card's program is gone
+                if (n > 40000000u || (!(~n & 0xffff) && *(volatile unsigned*)err)) {  // about a minute: the other card's program is gone; at once after one such wait
                     *err = tag;
                     break;
                 }

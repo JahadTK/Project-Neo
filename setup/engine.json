@@ -1,8 +1,8 @@
 {
- "version": "1.0.0",
- "file": "neo-engine-1.0.0-linux-x86_64.tar.gz",
- "size": 41955043,
- "sha256": "4484f032d6d33e31204ce175dc1d7b5300df2f6d8b636bfecd8f37525db7cf00",
- "source": "9193394678f5eec6d1767561060328b284c793ef15d44ffb593272d1e57da1b0",
- "base": "https://github.com/JahadTK/Project-Neo/releases/download/v1.0.0"
+ "version": "1.1.0",
+ "file": "neo-engine-1.1.0-linux-x86_64.tar.gz",
+ "size": 41973585,
+ "sha256": "10bc51a0e0501cdeee824630f4adc123764a4806d0ef19c02df49695bac2a49c",
+ "source": "379c001c36ab49a9d0ac76757849466a2d340460b89ee1605a171a211bd26564",
+ "base": "https://github.com/JahadTK/Project-Neo/releases/download/v1.1.0"
 }

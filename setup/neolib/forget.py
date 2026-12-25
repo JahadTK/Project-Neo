@@ -7,6 +7,7 @@ import contextlib
 import os
 import re
 import stat
+import struct
 import time
 
 from . import conf
@@ -77,6 +78,52 @@ def stored(d, older=0.0, dry=False):
                     os.unlink(p + "." + e)
                 except OSError:
                     pass
+    return n, size
+
+
+def listed(d):
+    """The folder's conversations: {"file", "tokens" (None: written by another version), "start" (its first tokens), "bytes", "age"}."""
+    out = []
+    for name, f in ours(d).items():
+        if "idx" not in f:
+            continue
+        tokens = start = None
+        try:
+            with open(os.path.join(d, name + ".idx"), "rb") as x:  # DiskStore::write_index: 16 bytes, the fingerprint, two sizes, the tokens
+                if not x.read(16).startswith(MAGIC):
+                    continue
+                n = struct.unpack("<Q", x.read(8))[0]
+                if n < 4096:
+                    x.seek(n + 16, 1)
+                    k = struct.unpack("<Q", x.read(8))[0]
+                    if 0 < k <= 1 << 21:
+                        b = x.read(4 * min(k, 65536))
+                        if len(b) == 4 * min(k, 65536):
+                            tokens, start = k, list(struct.unpack(f"<{len(b) // 4}i", b))
+        except (OSError, struct.error):
+            pass
+        out.append({"file": name, "tokens": tokens, "start": start, "bytes": sum(s.st_blocks * 512 for s in f.values()),
+                    "age": max(0.0, time.time() - max(s.st_mtime for s in f.values()))})
+    return out
+
+
+def delete(d, names):
+    """(how many, their bytes) of these conversations of the folder, deleted."""
+    n = size = 0
+    for name, f in ours(d).items():
+        if name in names and "idx" in f:
+            try:
+                with open(os.path.join(d, name + ".idx"), "rb") as x:
+                    if x.read(len(MAGIC)) != MAGIC:
+                        continue
+            except OSError:
+                continue
+            n += 1
+            size += sum(s.st_blocks * 512 for s in f.values())
+            for e in ("idx", "tmp", "dat"):
+                if e in f:
+                    with contextlib.suppress(OSError):
+                        os.unlink(os.path.join(d, name + "." + e))
     return n, size
 
 

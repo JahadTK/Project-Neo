@@ -13,7 +13,7 @@ namespace neo {
 namespace hct {
 __device__ __forceinline__ float mail_get(const unsigned long long* p, unsigned tag, unsigned* err, unsigned long long w) {
     for (unsigned n = 0; (unsigned)(w >> 32) != tag; ++n) {
-        if (n > 40000000u) {  // about a minute: the other card's program is gone
+        if (n > 40000000u || (!(~n & 0xffff) && *(volatile unsigned*)err)) {  // about a minute: the other card's program is gone; at once after one such wait
             *err = tag;
             break;
         }
