@@ -55,9 +55,9 @@ __global__ void __launch_bounds__(XE_NW * 32, 2) k_xf_gu(const uint8_t* __restri
         xsh[(i % 16) * 32 + i / 16] = v;
     }
     __syncthreads();
-    int u = (blockIdx.x * XE_NW + wi) * per_warp;
-    const int uend = min(u + per_warp, 8 * M);
-    for (; u < uend; ++u) {
+    int u = per_warp ? (blockIdx.x * XE_NW + wi) * per_warp : wi * gridDim.x + blockIdx.x;  // 0: a row to each warp in turn
+    const int step = per_warp ? 1 : XE_NW * gridDim.x, uend = per_warp ? min(u + per_warp, 8 * M) : 8 * M;
+    for (; u < uend; u += step) {
         const int ts = t * 8 + u / M, r = u % M;
         const size_t ro = ((size_t)ids[ts] * M + r) * rb;
         D2Raw sg, su;
@@ -76,7 +76,7 @@ __global__ void __launch_bounds__(XE_NW * 32, 2) k_xf_gu(const uint8_t* __restri
 }
 
 // down, K = 512: unit = row; lane = (slot pair sh = lane / 8, slice l = lane % 8): slots 2 sh, 2 sh + 1
-template <int T>
+template <int T, bool SLOTS>
 __global__ void __launch_bounds__(XE_NW * 32, 2) k_xf_dn(const uint8_t* __restrict__ Wd, size_t rb, int M,
                                                          const float* __restrict__ h, const int* __restrict__ ids,
                                                          const float* __restrict__ w, float* __restrict__ y, int per_warp) {
@@ -104,20 +104,23 @@ __global__ void __launch_bounds__(XE_NW * 32, 2) k_xf_dn(const uint8_t* __restri
         wt[k] = w[t * 8 + 2 * sh + k] * back;
         eb[k] = Wd + (size_t)ids[t * 8 + 2 * sh + k] * M * rb;
     }
-    int u = (blockIdx.x * XE_NW + wi) * per_warp;
-    const int uend = min(u + per_warp, M);
-    for (; u < uend; ++u) {
+    int u = per_warp ? (blockIdx.x * XE_NW + wi) * per_warp : wi * gridDim.x + blockIdx.x;  // 0: a row to each warp in turn
+    const int step = per_warp ? 1 : XE_NW * gridDim.x, uend = per_warp ? min(u + per_warp, M) : M;
+    for (; u < uend; u += step) {
         D2Raw sl[2];
 #pragma unroll
         for (int k = 0; k < 2; ++k) d2_load<T, true>(eb[k] + (size_t)u * rb, l, sl[k]);
-        float acc = 0.f;
+        float acc = 0.f, v[2];
 #pragma unroll
         for (int k = 0; k < 2; ++k) {
             const int s = 2 * sh + k;
-            acc = fmaf(xf_slice<T>(sl[k], gT, sm8, [&](int j) { return xsh[(s * 16 + j) * 8 + l]; }), wt[k], acc);
+            v[k] = xf_slice<T>(sl[k], gT, sm8, [&](int j) { return xsh[(s * 16 + j) * 8 + l]; });
+            if (!SLOTS) acc = fmaf(v[k], wt[k], acc);
         }
+        if (SLOTS) acc = xe_slot_sum(v, wt, l);
+        else
 #pragma unroll
-        for (int o = 1; o < 32; o <<= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+            for (int o = 1; o < 32; o <<= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
         if (lane == 0) y[(size_t)t * M + u] = acc;
     }
 }
@@ -125,14 +128,14 @@ __global__ void __launch_bounds__(XE_NW * 32, 2) k_xf_dn(const uint8_t* __restri
 template <int T>
 void launch_xf_gu(const DW& g, const DW& u, const float* x, const int* ids, float* h, int nt, int n_used, cudaStream_t st) {
     if (u.type != g.type || g.K != 2048 || n_used != 8) throw std::runtime_error("moe: D2L gate/up");
-    const int per = (8 * (int)g.M + XE_BPT * XE_NW - 1) / (XE_BPT * XE_NW);
-    k_xf_gu<T><<<dim3(XE_BPT, nt), XE_NW * 32, 0, st>>>(g.d, u.d, g.row_bytes, (int)g.M, x, ids, h, per);
+    const int per = xe_per(8 * (int)g.M, xe_bpt(nt, false, false));
+    k_xf_gu<T><<<dim3(xe_bpt(nt, false, false), nt), XE_NW * 32, 0, st>>>(g.d, u.d, g.row_bytes, (int)g.M, x, ids, h, per);
     CK(cudaGetLastError());
 }
 template <int T>
-void launch_xf_dn(const DW& d, const float* h, const int* ids, const float* w, float* y, int nt, int n_used, cudaStream_t st) {
+void launch_xf_dn(const DW& d, const float* h, const int* ids, const float* w, float* y, int nt, int n_used, cudaStream_t st, bool slots) {
     if (d.K != 512 || n_used != 8) throw std::runtime_error("moe: D2L down");
-    const int per = ((int)d.M + XE_BPT * XE_NW - 1) / (XE_BPT * XE_NW);
-    k_xf_dn<T><<<dim3(XE_BPT, nt), XE_NW * 32, 0, st>>>(d.d, d.row_bytes, (int)d.M, h, ids, w, y, per);
+    const int per = xe_per((int)d.M, xe_bpt(nt, true, false));
+    (slots ? k_xf_dn<T, true> : k_xf_dn<T, false>)<<<dim3(xe_bpt(nt, true, false), nt), XE_NW * 32, 0, st>>>(d.d, d.row_bytes, (int)d.M, h, ids, w, y, per);
     CK(cudaGetLastError());
 }

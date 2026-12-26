@@ -57,6 +57,14 @@ def news(old, text):
     return "\n\n".join(out[:5])
 
 
+def not_tested(vnew, vold, why):
+    """What the user is told when the test ended badly. why: it did not even start, for this reason (a card in use, most often)."""
+    stays = f"Nothing was replaced; version {vold} stays."
+    if why:
+        return Stop(f"Version {vnew} could not be tested, because its server did not start:\n{why}", [stays, "Then try the update again; what was downloaded is kept."])
+    return Stop(f"Version {vnew} did not pass its test on this computer.", stays)
+
+
 def staged(cmd, *a):
     """Runs a command of the new version's own neo, on this installation."""
     return subprocess.call([sys.executable, "-B", os.path.join(STAGE, "setup/neo_cli.py"), cmd, *a],
@@ -194,8 +202,11 @@ def update():
                 proc.stop()
                 stopped = True
             step("testing")
+            conf.drop_state("try")
             if staged("_try"):
-                raise Stop(f"Version {vnew} did not pass its test on this computer.", f"Nothing was replaced; version {vold} stays.")
+                why = (conf.state("try") or {}).get("why")
+                conf.drop_state("try")
+                raise not_tested(vnew, vold, why)
         keep = {engine.folder(conf.HOME), engine.folder(STAGE)}
         if c is not None:
             keep |= {engine.venv(conf.HOME), engine.venv(STAGE)}

@@ -8,12 +8,15 @@
 #include "gemml.cuh"
 #include "gemmc.cuh"
 
+#include <algorithm>
+
 namespace neo {
 template <int T>
 void launchC(const DW& W, const __half* xh, const float* xsinv, const float* xs16, const int* xrow, float* Y, int ldy,
              const int* yrow, const GTile* tiles, const int* ntiles, int max_tiles, int mode, cudaStream_t st, int ks,
              float* part, size_t pstride) {
-    const int sw = xrow == nullptr && yrow == nullptr;  // dense: the token tiles of a row tile run together
+    static const int group = env_int("NEO_GEMM_GROUP", 4);  // token tiles that go through all rows of a dense matrix together; 1: all of them
+    const int sw = xrow == nullptr && yrow == nullptr ? std::max(1, group) : 0;
     constexpr int BM = gc_dense<T>() ? 128 : 256;
     const unsigned rt = (unsigned)((W.M + BM - 1) / BM);
     const dim3 grid(sw ? (unsigned)max_tiles : rt, sw ? rt : (unsigned)max_tiles, (unsigned)ks);

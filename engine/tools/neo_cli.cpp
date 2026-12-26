@@ -158,22 +158,27 @@ int main(int argc, char** argv) {
     if (ppl > 0) {
         // llama-perplexity: chunks of ppl tokens, score tokens [ppl/2, ppl) of each from the logits before them
         const int nch = (int)toks.size() / ppl;
-        std::vector<float> lg((size_t)ppl * V);
+        const int B = std::min(ppl, m.opt.max_batch);  // read in prompt steps; the logits of those that are scored
+        std::vector<float> lg((size_t)B * V);
         double nll = 0;
         int cnt = 0;
         double t0 = now_s();
         for (int c = 0; c < nch; ++c) {
             m.reset();
-            m.forward(toks.data() + (size_t)c * ppl, ppl, 0, lg.data(), true);
-            for (int i = ppl / 2; i < ppl - 1; ++i) {
-                const float* l = lg.data() + (size_t)i * V;
-                float mx = l[0];
-                for (int k = 1; k < V; ++k) mx = std::max(mx, l[k]);
-                double s = 0;
-                for (int k = 0; k < V; ++k) s += std::exp((double)l[k] - mx);
-                const int nxt = toks[(size_t)c * ppl + i + 1];
-                nll += -(l[nxt] - mx - std::log(s));
-                ++cnt;
+            for (int p = 0; p < ppl; p += B) {
+                const int n = std::min(B, ppl - p);
+                const bool scored = p + n > ppl / 2;
+                m.forward(toks.data() + (size_t)c * ppl + p, n, p, scored ? lg.data() : nullptr, scored);
+                for (int i = std::max(p, ppl / 2); i < std::min(p + n, ppl - 1); ++i) {
+                    const float* l = lg.data() + (size_t)(i - p) * V;
+                    float mx = l[0];
+                    for (int k = 1; k < V; ++k) mx = std::max(mx, l[k]);
+                    double s = 0;
+                    for (int k = 0; k < V; ++k) s += std::exp((double)l[k] - mx);
+                    const int nxt = toks[(size_t)c * ppl + i + 1];
+                    nll += -(l[nxt] - mx - std::log(s));
+                    ++cnt;
+                }
             }
             fprintf(stderr, "[%d] %.4f\n", c + 1, std::exp(nll / cnt));
         }

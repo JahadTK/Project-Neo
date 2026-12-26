@@ -43,6 +43,7 @@ python)
   "$PY" -c 'import sys; print("Python", sys.version.split()[0])'
   VPY=$(venv_python)
   run setup "$PY" -B setup/tests/test_setup.py
+  run full_test "$PY" -B tests/full_test.py selftest
   run pool "$VPY" -B server/tests/test_pool.py
   run tool_calls "$VPY" -B server/tests/test_tool_calls.py
   run images "$VPY" -B server/tests/test_images.py

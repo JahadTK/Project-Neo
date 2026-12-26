@@ -83,6 +83,8 @@ struct DuoLink {
         float* p = nullptr;                // where this card wants the other's rows
         cudaEvent_t ready = nullptr;       // in this card's stream: p is free, and the rows it sends are computed
         cudaEvent_t done = nullptr;        // in its lane: its copy has arrived
+        cudaEvent_t clear = nullptr;       // in this card's stream: p is free (duo_open), if that was known earlier than `ready`
+        unsigned opened = 0;
         // through system memory (the cards cannot reach each other): what this card has put into `stage` for the other to fetch
         const float* stage = nullptr;
         size_t n = 0, at = 0, stride = 0;
@@ -90,7 +92,7 @@ struct DuoLink {
         std::atomic<unsigned> landed{0};
         cudaEvent_t fetched = nullptr;     // in this card's stream: it has fetched the other's
     };
-    static constexpr int STAGES = 4;       // more than the copies under way at once
+    static constexpr int STAGES = 8;       // more than the copies under way at once: a mixer's 4 pieces and the routing's 2
     float* stage[2][STAGES] = {};
     size_t stage_n[2][STAGES] = {};        // floats
     Note board[2][NOTES];
@@ -134,6 +136,9 @@ void duo_sum(DuoLink& L, int rank, float* y, int T, cudaStream_t st);
 // rows, stride: that many pieces of n values, stride apart on both cards
 unsigned duo_start(DuoLink& L, int rank, const float* src, size_t n, float* into, size_t at, cudaStream_t st, int rows = 1, size_t stride = 0);
 void duo_finish(DuoLink& L, int rank, unsigned tag, cudaStream_t st);
+// where the other card's rows of the next n duo_start calls go is free from here on: it need not wait until this card's own rows are ready
+// (n at most 8; what an earlier call said of later ones no longer holds)
+void duo_open(DuoLink& L, int rank, int n, cudaStream_t st);
 void duo_add(float* y, const float* b, int rows, cudaStream_t st);  // y += b, rows of 2048
 void duo_give(DuoLink& L, int rank, float* x, int width, int a, int n, cudaStream_t st);
 
@@ -161,15 +166,25 @@ struct DuoHalf {
                 c += n;
             }
         }
+        base = P;
+        if (P == 2) hb[0] = po[0], hb[1] = po[1], hb[2] = pt[0], hb[3] = pt[1];
+    }
+    void open(int n) { duo_open(*L, rank, n, st); }
+    // the smallest of the pieces a block's output matrix gets (out): below 17 rows it runs in another kernel, which reads fp32 rows
+    int least() const {
+        int m = own.n;
+        for (int p = 0; p < P; ++p)
+            if (pt[p].n && pt[p].n < m) m = pt[p].n;
+        return m;
     }
     // the mixed rows of piece p to the other card
     void give(float* x, int width, int p) {
         gt[p] = duo_start(*L, rank, x + (size_t)po[p].a * width, (size_t)po[p].n * width, x, (size_t)po[p].a * width, st);
-        gives = true;
+        gives = p + 1;
     }
     void got() {
-        for (int p = 0; gives && p < P; ++p) duo_finish(*L, rank, gt[p], st);
-        gives = false;
+        for (int p = 0; p < gives; ++p) duo_finish(*L, rank, gt[p], st);
+        gives = 0;
     }
     // a block's input: f(first row, rows) on this card's rows, then on the other's once they are here
     template <class F> void in(F&& f) {
@@ -184,9 +199,30 @@ struct DuoHalf {
     }
     template <class F> void send(float* y, F&& f) {
         t = L->sum_buffer(rank);
+        sP = P;
         for (int p = 0; p < P; ++p) {
+            sp[p] = po[p];
             if (pt[p].n) f(pt[p].a, pt[p].n);
             sm[p] = duo_start(*L, rank, y + (size_t)pt[p].a * 2048, (size_t)pt[p].n * 2048, t, (size_t)(pt[p].a - oth.a) * 2048, st);
+        }
+        open(0);
+    }
+    // How the mixers and the sums cut the rows from here on. The two halves of a card's rows decide the order of the sums (like[p]: the
+    // rows of the half a piece belongs to); a long step can go in smaller pieces, so that less is waited for:
+    enum Cut {
+        HALVES,    // a block's output, whose last rows are its own card's: the sums travel meanwhile
+        QUARTERS,  // after the experts there is little left to compute while the sums travel: the mixer starts with a quarter
+        LAST2,     // before the experts there is little to compute until the other card's rows are here: the last ones are few
+    };
+    int like[PMAX] = {};
+    void cut(Cut c) {
+        if (base != 2 || hb[0].n < 1024 || hb[1].n < 1024 || hb[2].n < 1024 || hb[3].n < 1024) return;
+        P = 0;
+        for (int k = 0; k < 2; ++k) {
+            const bool two = c == QUARTERS || (c == LAST2 && k);
+            const int n = hb[k].n, h = two ? (n / 2 + 127) / 128 * 128 : n, m = hb[2 + k].n, g = two ? (m / 2 + 127) / 128 * 128 : m;
+            po[P] = {hb[k].a, h}, pt[P] = {hb[2 + k].a, g}, like[P++] = n;
+            if (two) po[P] = {hb[k].a + h, n - h}, pt[P] = {hb[2 + k].a + g, m - g}, like[P++] = n;
         }
     }
     // rows of x (4-byte values) this card made, for the other
@@ -195,7 +231,8 @@ struct DuoHalf {
     }
     void finish(unsigned tag) { duo_finish(*L, rank, tag, st); }
     const float* half(int p) {  // the other card's half of the sum for piece p of this card's rows
-        duo_finish(*L, rank, sm[p], st);
+        for (int k = 0; k < sP; ++k)  // the pieces it came in
+            if (sp[k].n && sp[k].a < po[p].a + po[p].n && po[p].a < sp[k].a + sp[k].n) duo_finish(*L, rank, sm[k], st), sp[k].n = 0;
         return t + (size_t)(po[p].a - own.a) * 2048;
     }
     void add(float* y, int p) {
@@ -205,8 +242,10 @@ struct DuoHalf {
 
 private:
     unsigned gt[PMAX] = {}, sm[PMAX] = {};
+    Rows hb[4], sp[PMAX];  // the halves: this card's two, the other's two; the pieces of the sum under way
+    int base = 0, sP = 0;
     float* t = nullptr;
-    bool gives = false;
+    int gives = 0;
 };
 
 // which part of a tensor a card holds: ranges of its rows (dim 1), or of the values within every row (dim 0)

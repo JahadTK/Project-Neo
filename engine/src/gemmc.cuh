@@ -410,15 +410,21 @@ __global__ void __launch_bounds__(256, 1) k_gemmC(const uint8_t* __restrict__ W,
     constexpr int BM = DENSE ? 128 : 256, BT = DENSE ? 128 : 64, RM = 8, RT = 8, NTX = BT / RT, NTY = BM / RM;
     // bytes of a stage row: 32 fp16 values, then two floats: (d, m or the second d) / (sum, scale). 80 keeps 16-byte stores;
     // a block may use 48 KB of shared memory, which 256 + 64 rows of 72 bytes leave 3 KB of for the tables.
-    constexpr int RB = DENSE ? 80 : 72;
+    constexpr int RB = 72;
     constexpr int XO = BM * RB, SB = (BM + BT) * RB;
     constexpr bool NOTAB = DENSE || gc_kq<T>();
     static_assert(2 * SB + (NOTAB ? (T == T_I4L ? 1024 : 4) : gc_tab_words<T>() * 4) <= 48 * 1024, "shared memory");
     static_assert(NTX * NTY == 256 && !(MIN && FL == 16), "tile");
-    const int tix = swapxy ? blockIdx.x : blockIdx.y;
+    int tix = swapxy ? blockIdx.x : blockIdx.y, rix = swapxy ? blockIdx.y : blockIdx.x;
+    if (swapxy > 1) {
+        // dense: groups of swapxy token tiles, whose activations stay in the L2 cache while all row tiles go over them
+        const int nt = gridDim.x, nr = gridDim.y, full = nt / swapxy, id = blockIdx.y * nt + blockIdx.x, g = min(id / (swapxy * nr), full);
+        const int w = g < full ? swapxy : nt - full * swapxy, o = id - g * swapxy * nr;
+        rix = o / w, tix = g * swapxy + o % w;
+    }
     if (tix >= *ntiles) return;
     const GTile tl = tiles[tix];
-    const int m0 = (swapxy ? blockIdx.y : blockIdx.x) * BM;
+    const int m0 = rix * BM;
     __shared__ __align__(16) char sm[2 * SB];
     __shared__ __align__(16) uint32_t tabs[NOTAB ? 1 : gc_tab_words<T>()];
     __shared__ uint32_t i4t[T == T_I4L ? 256 : 1];
@@ -477,12 +483,12 @@ __global__ void __launch_bounds__(256, 1) k_gemmC(const uint8_t* __restrict__ W,
             } else {
                 ge_dec<T>(raw, ph, hh, v0, v1, d, tg, tb);
             }
-            gc_store<DENSE>(wst + bo + 32 * hh, v0);
-            gc_store<DENSE>(wst + bo + 32 * hh + 16, v1);
+            gc_store<false>(wst + bo + 32 * hh, v0);
+            gc_store<false>(wst + bo + 32 * hh + 16, v1);
             if (DENSE || FL == 16 || gc_kq<T>() || hh == 0) *(float*)(wsd + bo + 4 * hh) = d;
         }
 #pragma unroll
-        for (int u = 0; u < XN; ++u) gc_store<DENSE>(xst + bo + 16 * u, xv[u]);
+        for (int u = 0; u < XN; ++u) gc_store<false>(xst + bo + 16 * u, xv[u]);
         if (!MIN) *(float*)(xsd + bo) = xsi;  // (the sum slot is not read)
         else *(float*)(xsd + bo) = (xp & 1) ? xsi : xsm.x + xsm.y;
     };

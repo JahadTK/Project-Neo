@@ -24,7 +24,8 @@ __device__ __forceinline__ float mail_get(const unsigned long long* p, unsigned 
 __device__ __forceinline__ unsigned long long mail_word(float v, unsigned tag) { return __float_as_uint(v) | (unsigned long long)tag << 32; }
 
 constexpr int HC2 = E / 2, NRM = 260;  // columns a card mixes; rows of down_inject at most
-template <int NT, bool RD, bool BD>
+// W: a decoded weight serves all tokens (2 to 4 of them); the same sums, the same bits
+template <int NT, bool RD, bool BD, bool W>
 __global__ void __launch_bounds__(NTHR, 1)
     k_hc_tail2(const uint8_t* __restrict__ Wdi, size_t rbdi, const uint8_t* __restrict__ Wup, size_t rbup, float* res, float* out,
                const float* inject_in, const float* __restrict__ nw, float* xn, float* part, float* mixed, float* inject_out, int nr,
@@ -35,6 +36,7 @@ __global__ void __launch_bounds__(NTHR, 1)
     // [k][lane] float4s: neighbouring lanes read neighbouring addresses, so that no two are in one bank
     __shared__ __align__(16) float su[NXS > NLS ? NXS : NLS];
     __shared__ float ms[NT][NWARP];
+    static_assert(!W || (NT >= 2 && NT <= 4), "2 to 4 tokens");
     float(*lo)[NLO] = reinterpret_cast<float(*)[NLO]>(su);
     float4(*xs)[XC][256] = reinterpret_cast<float4(*)[XC][256]>(su);  // [chunk pair][column][chunk, k, lane]
     const int lane = threadIdx.x & 31, wi = threadIdx.x >> 5, gw = blockIdx.x * NWARP + wi, tid = threadIdx.x;
@@ -100,7 +102,18 @@ __global__ void __launch_bounds__(NTHR, 1)
             if (pp < P / 2) xs[slot][c][(q & 128) + (q & 3) * 32 + ((q & 127) >> 2)] = __ldcg((const float4*)(xn + (size_t)(t0 + c) * KDI + 1024 * (rank * (P / 2) + pp)) + q);
         }
         __syncthreads();
-        if (hasB) {
+        if (hasB && W) {
+            constexpr int NP = sw_np1<NC>();
+            float acc[NP];
+#pragma unroll
+            for (int c = 0; c < NP; ++c) acc[c] = 0.f;
+#pragma unroll
+            for (int k = 0; k < 2; ++k) sw_dot<NC, NP>(wb[k], xs[pB - pb0], 128 * k + lane, 32, acc);
+            const float v = sw_sum<NP>(acc, lane);
+            const int c = lane / (32 / NP);
+            if (lane % (32 / NP) == 0 && c < NC) part[((size_t)pB * NT + c) * nr + rB] = v;
+        }
+        if (hasB && !W) {
 #pragma unroll
             for (int c = 0; c < NC; ++c) {
                 if (c < nt) {
@@ -158,7 +171,32 @@ __global__ void __launch_bounds__(NTHR, 1)
         inject_out[tid] = whole(i) * 0.25f;
     }
     __syncthreads();
-    if (hasC) {
+    if (hasC && W) {
+        constexpr int NP = sw_np1<NT>();
+        const float4(&lf)[NT][64] = *reinterpret_cast<const float4(*)[NT][64]>(su);
+        const int l16 = lane & 15, t = l16 / (16 / NP);  // the token whose sums this lane gets
+        float g[2];
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            float a[NP];
+#pragma unroll
+            for (int c = 0; c < NP; ++c) a[c] = 0.f;
+            sw_dot<NT, NP>(wc[k], lf, l16, 16, a);
+            g[k] = sw_sum<NP, 8>(a, lane);
+        }
+        const float o0 = __shfl_xor_sync(0xffffffffu, g[0], 16), o1 = __shfl_xor_sync(0xffffffffu, g[1], 16);
+        float x4[4];
+#pragma unroll
+        for (int s = 0; s < 4; ++s) x4[s] = __shfl_sync(0xffffffffu, xq[0], (4 * t + s) % 32);
+        if (lane < 16 && l16 % (16 / NP) == 0 && t < NT) {
+            const float gs[4] = {g[0], o0, g[1], o1};
+            float acc = x4[0] * sigm_(gs[0]);
+#pragma unroll
+            for (int s = 1; s < 4; ++s) acc += x4[s] * sigm_(gs[s]);
+            ms[t][wi] = acc * 0.25f;
+        }
+    }
+    if (hasC && !W) {
 #pragma unroll
         for (int t = 0; t < NT; ++t) {
             float xv[16];
@@ -203,13 +241,13 @@ __global__ void __launch_bounds__(NTHR, 1)
 
 // k_hc_tail2 for wide windows (n <= 16 tokens): a decoded weight serves all tokens, products in fp16 pairs (q8l.cuh), sums spread over
 // the lanes. One chunk pair of down_inject a block. (Plain values with a flag per 16 are half the bytes, but took longer: the flushes
-// before the flags and looking for them.)
+// before the flags and looking for them.) NT: 4, 8 or 16 columns are computed, for up to so many tokens; a token's result is the same
+template <int NT>
 __global__ void __launch_bounds__(NTHR, 1)
     k_hc_tail3(const uint8_t* __restrict__ Wdi, size_t rbdi, const uint8_t* __restrict__ Wup, size_t rbup, float* res, float* out,
                const float* inject_in, const float* __restrict__ nw, float* xn, float* part, float* mixed, float* inject_out, int nr, int n,
                float eps, unsigned long long* bar, const unsigned long long* mail, unsigned long long* mine,
                const unsigned long long* other, unsigned tag, unsigned* err, int rank) {
-    constexpr int NT = 16;
     __shared__ uint4 xs[NT][128];  // 8 values each, [token][chunk][half k][lane] (neighbouring lanes, neighbouring banks): B: the chunk pair, C: lo
     __shared__ float xi[NT][4], ms[NT][NWARP], sh[32];
     const int lane = threadIdx.x & 31, wi = threadIdx.x >> 5, gw = blockIdx.x * NWARP + wi, tid = threadIdx.x;
@@ -272,15 +310,17 @@ __global__ void __launch_bounds__(NTHR, 1)
             acc[c] = q8l_dot_h(f[0], xs[c][lane], xs[c][32 + lane]) * (d0 * xi[c][hf]) +
                      q8l_dot_h(f[1], xs[c][64 + lane], xs[c][96 + lane]) * (d1 * xi[c][2 + hf]);
         rs_stage<NT / 2, 16>(acc, lane);
-        const float v = acc[0] + __shfl_xor_sync(0xffffffffu, acc[0], 1);
-        const int c = lane >> 1;
-        if (!(lane & 1) && c < n) part[((size_t)pB * n + c) * nr + rB] = v;
+        float v = acc[0];
+#pragma unroll
+        for (int o = 16 / NT; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        const int c = lane / (32 / NT);
+        if (lane % (32 / NT) == 0 && c < n) part[((size_t)pB * n + c) * nr + rB] = v;
     }
     Q8Lw wc[2];
 #pragma unroll
     for (int k = 0; k < 2; ++k) q8l_load256(Wup + (size_t)((hf + 2 * k) * E + i0) * rbup, lane, wc[k]);
-    // this column's xn, streams hf and hf + 2, of token lane % 16
-    const int tq = lane & 15;
+    // this column's xn, streams hf and hf + 2, of the token whose gates this lane gets
+    const int l16 = lane & 15, tq = l16 / (16 / NT);
     float xq[2];
 #pragma unroll
     for (int k = 0; k < 2; ++k) xq[k] = __ldcg(xn + ((size_t)min(tq, n - 1) * 4 + hf + 2 * k) * E + i0);
@@ -313,15 +353,22 @@ __global__ void __launch_bounds__(NTHR, 1)
         for (int k = 0; k < 2; ++k) q8l_h2(wc[k].q, f[k]);
 #pragma unroll
         for (int t = 0; t < NT; ++t) {
-            const uint4 a = xs[t][tq], b = xs[t][16 + tq];
+            const uint4 a = xs[t][l16], b = xs[t][16 + l16];
             const float s = xi[t][0];
 #pragma unroll
             for (int k = 0; k < 2; ++k) w[2 * t + k] = q8l_dot_h(f[k], a, b) * (d[k] * s);
         }
-        rs_stage<NT, 8>(w, lane);  // over the 16 lanes of a half: lane tq keeps token tq's two gates
+        // over the 16 lanes of a half: 16 tokens: lane tq keeps token tq's two gates; fewer: 8 / NT lanes keep one, the next ones the other
+        rs_stage<NT, 8>(w, lane);
+        if constexpr (NT < 16) {
+            constexpr int O = 8 / NT;
+#pragma unroll
+            for (int o = O / 2; o > 0; o >>= 1) w[0] += __shfl_xor_sync(0xffffffffu, w[0], o);
+            w[1] = __shfl_xor_sync(0xffffffffu, w[0], O);
+        }
         float m = xq[0] * sigm_(w[0]) + xq[1] * sigm_(w[1]);
         m += __shfl_xor_sync(0xffffffffu, m, 16);
-        if (lane < n) ms[lane][wi] = m * 0.25f;
+        if (lane < 16 && l16 % (16 / NT) == 0 && tq < n) ms[tq][wi] = m * 0.25f;
     }
     __syncthreads();
     const int t = tid / NWARP, c = blockIdx.x * NWARP + tid % NWARP;

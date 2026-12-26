@@ -5,6 +5,7 @@
 
 SET: dev (used to tune the drafting), edits (for the lookup), test (not used for it), think (nor this; reasoning at the server's own
 effort). TEMPS: e.g. 0,1 (default), or with top_p and top_k: 0.7/0.8/20 (else the server's own). JOBS: so many requests at a time (slots).
+DRAFT_KINDS_SEED: added to the seeds, for other draws of the same prompts.
 Kinds: prose, code, chat, edit (a file repeated with a change), json (constrained and tool calls), reason (reasoning on), lang."""
 import json
 import os
@@ -126,7 +127,7 @@ def body(name, kind, i, prompt, samp, max_tokens):
     if name != "think":
         b["reasoning_effort"] = "low" if kind == "reason" else "off"
     if temp:
-        b["seed"] = 100 + i
+        b["seed"] = 100 + i + int(os.environ.get("DRAFT_KINDS_SEED", 0))
     if kind == "json":
         b.update({"tools": TOOLS} if "the tool" in prompt else {"response_format": SCHEMA})
     return b

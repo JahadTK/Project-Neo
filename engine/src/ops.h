@@ -21,8 +21,10 @@ void shared_down_q8l(const DW& d, const float* h, const float* sg, float* moe, i
 void hc_post(float* res, const float* out, const float* inject, int T, int n_embd, int hc, cudaStream_t st);
 // hc_post, then hc_norm of the updated residual into xn (one launch, same values). prep: the mixer that reads xn next;
 // if the half2 prompt GEMM runs it, xn's fp16 form is made in the same launch (NEO_HC_NORM_PREP)
-void hc_post_norm(float* res, const float* out, const float* inject, const float* w, float* xn, int T, int n_embd,
-                  int hc, float eps, cudaStream_t st, const DW* prep = nullptr, const float* out2 = nullptr);
+// Returns whether xn was left out: then it holds only the 4 T scales, and hc_mix_prep makes it again from the residual on the way
+bool hc_post_norm(float* res, const float* out, const float* inject, const float* w, float* xn, int T, int n_embd,
+                  int hc, float eps, cudaStream_t st, const DW* prep = nullptr, const float* out2 = nullptr, bool may = false);  // may: leave it out
+void hc_mix_prep(const float* res, const float* scales, const float* w, const float* gate, float* mixed, int T, cudaStream_t st);
 
 // gated delta net
 void gdn_conv(const float* qkvz, int ld, float* conv_state, const float* w, float* out, int T, int channels, bool commit,
@@ -43,9 +45,16 @@ void qsa_prep(const float* qf, const float* kin, const float* vin, const float* 
               int n_rot, int max_T, const int* sect, cudaStream_t st);
 // cells/ncell (optional): per token a list of cache positions to attend (QSA selection), ncell[t] < 0 = dense.
 // dpos: device position of the first token; pos0 (host) sizes the grid unless nch_force > 0.
+// ag: the combined rows go on through the gate (gate_sigmoid_mul) to the output matrix W; done: qsa_attend did that too, and out is not
+// written, only its fp16 form for the prompt GEMM
+struct AttGate {
+    const float* qf;
+    const DW* W;
+    bool done = false;
+};
 void qsa_attend(const float* q, KVView kv, float* out, float* part, int pos0, const int* dpos, int T, int n_head,
                 int n_kv, float scale, cudaStream_t st, const int* cells = nullptr, const int* ncell = nullptr,
-                int lmax = 0, int nch_force = 0, int t1 = 0, int t2 = 0, int last = -1);  // last: this group combines the chunk (-1: the one that ends it)
+                int lmax = 0, int nch_force = 0, int t1 = 0, int t2 = 0, int last = -1, AttGate* ag = nullptr);  // last: this group combines the chunk (-1: the one that ends it)
 // t1, t2 (t2 > 0; cells lists, T > 16): only the tokens [t1, t2) of the chunk
 void qsa_set_c(int on);  // prompt attention in k_qsa_attend_c (attnc.cu): 1, 0 k_qsa_attend_s, -1 NEO_ATTN_C (default 1). Same results
 
@@ -73,11 +82,23 @@ struct GTile;
 bool moe_window_ok(const DW& g, const DW& u, const DW& d, int T, int n_used);
 void moe_window(const DW& g, const DW& u, const DW& d, const float* x, const int* ids, float* h, float* yp, int T, int* order, GTile* tiles,
                 int* ntiles, cudaStream_t st);
+// Windows of 2 to 16 tokens with whole IQ2 / IQ3 experts on one card (wholek.cuh; NEO_GW=0: none of it). moe_share: what to use; 1: gate and
+// up grouped by expert, the same bits as moe_gate_up; 2: down grouped by expert; 4: moe_down with slots, the same bits as 2 (a token's
+// result must not depend on how many others are in the step). 1 and 2 need the list first. yp: room for [T * 8][2048]
+size_t moe_share_bytes();
+int moe_share(const DW& g, const DW& u, const DW& d, int T, int n_used);
+void moe_share_list(const float* x, const int* ids, int T, void* list, cudaStream_t st);
+void moe_share_gate_up(const DW& g, const DW& u, const float* x, float* h, void* list, int T, cudaStream_t st);
+void moe_share_down(const DW& d, const float* h, const float* w, float* yp, float* y, void* list, int T, bool after_gate, cudaStream_t st);
 void moe_gate_up(const DW& g, const DW& u, const float* x, const int* ids, float* h, int T, int n_used,
                  cudaStream_t st);
 void moe_down(const DW& d, const float* h, const int* ids, const float* w, float* y, int T, int n_used,
-              cudaStream_t st);
+              cudaStream_t st, bool slots = false);
+// gdn_out_norm for the prompt GEMM that reads `out` next: true if only its fp16 form was made
+bool gdn_out_prep(const float* o, const float* z, int ldz, const float* w, const float* out, int T, int nvh, float eps, const DW& W, cudaStream_t st);
 void silu_mul(const float* g, const float* u, float* h, int n, cudaStream_t st);
+// the same for the rows the matrix `down` reads next: only their fp16 form for the prompt GEMM (h is then not written; returns true)
+bool silu_mul_prep(const float* g, const float* u, float* h, int rows, int K, const DW& down, cudaStream_t st);
 void ffn_combine(float* moe, const float* sh, const float* sg, int T, int n_embd, cudaStream_t st);
 
 // PLE: gate, the gated value, the normalized conv input; then the dilated conv and the residual update
@@ -135,8 +156,15 @@ struct GdnKeep {
     static constexpr int N = 4;
     float* p[N] = {};  // where the state after token t goes
 };
+// the accepted tokens of the last window, which the next kernel applies to the state before its own (n = 0: none): their rows of the
+// convolution's output, beta and g
+struct GdnLazy {
+    const float *c = nullptr, *b = nullptr, *g = nullptr;
+    int n = 0;
+};
+bool gdn_lazy_ok(const DW& ba);
 void gdn_fused(const float* qkv, const float* x, const DW& ba, const float* dt, const float* a, float* state,
                const float* z, int ldz, const float* nw, float* out, int T, int nkh, int nvh, int K, float eps,
-               bool commit, float* beta_out, float* g_out, cudaStream_t st, const GdnKeep* keep = nullptr);
+               bool commit, float* beta_out, float* g_out, cudaStream_t st, const GdnKeep* keep = nullptr, const GdnLazy* lazy = nullptr);
 void gdn_conv_commit(float* state, const float* x, int layers, int stride, int n, int C, cudaStream_t st);
 }

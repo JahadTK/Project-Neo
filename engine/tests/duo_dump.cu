@@ -58,7 +58,7 @@ int main(int argc, char** argv) {
     }
     const int P = argc > 4 ? atoi(argv[4]) : 6000, S = argc > 5 ? atoi(argv[5]) : 48;
     ModelOptions mo;
-    mo.max_ctx = 16384;
+    mo.max_ctx = std::max(16384, (P + 2047) / 1024 * 1024);
     const char* be = getenv("NEO_DUMP_BATCH");  // prompt steps of this size; then only the last one's logits are written
     mo.max_batch = be ? atoi(be) : 1024;
     mo.load_mtp = true;

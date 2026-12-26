@@ -1,5 +1,42 @@
 # Changes
 
+## 1.2.0 (2026-12-26)
+
+**Faster, on every setup**
+
+| tokens per second | 1.1.0 | 1.2.0 | |
+| --- | ---: | ---: | ---: |
+| IQ3_XXS, one card: fresh text | 116.6 | 130.1 | +12% |
+| IQ3_XXS, one card: editing a Python / a Markdown file | 197 / 208 | 253 / 276 | +29% / +33% |
+| Q4_K_XL, two linked cards: reading 39K tokens | 2,240 | 2,432 | +9% |
+| Q4_K_XL, two linked cards: fresh text | 166.6 | 170.3 | +2% |
+| Q4_K_XL, two linked cards: editing a Python / a Markdown file | 350 / 376 | 365 / 392 | +4% |
+
+Both versions were measured one after the other, nothing else running. More figures: [README](README.md#results).
+
+- **Writing on one card.** Steps of several tokens, which drafting makes, now read each weight once for all their tokens, and the experts of a step are grouped. So what drafts well gains most: edits and code. IQ2_S, Swift, the
+  12 GB card and several conversations at once gain in the same way.
+- **Reading** is 9% faster with Q4_K_XL on two linked cards, and 2 to 4% on one card and with IQ3_XXS on two. With one conversation at a time, two linked cards read in steps of 7,168 tokens instead of 6,144 where the whole
+  context fits on them (up to 169K with Q4_K_XL); longer contexts and several at once keep the old steps, and no context got shorter for it.
+
+**What happens when you update**
+
+- Stored conversations of models on one card are read again once, because some sums are added in another order. So are those of two linked cards that serve one conversation at a time. Others are continued. There is nothing to set.
+
+**New**
+
+- **The full test, for people who change Neo's code or port it to another card**: `tests/full_test.py`. One command runs every test there is on two cards, says loudly what failed, and writes a report that can be
+  compared with one from the P100. **It is not the benchmark and not needed to use Neo**: it takes hours. `./neo test` checks an installation in seconds, `./neo bench` measures its speed in minutes.
+
+**Fixed**
+
+- When an update could not be tested because a program was using the card, the web page said that the new version did not pass its test. It now says that the test could not run, and why.
+- Advanced, Conversations: the two times for deleting were hard to tell apart. They have a heading of their own now, "Delete automatically after" and "Delete button: only if unused for", and each says in words what it
+  does as it is set; 0 means never for the one and all for the other.
+- **Two of the longest contexts did not load** (IQ3_XXS and Swift on one 16 GB card): two conversations of 925K with a 16-bit index, and three of 1,017K. The longest are 903K and 991K. With `index_bits auto`,
+  two conversations of more than 903K now take 8 bits by themselves, so a setting of 925K loads.
+- After an update, "Reload the page" was still there when the page had been reloaded.
+
 ## 1.1.0 (2026-12-25)
 
 **New**

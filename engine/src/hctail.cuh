@@ -16,6 +16,7 @@
 #include <cuda_fp16.h>
 
 #include "q8l.cuh"
+#include "util.h"
 
 namespace neo {
 namespace hct {
@@ -89,7 +90,12 @@ __device__ __forceinline__ void x16l1(const float* p, float (&xv)[16]) {
 
 // mode 0: xn already holds the norm; 1: xn = norm(res); 2: post then norm. nr = 260 (inject rows) or 256.
 // RX (two cards, mode 2): out holds this card's half; the first blocks add the other's, which comes by mail while the weights load
-template <int NT, bool RX>
+// W: the activations staged so that neighbouring lanes read neighbouring addresses, and each weight decoded once for up to 4 (B) or all (C)
+// tokens; the same bits
+template <int N> struct HcN {
+    static constexpr int value = N;
+};
+template <int NT, bool RX, bool W>
 __global__ void __launch_bounds__(NTHR, 1)
     k_hc_tail(const uint8_t* __restrict__ Wdi, size_t rbdi, const uint8_t* __restrict__ Wup, size_t rbup,
               float* __restrict__ res, const float* __restrict__ out, const float* __restrict__ inject_in,
@@ -103,7 +109,8 @@ __global__ void __launch_bounds__(NTHR, 1)
     float(*lo)[NLO] = reinterpret_cast<float(*)[NLO]>(su);
     float(*xs)[XC][1024] = reinterpret_cast<float(*)[XC][1024]>(su);
     TS(0);
-    const int lane = threadIdx.x & 31;
+    __shared__ float xqs[W ? NWARP : 1][8 * NT];  // the epilogue's xn values of each warp
+    const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
     const int gw = blockIdx.x * NWARP + (threadIdx.x >> 5);
     const int ng = (nr + 1) / 2;
     const bool hasB = gw < ng * P;
@@ -227,6 +234,37 @@ __global__ void __launch_bounds__(NTHR, 1)
 
     // ---- B: the block's warps need at most two chunk pairs (pB, pB + 1); stage them for up to 4 columns at a time
     const int pb0 = (blockIdx.x * NWARP) / ng;
+    // W: the loops over groups of 4 tokens stay loops. Unrolled, this kernel's code (75 KB at 16 tokens) pushes that of the others out of the
+    // instruction cache, and they start later
+    if (W) {
+        auto group = [&](int t0, auto cn) {
+            constexpr int NC = decltype(cn)::value, NP = sw_np1<NC>();
+#pragma unroll 1
+            for (int idx = threadIdx.x; idx < 2 * NC * 256; idx += NTHR) {
+                const int slot = idx / (NC * 256), rem = idx % (NC * 256), c = rem / 256, q = rem % 256, pp = pb0 + slot;
+                if (pp < P) *(float4*)&xs[slot][c][4 * (q / 128 * 128 + 32 * (q % 4) + q % 128 / 4)] = __ldcg((const float4*)(xn + (size_t)(t0 + c) * KDI + 1024 * pp) + q);
+            }
+            __syncthreads();
+            if (hasB) {
+                const float4(&xf)[XC][256] = *reinterpret_cast<const float4(*)[XC][256]>(&xs[pB - pb0]);
+                float acc[2][NP];
+#pragma unroll
+                for (int r = 0; r < 2; ++r) {
+#pragma unroll
+                    for (int c = 0; c < NP; ++c) acc[r][c] = 0.f;
+#pragma unroll
+                    for (int k = 0; k < 2; ++k) sw_dot<NC, NP>(wb[k][r], xf, 128 * k + lane, 32, acc[r]);
+                    const float v = sw_sum<NP>(acc[r], lane);
+                    const int row = gB * 2 + r, c = lane / (32 / NP);
+                    if (lane % (32 / NP) == 0 && c < NC && row < nr) part[((size_t)pB * NT + t0 + c) * nr + row] = v;
+                }
+            }
+            __syncthreads();
+        };
+#pragma unroll 1
+        for (int t0 = 0; t0 < NT / 4 * 4; t0 += 4) group(t0, HcN<4>{});
+        if constexpr (NT % 4) group(NT / 4 * 4, HcN<NT % 4>{});
+    } else
 #pragma unroll
     for (int t0 = 0; t0 < NT; t0 += 4) {
         constexpr int NC = NT < 4 ? NT : 4;
@@ -278,6 +316,10 @@ __global__ void __launch_bounds__(NTHR, 1)
         const int v = 32 * j + lane, t = min(v / 8, NT - 1), sq = (v % 8) / 2, cq = v % 2;
         xq[j] = __ldcg(xn + (size_t)t * 4 * E + sq * E + i0 + cq);
     }
+    if (W)
+#pragma unroll
+        for (int j = 0; j < NQ; ++j)
+            if (32 * j + lane < 8 * NT) xqs[wid][32 * j + lane] = xq[j];
     TS(3);
     gbar(bar);
     TS(4);
@@ -291,7 +333,7 @@ __global__ void __launch_bounds__(NTHR, 1)
         float v = 0.f;
 #pragma unroll
         for (int p = 0; p < P; ++p) v += pv[p];
-        lo[t][j] = silu_(v * 0.25f);
+        lo[t][W ? (j / 4 % 4 * 16 + j / 16) * 4 + j % 4 : j] = silu_(v * 0.25f);
     }
     if (nr > NLO && blockIdx.x == 0 && threadIdx.x < NT * 4) {
         const int t = threadIdx.x / 4, j = NLO + threadIdx.x % 4;
@@ -302,6 +344,67 @@ __global__ void __launch_bounds__(NTHR, 1)
     __syncthreads();
     TS(5);
     if (!hasC) return;
+    if (W) {  // four tokens at a time, all four rows of this warp at once: an activation is read once and nothing waits in registers
+        const float4(&lf)[NT][64] = *reinterpret_cast<const float4(*)[NT][64]>(su);
+        const int l16 = lane & 15;
+        float d[4];
+        uint32_t q[4][4];
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const Q8Lw& w = wc[r >> 1][r & 1];
+            d[r] = __half2float(__ushort_as_half((unsigned short)w.d));
+            q[r][0] = w.q.x ^ 0x80808080u, q[r][1] = w.q.y ^ 0x80808080u, q[r][2] = w.q.z ^ 0x80808080u, q[r][3] = w.q.w ^ 0x80808080u;
+        }
+        auto group = [&](int t0, auto cn) {
+            constexpr int NC = decltype(cn)::value, NP = sw_np1<NC>();
+            const int tl = l16 / (16 / NP);  // the token of the group whose sums this lane gets
+            const bool head = lane < 16 && lane % (16 / NP) == 0;
+            float a0[4][NC], a1[4][NC];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float f[4][4];
+#pragma unroll
+                for (int r = 0; r < 4; ++r)
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) f[r][k] = __uint_as_float(__byte_perm(q[r][i], 0x4B000000u, 0x7440 + k)) - 8388736.0f;
+#pragma unroll
+                for (int c = 0; c < NC; ++c) {
+                        const float4 v = lf[t0 + c][16 * i + l16];
+#pragma unroll
+                        for (int r = 0; r < 4; ++r) {
+                            a0[r][c] = fmaf(f[r][2], v.z, fmaf(f[r][0], v.x, i ? a0[r][c] : 0.f));
+                            a1[r][c] = fmaf(f[r][3], v.w, fmaf(f[r][1], v.y, i ? a1[r][c] : 0.f));
+                        }
+                    }
+            }
+            float g[4];
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                float a[NP];
+#pragma unroll
+                for (int c = 0; c < NP; ++c) a[c] = c < NC ? 0.f + d[r] * (a0[r][c] + a1[r][c]) : 0.f;
+                g[r] = sw_sum<NP, 8>(a, lane);
+            }
+#pragma unroll
+            for (int cc = 0; cc < 2; ++cc) {
+                const float o0 = __shfl_xor_sync(0xffffffffu, g[2 * cc], 16), o1 = __shfl_xor_sync(0xffffffffu, g[2 * cc + 1], 16);
+                float xs4[4];
+#pragma unroll
+                for (int sq = 0; sq < 4; ++sq) xs4[sq] = xqs[wid][8 * min(t0 + tl, NT - 1) + 2 * sq + cc];
+                if (head && tl < NC) {
+                    const float gs[4] = {g[2 * cc], o0, g[2 * cc + 1], o1};
+                    float acc = xs4[0] * sigm_(gs[0]);
+#pragma unroll
+                    for (int sq = 1; sq < 4; ++sq) acc += xs4[sq] * sigm_(gs[sq]);
+                    mixed[(size_t)(t0 + tl) * E + i0 + cc] = acc * 0.25f;
+                }
+            }
+        };
+#pragma unroll 1
+        for (int t0 = 0; t0 < NT / 4 * 4; t0 += 4) group(t0, HcN<4>{});
+        if constexpr (NT % 4) group(NT / 4 * 4, HcN<NT % 4>{});
+        return;
+    }
 #pragma unroll
     for (int t = 0; t < NT; ++t) {
         float xv[16];
@@ -343,14 +446,16 @@ inline void hc_tail_launch(const uint8_t* Wdi, size_t rbdi, const uint8_t* Wup, 
                            const float* out, const float* inject_in, const float* nw, float* xn, float* part,
                            float* mixed, float* inject_out, int mode, int nr, float eps, unsigned long long* bar, int T,
                            int nsm, cudaStream_t st, const unsigned long long* mail = nullptr, unsigned tag = 0, unsigned* err = nullptr) {
+    static const int won = env_int("NEO_HC_WIN", 2);  // from this many tokens on (0: never)
+    const bool win = won && T >= won;
 #define HCT(n)                                                                                                     \
     case n:                                                                                                        \
-        hct::k_hc_tail<n, false><<<nsm, hct::NTHR, 0, st>>>(Wdi, rbdi, Wup, rbup, res, out, inject_in, nw, xn, part, mixed, \
+        (win ? hct::k_hc_tail<n, false, true> : hct::k_hc_tail<n, false, false>)<<<nsm, hct::NTHR, 0, st>>>(Wdi, rbdi, Wup, rbup, res, out, inject_in, nw, xn, part, mixed, \
                                                      inject_out, mode, nr, eps, bar, nullptr, 0, nullptr);         \
         break;
 #define HCR(n)                                                                                                     \
     case n:                                                                                                        \
-        hct::k_hc_tail<n, true><<<nsm, hct::NTHR, 0, st>>>(Wdi, rbdi, Wup, rbup, res, out, inject_in, nw, xn, part, mixed, \
+        (win ? hct::k_hc_tail<n, true, true> : hct::k_hc_tail<n, true, false>)<<<nsm, hct::NTHR, 0, st>>>(Wdi, rbdi, Wup, rbup, res, out, inject_in, nw, xn, part, mixed, \
                                                            inject_out, mode, nr, eps, bar, mail, tag, err);         \
         break;
     if (mail) {

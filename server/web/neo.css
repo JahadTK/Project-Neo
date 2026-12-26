@@ -116,6 +116,10 @@ select:focus, input:focus { outline: none; border-color: var(--head); }
 .setting { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 8px 0; border-top: 1px solid var(--border); }
 .setting:first-of-type { border-top: 0; }
 .setting .name { display: flex; align-items: center; gap: 6px; }
+.setting .name:has(.says) { flex-wrap: wrap; row-gap: 1px; }
+.setting .says { flex-basis: 100%; }
+h4.sub { margin: 14px 0 2px; font-size: 13px; color: var(--ink); }
+h4.sub + .setting { border-top: 0; }
 .setting.changed { background: linear-gradient(90deg, rgba(196,118,208,.10), transparent 70%); margin: 0 -14px; padding-left: 14px; padding-right: 14px; }
 .tag { font-size: 11px; border: 1px solid var(--orchid); color: var(--orchid); border-radius: 10px; padding: 0 7px; white-space: nowrap; }
 .tag.live { border-color: var(--grey); color: var(--grey); }

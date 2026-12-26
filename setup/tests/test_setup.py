@@ -894,14 +894,14 @@ terminate called after throwing an instance of 'std::runtime_error'
         real, fit.S.smi = fit.S.smi, lambda: ([dict(index=0, free=16266, small=False), dict(index=1, free=free1, small=False)], "")
         free1 = 16266
         try:
-            for slots, ctx, want in (("1", 65536, "16"), ("1", 1048576, "16"), ("2", 478208, "16"), ("2", 947200, "16"),
-                                     ("2", 948224, "8"), ("2", 1048576, "8"), ("3", 289792, "16"), ("3", 563200, "8"), ("4", 369664, "16"), ("4", 685056, "8")):
+            for slots, ctx, want in (("1", 65536, "16"), ("1", 1048576, "16"), ("2", 478208, "16"), ("2", 924672, "16"),
+                                     ("2", 925696, "8"), ("2", 947200, "8"), ("2", 1048576, "8"), ("3", 289792, "16"), ("3", 563200, "8"), ("4", 369664, "16"), ("4", 685056, "8")):
                 got = dict(c, slots=slots, context=str(ctx))
                 conf.validate_model(got)
                 self.assertEqual(fit.resolve(got)[0], want, (slots, ctx))
                 self.assertEqual(fit.resolve(dict(got, index_bits="8")), ("8", "as set"))
             self.assertEqual(fit.resolve(dict(c, index_bits="32")), ("32", "as set"))
-            full = dict(c, gpus="0,1", slots="2", context="947200")
+            full = dict(c, gpus="0,1", slots="2", context="924672")
             free1 = 16230  # a few MiB less: no change
             self.assertEqual(fit.resolve(full)[0], "16")
             free1 = 15900  # another program on one of the cards: one choice for both
@@ -913,6 +913,8 @@ terminate called after throwing an instance of 'std::runtime_error'
         finally:
             fit.S.smi = real
         self.assertRaises(Stop, conf.validate_model, dict(c, slots="4", context="1048576"))
+        self.assertRaises(Stop, conf.validate_model, dict(c, slots="3", context="1041408"))  # offered by 1.0.0 and 1.1.0, refused by the engine
+        conf.validate_model(dict(c, slots="3", context="1014784"))
 
     def test_memory_note(self):
         """Full conversations of every card count together; the note never refuses anything."""
@@ -1361,6 +1363,27 @@ class UpdateFromThePage(unittest.TestCase):
         rc, u, _ = self.run_page(bad)
         self.assertEqual((rc, u["running"], u["ok"], u["message"]), (1, False, False, "It did not pass its test.\nNothing was replaced."))
         self.assertTrue(self.run_page(lambda: 0, back=True)[1]["back"])
+
+    def test_why_it_was_not_tested(self):
+        """A card in use is no failed test, and the page says which program uses it."""
+        import neo_cli
+        from neolib import update
+        kept = {}
+        busy = Stop("Card 0 has 172 MiB free. In use by: python (process 7) holds 16096 MiB.", ["Close that program, then try again.", "Or use another card"])
+        with mock.patch.object(conf, "save_state", kept.__setitem__), mock.patch.object(conf, "drop_state", lambda n: kept.pop(n, None)), \
+                mock.patch.object(proc, "stop", lambda *a, **k: None):
+            with mock.patch.object(proc, "start", side_effect=busy), self.assertRaises(Stop):
+                neo_cli.try_version()
+            self.assertIn("process 7", kept["try"]["why"])
+            says = update.not_tested("1.2.0", "1.1.0", kept["try"]["why"])
+            self.assertIn("could not be tested", str(says))
+            self.assertIn("process 7", str(says))
+            self.assertNotIn("did not pass", str(says))
+            self.assertIn("version 1.1.0 stays", says.todo[0])
+            with mock.patch.object(proc, "start", lambda **k: None), mock.patch.object(proc, "quick_test", lambda: False):
+                self.assertEqual(neo_cli.try_version(), 1)
+            self.assertNotIn("try", kept)  # it started and answered wrongly: that is a failed test
+        self.assertIn("did not pass its test", str(update.not_tested("1.2.0", "1.1.0", None)))
 
     def test_state(self):
         from neolib import update

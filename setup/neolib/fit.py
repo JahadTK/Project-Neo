@@ -4,13 +4,14 @@ from . import conf
 from . import system as S
 
 # the longest context each slot can have on an empty 16 GB P100, by the index's precision and the number of slots: the engine's own
-# plan (it says "up to N tokens" when it refuses more), a little less than its last word. 1M is the model's own limit
+# plan (it says "up to N tokens" when it refuses more). 1M is the model's own limit. The engine's own code takes some of the card, so these must be
+# compared with it before a release: 1.0.0 and 1.1.0 offered 947200 and 1041408, which it no longer loaded
 FULL = 1048576
 BITS = ("32", "16", "8")
 AUTO = ("16", "8")  # what auto takes, in this order: 16 recalls as well as 32 and leaves more of the card for reading prompts in large steps
 MOST = {"32": {1: FULL, 2: 478208, 3: 289792, 4: 191488},
-        "16": {1: FULL, 2: 947200, 3: 562176, 4: 369664},
-        "8": {1: FULL, 2: FULL, 3: 1041408, 4: 685056}}
+        "16": {1: FULL, 2: 924672, 3: 562176, 4: 369664},
+        "8": {1: FULL, 2: FULL, 3: 1014784, 4: 685056}}
 # the same for each model file whose weights take another amount of the card (variant: table); the others take MOST
 MOST_OF = {"iq2s": {"32": {1: FULL, 2: FULL, 3: 776192, 4: 555008}, "16": {n: FULL for n in (1, 2, 3, 4)}, "8": {n: FULL for n in (1, 2, 3, 4)}}}
 

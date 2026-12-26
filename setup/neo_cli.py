@@ -502,9 +502,14 @@ def paths():
 
 
 def try_version():
-    """Used by update: start this version's server, test it, stop it."""
+    """Used by update: start this version's server, test it, stop it. Why it could not even start goes to update (state "try")."""
+    conf.drop_state("try")
     try:
-        proc.start(service=False, load=True)  # with load_at_start = off too: the test needs the model
+        try:
+            proc.start(service=False, load=True)  # with load_at_start = off too: the test needs the model
+        except Stop as e:
+            conf.save_state("try", {"why": "\n".join([str(e), *e.todo[:1]])})
+            raise
         return 0 if proc.quick_test() else 1
     finally:
         proc.stop()

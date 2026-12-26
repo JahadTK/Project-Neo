@@ -48,6 +48,15 @@ struct Scratch {
     const float* xh_src = nullptr;
     int xh_K = 0, xh_rows = 0;
     bool xh_sums = false;
+    bool xh_fresh = false;  // made by the kernel that computed xh_src (hc_mix, silu_mul): the next GEMM on it need not make it again
+    // two cards, a prompt step: the mixed rows' own place in xh (from value `off` on), where they stay for all of a block's matrices.
+    // Rows [a, b) of src are there, K values each
+    struct Mixed {
+        const float* src = nullptr;
+        int K = 0, a = 0, b = 0;
+        size_t off = 0;
+    } mx;
+    bool kq_dense = false;  // gemm(): a K-quant matrix that is no expert goes to k_gemmC
     GTile* dense_tiles = nullptr;
     int* dense_n = nullptr;
     int dense_cap = 0;

@@ -1,0 +1,69 @@
+{
+ "summary": {
+  "cards": 2,
+  "case": "read",
+  "read_per_prompt": 1136.8882035982347,
+  "sum_read": 2273.844449129613,
+  "window_total_s": 162.5552897453308,
+  "all_same_text": true
+ },
+ "rounds": [
+  {
+   "read": [
+    1160.0081012981223,
+    1139.4751803503625
+   ],
+   "prompt_n": [
+    60246,
+    60246
+   ],
+   "window_s": 51.93584418296814,
+   "tokens_in_window": 119425.60541703596,
+   "sum_read": 2299.483281648485,
+   "apart_s": [
+    0.04436779022216797,
+    0.8914968967437744
+   ],
+   "same_text": true,
+   "text": "This is a concatenated dump of unrelated files \u2014 CUDA kernel implementations from the ggml"
+  },
+  {
+   "read": [
+    1143.1454852402028,
+    1126.9285429624174
+   ],
+   "prompt_n": [
+    62853,
+    62853
+   ],
+   "window_s": 54.982502937316895,
+   "tokens_in_window": 124814.35192357737,
+   "sum_read": 2270.0740282026204,
+   "apart_s": [
+    0.07393407821655273,
+    0.7172856330871582
+   ],
+   "same_text": true,
+   "text": "This is a concatenated changelog of Vim patch releases (8.2.0"
+  },
+  {
+   "read": [
+    1130.6502926861385,
+    1122.9869491816235
+   ],
+   "prompt_n": [
+    62924,
+    62924
+   ],
+   "window_s": 55.636942625045776,
+   "tokens_in_window": 125385.48592346309,
+   "sum_read": 2253.637241867762,
+   "apart_s": [
+    0.015985965728759766,
+    0.3957655429840088
+   ],
+   "same_text": true,
+   "text": "This is a concatenated dump of unrelated source files \u2014 CUDA kernels from the ggml"
+  }
+ ]
+}

@@ -112,4 +112,43 @@ __device__ __forceinline__ void rs_stage(float (&w)[G], int lane) {
     }
 }
 
+__device__ __forceinline__ void sw_q8(const uint4& q, float (&f)[16]) {  // 16 quants, as q8l_dot makes them
+    const uint32_t ws[4] = {q.x ^ 0x80808080u, q.y ^ 0x80808080u, q.z ^ 0x80808080u, q.w ^ 0x80808080u};
+#pragma unroll
+    for (int k = 0; k < 16; ++k) f[k] = __uint_as_float(__byte_perm(ws[k / 4], 0x4B000000u, 0x7440 + k % 4)) - 8388736.0f;
+}
+// q8l_dot of one weight word with NT tokens' activations, the weight decoded once: xs[t][at + step i] = values 4 i .. 4 i + 3 of the lane's 16.
+// Neighbouring lanes must read neighbouring addresses (at = lane): 64 bytes apart, as the values lie in memory, takes four times as long
+template <int NT, int NP, class XS>
+__device__ __forceinline__ void sw_dot(const Q8Lw& w, const XS& xs, int at, int step, float (&acc)[NP]) {
+    float f[16];
+    sw_q8(w.q, f);
+    const float d = __half2float(__ushort_as_half((unsigned short)w.d));
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        float a0 = 0.f, a1 = 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float4 v = xs[t][at + step * i];
+            a0 = fmaf(f[4 * i], v.x, a0);
+            a1 = fmaf(f[4 * i + 1], v.y, a1);
+            a0 = fmaf(f[4 * i + 2], v.z, a0);
+            a1 = fmaf(f[4 * i + 3], v.w, a1);
+        }
+        acc[t] += d * (a0 + a1);
+    }
+}
+template <int NT> __host__ __device__ constexpr int sw_np1() { return NT == 1 ? 1 : NT <= 2 ? 2 : NT <= 4 ? 4 : NT <= 8 ? 8 : 16; }
+template <int NT> __host__ __device__ constexpr int sw_np() { return NT <= 2 ? 2 : NT <= 4 ? 4 : NT <= 8 ? 8 : 16; }
+// warp_sum of every token's value; the lanes 32 / NP * t .. get token t's
+template <int NP, int O = 16>  // O: the first exchange (16: over the warp, 8: over each half)
+__device__ __forceinline__ float sw_sum(float (&a)[NP], int lane) {
+    rs_stage<NP / 2, O>(a, lane);
+    float v = a[0];
+#pragma unroll
+    for (int o = O / NP; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+
+
 }  // namespace neo

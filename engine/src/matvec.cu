@@ -3,6 +3,7 @@
 // multiplies them with fp32 activations, accumulating in fp32. llama.cpp's P100 path quantizes the activations to
 // q8_1 first; this keeps them in fp32, which is at least as precise.
 #include "matvec.h"
+#include "gemm.h"
 #include "mem.h"
 #include "scratch.h"
 #include "dequant.cuh"
@@ -398,9 +399,10 @@ void reduce(Scratch& S, int P, int nc, int nr, float* y, int ldy, int r0, int mo
     if (S.mail && !r0 && !mode && nc == S.mail_rows) {
         k_reduce_send<<<grid, 256, 0, st>>>(S.part, P, nc, nr, y, ldy, S.mail, S.mail_tag);
         S.mail = nullptr;
-    } else if (S.front.w && P == 4 && !r0 && !mode && nc == S.front.rows) {
+    } else if (S.front.w && (P == 4 || P == 2) && !r0 && !mode && nc == S.front.rows) {
         const auto& f = S.front;
-        k_reduce_front<4><<<(nr + 255) / 256, 256, 0, st>>>(S.part, nc, nr, y, ldy, f.px, f.state, f.out, f.w, f.C, f.commit);
+        stale2d(y, (size_t)ldy * 4, (size_t)f.C * 4, nc, st);  // the convolution's rows are not written there
+        (P == 4 ? k_reduce_front<4> : k_reduce_front<2>)<<<(nr + 255) / 256, 256, 0, st>>>(S.part, nc, nr, y, ldy, f.px, f.state, f.out, f.w, f.C, f.commit);
         S.front.w = nullptr;
     } else
         k_reduce<<<grid, 256, 0, st>>>(S.part, P, nc, nr, y, ldy, r0, mode);
@@ -777,6 +779,114 @@ __global__ void __launch_bounds__(128, 5) k_q8l_mvn(const uint8_t* __restrict__ 
     rs_group<0, R * NC, R * NC>(acc, lane, out);
 }
 
+static bool q8l_stay() {
+    static const int on = env_int("NEO_Q8S", 1);  // 0: a block for every few rows, as in 1.1
+    return on != 0;
+}
+// k_q8l_mvn with warps that stay: a warp keeps the activations of one 512-value chunk in registers and goes through
+// the rows in turn, R at a time, the next ones asked for before the current ones are used. The same sums: the same bits
+template <int NC, int R, int NW>  // from 3 columns on their activations do not fit in the registers
+__global__ void __launch_bounds__(NW * 32, 1) k_q8l_stay(const uint8_t* __restrict__ W, size_t rb, int K, int r0, int nr, const float* __restrict__ x,
+                                                         float* __restrict__ part, int P) {
+    const int lane = threadIdx.x & 31, gw = blockIdx.x + gridDim.x * (threadIdx.x >> 5), nw = gridDim.x * NW;
+    const int p = gw % P, ng = (nr + R - 1) / R;
+    int g = gw / P;
+    const int step = nw / P;  // the grid is a multiple of P
+    if (g >= ng) return;
+    const uint8_t* const base = W + (size_t)r0 * rb;
+    Q8Lw n[R];
+    auto fetch = [&](int gg) {
+#pragma unroll
+        for (int r = 0; r < R; ++r) q8l_load(base + (size_t)min(gg * R + r, nr - 1) * rb, p, lane, n[r]);
+    };
+    fetch(g);
+    float4 xv[NC][4];
+    const float4* xp = (const float4*)(x + 512 * p + 16 * lane);
+#pragma unroll
+    for (int c = 0; c < NC; ++c)
+#pragma unroll
+        for (int k = 0; k < 4; ++k) xv[c][k] = __ldg(xp + c * (K / 4) + k);
+    while (true) {
+        Q8Lw w[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) w[r] = n[r];
+        const int at = g;
+        g += step;
+        if (g < ng) fetch(g);
+        float acc[R * NC];
+#pragma unroll
+        for (int i = 0; i < R * NC; ++i) acc[i] = 0.f;
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const uint32_t v = (k == 0 ? w[r].q.x : k == 1 ? w[r].q.y : k == 2 ? w[r].q.z : w[r].q.w) ^ 0x80808080u;
+                const float q0 = __uint_as_float(__byte_perm(v, 0x4B000000u, 0x7440)) - 8388736.0f, q1 = __uint_as_float(__byte_perm(v, 0x4B000000u, 0x7441)) - 8388736.0f;
+                const float q2 = __uint_as_float(__byte_perm(v, 0x4B000000u, 0x7442)) - 8388736.0f, q3 = __uint_as_float(__byte_perm(v, 0x4B000000u, 0x7443)) - 8388736.0f;
+#pragma unroll
+                for (int c = 0; c < NC; ++c) {
+                    float& a = acc[r * NC + c];
+                    a = fmaf(q0, xv[c][k].x, a), a = fmaf(q1, xv[c][k].y, a), a = fmaf(q2, xv[c][k].z, a), a = fmaf(q3, xv[c][k].w, a);
+                }
+            }
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const float d = __half2float(__ushort_as_half((unsigned short)w[r].d));
+#pragma unroll
+            for (int c = 0; c < NC; ++c) acc[r * NC + c] *= d;
+        }
+        auto out = [&](int i, float v) {
+            const int row = at * R + i / NC;
+            if (row < nr) part[((size_t)p * NC + i % NC) * nr + row] = v;
+        };
+        rs_group<0, R * NC, R * NC>(acc, lane, out);
+        if (g >= ng) return;
+    }
+}
+
+// k_q8l_mv1 with warps that stay: a warp keeps its CPP chunks of the activations in registers and goes through the rows in turn, R at a time, the
+// next ones asked for before the current ones are used. The same sums: the same bits. part[p nr + row]
+template <int R, int CPP, int NW>
+__global__ void __launch_bounds__(NW * 32, 1) k_q8l_stay1(const uint8_t* __restrict__ W, size_t rb, int r0, int nr, const float* __restrict__ x,
+                                                          float* __restrict__ part, int P) {
+    const int lane = threadIdx.x & 31, gw = blockIdx.x + gridDim.x * (threadIdx.x >> 5), p = gw % P, ng = (nr + R - 1) / R, step = gridDim.x * NW / P;
+    int g = gw / P;
+    if (g >= ng) return;
+    const uint8_t* const base = W + (size_t)r0 * rb;
+    Q8Lw n[CPP][R];
+    auto fetch = [&](int gg) {
+#pragma unroll
+        for (int k = 0; k < CPP; ++k)
+#pragma unroll
+            for (int r = 0; r < R; ++r) q8l_load(base + (size_t)min(gg * R + r, nr - 1) * rb, p * CPP + k, lane, n[k][r]);
+    };
+    fetch(g);
+    float xv[CPP][16];
+#pragma unroll
+    for (int k = 0; k < CPP; ++k) q8l_x(x, p * CPP + k, lane, false, xv[k]);
+    while (true) {
+        Q8Lw w[CPP][R];
+#pragma unroll
+        for (int k = 0; k < CPP; ++k)
+#pragma unroll
+            for (int r = 0; r < R; ++r) w[k][r] = n[k][r];
+        const int at = g;
+        g += step;
+        if (g < ng) fetch(g);
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            float acc = 0.f;
+#pragma unroll
+            for (int k = 0; k < CPP; ++k) acc += q8l_dot(w[k][r], xv[k]);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+            const int row = at * R + r;
+            if (lane == 0 && row < nr) part[(size_t)p * nr + row] = acc;
+        }
+        if (g >= ng) return;
+    }
+}
+
 // rs_group with its stages unrolled by the template (rs_stage, q8l.cuh): groups of 32 in rs_group keep w on the stack
 template <int B, int V, class Fn>  // V a multiple of 16
 __device__ __forceinline__ void rs_groups(const float (&v)[V], int lane, Fn& out) {
@@ -1036,6 +1146,115 @@ __global__ void __launch_bounds__(MVS_WARPS * 32, 2) k_ls_mvs(const uint8_t* __r
     rs_group<0, R * NC, R * NC>(flat, lane, out);
 }
 
+// k_ls_mvs (HP = 2) for K = 2048 and up to 8 columns, with blocks that stay: k_ls_mvs stages the columns again for every 16 rows; here a block
+// stages them once and its warps go through the rows in turn, the next ones asked for before the current ones are used. The same
+// products, partial sums and lanes' sums: the same bits.
+template <int T, int NC, int R, int NW>
+__global__ void __launch_bounds__(NW * 32, 1) k_ls_mvp(const uint8_t* __restrict__ W, size_t rb, int r0, int nr, const half* __restrict__ xh_g,
+                                                                    float* __restrict__ y, int ldy, int mode, const float* __restrict__ xaux) {
+    constexpr bool MN = T == T_Q4L || T == T_Q5L;
+    constexpr int K = 2048;
+    __shared__ uint4 sx[8 * NC][32];
+    __shared__ float ss[MN ? 8 * NC : 1][32], si[NC][8];
+    const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
+    I4Tab tb;
+    if constexpr (T == T_I4L) tb = i4_tab();
+    const int step = NW * gridDim.x * R;
+    int g0 = (wid * gridDim.x + blockIdx.x) * R;
+    LSRow<T> s[R];
+    auto fetch = [&](int g) {
+#pragma unroll
+        for (int r = 0; r < R; ++r) ls_load<T>(W + (size_t)(r0 + min(g + r, nr - 1)) * rb, lane, s[r]);
+    };
+    if (g0 < nr) fetch(g0);
+    for (int k = wid; k < 8 * NC; k += NW) {  // group k / NC of column k % NC
+        const int g = k / NC, cc = k % NC;
+        sx[k][lane] = __ldg((const uint4*)(xh_g + cc * K + g * 256 + lane * 8));
+        if constexpr (MN) ss[k][lane] = __ldg(xaux + NC * 8 + cc * (K / 8) + g * 32 + lane);
+    }
+    if (tid < NC * 8) si[tid / 8][tid % 8] = __ldg(xaux + tid);
+    __syncthreads();
+    const int sbl = lane / 4;
+    while (g0 < nr) {
+        LSRow<T> c[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) c[r] = s[r];
+        const int at = g0;
+        g0 += step;
+        if (g0 < nr) fetch(g0);
+        float dA[R][2], mA[R][2];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            if constexpr (MN) {
+                const uint32_t D = c[r].q[T == T_Q4L ? 8 : 10];
+                const float2 dm = ls_dm(D, lane);
+                dA[r][0] = dm.x * (float)(D & 63);
+                mA[r][0] = dm.y * (float)((D >> 6) & 63);
+                dA[r][1] = dm.x * (float)((D >> 12) & 63);
+                mA[r][1] = dm.y * (float)((D >> 18) & 63);
+            } else if constexpr (T == T_Q6L) {
+                dA[r][0] = __half2float(__ushort_as_half((unsigned short)c[r].x));
+                dA[r][1] = mA[r][0] = mA[r][1] = 0.f;
+            } else {
+                const float d = ls_i4_d(c[r].x, lane);
+                dA[r][0] = d * (float)((int)(c[r].x & 63) - 32);
+                dA[r][1] = d * (float)((int)((c[r].x >> 6) & 63) - 32);
+                mA[r][0] = mA[r][1] = 0.f;
+            }
+        }
+        float flat[R * NC];
+#pragma unroll
+        for (int k = 0; k < R * NC; ++k) flat[k] = 0.f;
+#pragma unroll
+        for (int g8 = 0; g8 < 8; g8 += 2) {
+            half2 q[R][8];
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    uint32_t w0, w1;
+                    ls_g8<T>(c[r], g8 + h, tb, w0, w1);
+                    constexpr float QC = T == T_Q5L ? 16.0f : 8.0f;
+                    half2 qq[4];
+                    hq8(w0, w1, __float2half2_rn(1024.0f + (MN ? QC : ls_off<T>())), qq);
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) q[r][4 * h + k] = qq[k];
+                }
+#pragma unroll
+            for (int cc = 0; cc < NC; ++cc) {
+                const uint4 va = sx[g8 * NC + cc][lane], vb = sx[(g8 + 1) * NC + cc][lane];
+                const half2 xh[8] = {u2h2(va.x), u2h2(va.y), u2h2(va.z), u2h2(va.w), u2h2(vb.x), u2h2(vb.y), u2h2(vb.z), u2h2(vb.w)};
+                const float xi = si[cc][sbl];
+                const float xs16 = MN ? ss[MN ? g8 * NC + cc : 0][lane] + ss[MN ? (g8 + 1) * NC + cc : 0][lane] : 0.f;
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    float& acc = flat[r * NC + cc];
+                    half2 a = __hmul2(q[r][0], xh[0]);
+#pragma unroll
+                    for (int k = 1; k < 8; ++k) a = __hfma2(q[r][k], xh[k], a);
+                    const float sq = __low2float(a) + __high2float(a);
+                    if constexpr (MN) {
+                        constexpr float QC = T == T_Q5L ? 16.0f : 8.0f;
+                        const float d1 = dA[r][g8 / 4], m1 = mA[r][g8 / 4];
+                        acc += (d1 * xi) * sq + (QC * d1 - m1) * xs16;
+                    } else {
+                        const float d = T == T_Q6L ? dA[r][0] * (float)(int8_t)(c[r].q[12] >> (8 * (g8 / 2))) : dA[r][g8 / 4];
+                        acc = fmaf(d * xi, sq, acc);
+                    }
+                }
+            }
+        }
+        auto out = [&](int k, float v) {
+            const int row = at + k / NC;
+            if (row < nr) {
+                float* dst = y + (size_t)(k % NC) * ldy + r0 + row;
+                *dst = mode ? *dst + v : v;
+            }
+        };
+        rs_group<0, R * NC, R * NC>(flat, lane, out);
+    }
+}
+
 #include "lswin.cuh"
 
 // NEO_MVS_9: windows of 9 in one 9-column pass (half2 for all 9, like 10-16); 0: 8 columns + the 9th on the fp32
@@ -1095,14 +1314,24 @@ void launch_ls(const DW& W, int64_t r0, int64_t nr, const float* x, float* y, in
         return;
     } else if (hx && mvs_on) {
         k_x_to_h_ls<<<dim3((unsigned)nsb, (unsigned)nc), 32, 0, st>>>(x, K, nc, S.mv_xhl, S.mv_xauxl);
-        // rows per warp: R x NC accumulators; NEO_MVS_R forces 1, 2 or 4 (4 only up to 8 columns), for tests
         static const int r_env = env_int("NEO_MVS_R", 0);
         static const bool h16 = env_int("NEO_MVS_H16", 1) != 0;  // 16-product fp16 partials (gated: path_kl, needles, temperature 1)
-        const int R = r_env == 1 || r_env == 2 || (r_env == 4 && nc <= 8) ? r_env : mvs_rows(nc, (long)nr);
+        // rows per warp: R x NC accumulators. Only what a default setting uses is compiled, the code lies in the card's memory: 1 for 16 columns, 4 up
+        // to 8, else 2; NEO_MVS_H16=0 always takes 2. NEO_MVS_R (tests) picks 2 or 4 among those. The results do not depend on it
+        int R = r_env == 2 || (r_env == 4 && nc <= 8) ? r_env : mvs_rows(nc, (long)nr);
+        if (!h16) R = 2;
+        else if (nc == 16) R = 1;
+        else if (R == 1) R = 2;
         const unsigned grid = (unsigned)(((nr + MVS_WARPS * R - 1) / (MVS_WARPS * R)) * nch);
-#define C1(n, r) do { if (h16) k_ls_mvs<T, n, r, 2><<<grid, MVS_WARPS * 32, mvs_smem<T, n>(), st>>>(W.d, W.row_bytes, K, (int)r0, (int)nr, S.mv_xhl, y, ldy, mode, S.part, S.mv_xauxl); \
-                 else k_ls_mvs<T, n, r><<<grid, MVS_WARPS * 32, mvs_smem<T, n>(), st>>>(W.d, W.row_bytes, K, (int)r0, (int)nr, S.mv_xhl, y, ldy, mode, S.part, S.mv_xauxl); } while (0)
-#define C(n) case n: if (R == 1) C1(n, 1); else if (R == 2 || n > 8) C1(n, 2); else C1(n, (n <= 8 ? 4 : 2)); break;
+        static const int stay = env_int("NEO_MVP", 1);  // 0: k_ls_mvs, as in 1.1
+        if (stay && h16 && !r_env && nch == 1 && nc <= 8) {  // one block an SM and, up to 4 columns, a row at a time: measured with bench_mvw
+#define P(n) case n: k_ls_mvp<T, n, n <= 4 ? 1 : 2, 16><<<S.hct_nsm ? S.hct_nsm : 56, 16 * 32, 0, st>>>(W.d, W.row_bytes, (int)r0, (int)nr, S.mv_xhl, y, ldy, mode, S.mv_xauxl); break;
+            switch (nc) { P(2) P(3) P(4) P(5) P(6) P(7) P(8) }
+#undef P
+            return;
+        }
+#define C1(n, r, hp) k_ls_mvs<T, n, r, hp><<<grid, MVS_WARPS * 32, mvs_smem<T, n>(), st>>>(W.d, W.row_bytes, K, (int)r0, (int)nr, S.mv_xhl, y, ldy, mode, S.part, S.mv_xauxl)
+#define C(n) case n: if (!h16) C1(n, 2, 1); else if constexpr (n == 16) C1(n, 1, 2); else if (R == 4) C1(n, (n <= 8 ? 4 : 2), 2); else C1(n, 2, 2); break;
         switch (nc) { C(2) C(3) C(4) C(5) C(6) C(7) C(8) C(9) C(10) C(11) C(12) C(13) C(14) C(15) C(16) default: throw std::runtime_error("ls matvec: bad ncols"); }
 #undef C
 #undef C1
@@ -1178,6 +1407,10 @@ void launch_mv(const DW& W, int64_t r0, int64_t nr, const float* x, float* y, in
             const unsigned grid = (unsigned)((units + 3) / 4);
             int* cnt = P > 1 && !p_out ? sk_cnt((nr + R - 1) / R) : nullptr;
 #define Q8C(r, c) k_q8l_mv1<r, c><<<grid, 128, 0, st>>>(W.d, W.row_bytes, rr0, (int)nr, x, yy, mode, S.part, P, cnt)
+            const int sm = S.hct_nsm ? S.hct_nsm : 56;
+            if (q8l_stay() && P > 1 && CPP == 2 && nr >= 1024 && !cnt && !p_out && sm % P == 0)
+                k_q8l_stay1<2, 2, 16><<<sm, 16 * 32, 0, st>>>(W.d, W.row_bytes, (int)r0, (int)nr, x, S.part, P);
+            else
             if (R == 2) { if (CPP == 2) Q8C(2, 2); else Q8C(2, 1); }
             else { if (CPP == 2) Q8C(1, 2); else Q8C(1, 1); }
             if (p_out) *p_out = P;
@@ -1198,6 +1431,13 @@ void launch_mv(const DW& W, int64_t r0, int64_t nr, const float* x, float* y, in
             }
             constexpr int R = 4;  // 8: no faster
             const unsigned grid = (unsigned)(((nr + R - 1) / R * P + 3) / 4);
+            const int sm = S.hct_nsm ? S.hct_nsm : 56;
+            if (q8l_stay() && nc == 2 && sm % P == 0) {
+                k_q8l_stay<2, 2, 16><<<sm, 16 * 32, 0, st>>>(W.d, W.row_bytes, (int)W.K, (int)r0, (int)nr, x, S.part, P);
+                reduce(S, P, nc, (int)nr, y, ldy, (int)r0, mode, st);
+                CK(cudaGetLastError());
+                return;
+            }
 #define C(n, r) case n: k_q8l_mvn<n, r><<<grid, 128, 0, st>>>(W.d, W.row_bytes, (int)W.K, (int)r0, (int)nr, x, S.part, P); break;
             switch (nc) { C(2, 4) C(3, 4) C(4, 4) }
 #undef C

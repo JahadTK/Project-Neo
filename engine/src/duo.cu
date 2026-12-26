@@ -133,7 +133,7 @@ DuoLink::~DuoLink() {
         for (float* p : stage[r]) if (p) cudaFreeHost(p);
         if (tmp[r]) {
             gpu_free(tmp[r]);
-            for (auto& n : board[r]) cudaEventDestroy(n.ready), cudaEventDestroy(n.done), cudaEventDestroy(n.fetched);
+            for (auto& n : board[r]) cudaEventDestroy(n.ready), cudaEventDestroy(n.done), cudaEventDestroy(n.fetched), cudaEventDestroy(n.clear);
             cudaStreamDestroy(lane[r]);
         }
     }
@@ -152,6 +152,7 @@ void lane_open(DuoLink& L, int rank) {
     for (auto& n : L.board[rank]) {
         CK(cudaEventCreateWithFlags(&n.ready, cudaEventDisableTiming));
         CK(cudaEventCreateWithFlags(&n.done, cudaEventDisableTiming));
+        CK(cudaEventCreateWithFlags(&n.clear, cudaEventDisableTiming));
         CK(cudaEventCreateWithFlags(&n.fetched, cudaEventDisableTiming));
     }
     L.tmp[rank] = (float*)gpu_alloc((size_t)2 * L.max_rows * W * 4, "exchange between the cards");
@@ -202,11 +203,23 @@ unsigned duo_start(DuoLink& L, int rank, const float* src, size_t n, float* into
     }
     spin_until(*L.talk, rank, [&] { return he.tag.load(std::memory_order_acquire) == tag; });
     CK(cudaStreamWaitEvent(L.lane[rank], me.ready, 0));
-    CK(cudaStreamWaitEvent(L.lane[rank], he.ready, 0));
+    CK(cudaStreamWaitEvent(L.lane[rank], he.opened == tag ? he.clear : he.ready, 0));
     for (int r = 0; n && r < rows; ++r) CK(cudaMemcpyPeerAsync(he.p + at + r * stride, L.dev[1 - rank], src + r * stride, L.dev[rank], n * 4, L.lane[rank]));
     CK(cudaEventRecord(me.done, L.lane[rank]));
     me.sent.store(tag, std::memory_order_release);
     return tag;
+}
+void duo_open(DuoLink& L, int rank, int n, cudaStream_t st) {
+    static const int on = env_int("NEO_DUO_OPEN", 1);  // 0: a copy waits until both cards' rows are ready
+    if (!on) return;
+    lane_open(L, rank);
+    if (L.direct[rank] < 0) return;
+    for (int i = n + 1; i <= 8; ++i) L.board[rank][(L.sent[rank] + i) % DuoLink::NOTES].opened = 0;  // more than n: not any longer
+    for (int i = 1; i <= n; ++i) {
+        DuoLink::Note& me = L.board[rank][(L.sent[rank] + i) % DuoLink::NOTES];
+        CK(cudaEventRecord(me.clear, st));
+        me.opened = L.sent[rank] + i;  // the other card reads it after me.tag has announced the round
+    }
 }
 void duo_finish(DuoLink& L, int rank, unsigned tag, cudaStream_t st) {
     DuoLink::Note &me = L.board[rank][tag % DuoLink::NOTES], &he = L.board[1 - rank][tag % DuoLink::NOTES];

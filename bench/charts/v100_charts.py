@@ -139,6 +139,7 @@ def balance():
           "notes": [MACHINE + " 24 Dec 2026."]}, "wiki/neo-slots-balance.png")
 
 
+COVER = "Version 1.0.0, 24 Dec 2026, stock clocks, 175 W."
 WHAT = [("fresh", "Fresh text", "12 answers of 300 tokens"), ("edit py", "Code edits", "a .py file repeated"), ("edit md", "Doc edits", "a .md file repeated"),
         ("long, write", "Writing after the long read", "the answer to the 39K prompt")]
 
@@ -216,7 +217,7 @@ def cover():
         d.text((x + 34, 490), ref, font=F(M, 21), fill=nc.INK)
     for k, t in enumerate(("Four builds of the model from 13 to 25 GB, side by side on the cards you choose; the 12 GB P100 works too. Up to 1M tokens of context.",
                            "Fresh text, greedy, prompt reading left out; drafting on, answers checked by the model. OpenAI and Anthropic APIs, tool calls, images, a web page.",
-                           "Version 1.0.0, 24 Dec 2026, stock clocks, 175 W.")):
+                           COVER)):
         d.text((100, 602 + 34 * k), t, font=F(S, 21), fill=nc.GREY)
     nc.link_card(d, W, 716)
     nc.preview(d, W, H)

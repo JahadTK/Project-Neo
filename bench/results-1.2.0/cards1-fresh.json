@@ -1,0 +1,221 @@
+{
+ "summary": {
+  "cards": 1,
+  "case": "fresh",
+  "sampling": "greedy",
+  "decode_per_request": 129.45858784651722,
+  "decode_min": 115.14104293933289,
+  "decode_max": 146.5911935423503,
+  "sum_decode": 129.27492991086908,
+  "window_total_s": 27.723859548568726,
+  "prompt_read": 238.14588917358893,
+  "wall_tokens_per_s": 118.2089578318793,
+  "all_same_text": true
+ },
+ "rounds": [
+  {
+   "per_request": [
+    {
+     "decode": 122.69645383770529,
+     "prompt_read": 365.38150162688726,
+     "prompt_n": 57,
+     "gen": 300,
+     "ttft": 0.17790579795837402
+    }
+   ],
+   "window_s": 2.437610387802124,
+   "tokens_in_window": 299,
+   "sum_decode": 122.66111167568248,
+   "sum_of_rates": 122.69645383770529,
+   "wall_s": 2.616805076599121,
+   "same_text": true
+  },
+  {
+   "per_request": [
+    {
+     "decode": 139.45949453953733,
+     "prompt_read": 256.58611896251904,
+     "prompt_n": 54,
+     "gen": 300,
+     "ttft": 0.22276091575622559
+    }
+   ],
+   "window_s": 2.1448047161102295,
+   "tokens_in_window": 298,
+   "sum_decode": 138.94038826082323,
+   "sum_of_rates": 139.45949453953733,
+   "wall_s": 2.3682892322540283,
+   "same_text": true
+  },
+  {
+   "per_request": [
+    {
+     "decode": 129.96699528641776,
+     "prompt_read": 223.02960263213285,
+     "prompt_n": 48,
+     "gen": 300,
+     "ttft": 0.22726678848266602
+    }
+   ],
+   "window_s": 2.301527738571167,
+   "tokens_in_window": 298,
+   "sum_decode": 129.47921287492463,
+   "sum_of_rates": 129.96699528641776,
+   "wall_s": 2.529404401779175,
+   "same_text": true
+  },
+  {
+   "per_request": [
+    {
+     "decode": 127.78895379400443,
+     "prompt_read": 202.73951262628006,
+     "prompt_n": 42,
+     "gen": 300,
+     "ttft": 0.22042012214660645
+    }
+   ],
+   "window_s": 2.340588092803955,
+   "tokens_in_window": 299,
+   "sum_decode": 127.74567251677628,
+   "sum_of_rates": 127.78895379400443,
+   "wall_s": 2.561835765838623,
+   "same_text": true
+  },
+  {
+   "per_request": [
+    {
+     "decode": 119.10964687003273,
+     "prompt_read": 236.4058686154985,
+     "prompt_n": 53,
+     "gen": 300,
+     "ttft": 0.23667168617248535
+    }
+   ],
+   "window_s": 2.510847568511963,
+   "tokens_in_window": 299,
+   "sum_decode": 119.08329432248266,
+   "sum_of_rates": 119.10964687003273,
+   "wall_s": 2.7483479976654053,
+   "same_text": true
+  },
+  {
+   "per_request": [
+    {
+     "decode": 146.5911935423503,
+     "prompt_read": 252.14566365187324,
+     "prompt_n": 58,
+     "gen": 300,
+     "ttft": 0.24341845512390137
+    }
+   ],
+   "window_s": 2.040222406387329,
+   "tokens_in_window": 299,
+   "sum_decode": 146.55264987969937,
+   "sum_of_rates": 146.5911935423503,
+   "wall_s": 2.284144163131714,
+   "same_text": true
+  },
+  {
+   "per_request": [
+    {
+     "decode": 133.13213915034075,
+     "prompt_read": 210.67448712489713,
+     "prompt_n": 44,
+     "gen": 300,
+     "ttft": 0.221696138381958
+    }
+   ],
+   "window_s": 2.246615171432495,
+   "tokens_in_window": 299,
+   "sum_decode": 133.0891039115304,
+   "sum_of_rates": 133.13213915034075,
+   "wall_s": 2.469012498855591,
+   "same_text": true
+  },
+  {
+   "per_request": [
+    {
+     "decode": 115.14104293933289,
+     "prompt_read": 240.9683668842294,
+     "prompt_n": 56,
+     "gen": 300,
+     "ttft": 0.24770164489746094
+    }
+   ],
+   "window_s": 2.597287893295288,
+   "tokens_in_window": 298,
+   "sum_decode": 114.73506682461561,
+   "sum_of_rates": 115.14104293933289,
+   "wall_s": 2.845618963241577,
+   "same_text": true
+  },
+  {
+   "per_request": [
+    {
+     "decode": 138.44962269320897,
+     "prompt_read": 214.02373560181522,
+     "prompt_n": 45,
+     "gen": 300,
+     "ttft": 0.22357702255249023
+    }
+   ],
+   "window_s": 2.1602251529693604,
+   "tokens_in_window": 298,
+   "sum_decode": 137.94858354944202,
+   "sum_of_rates": 138.44962269320897,
+   "wall_s": 2.3846380710601807,
+   "same_text": true
+  },
+  {
+   "per_request": [
+    {
+     "decode": 119.21676039130496,
+     "prompt_read": 237.50704260798804,
+     "prompt_n": 54,
+     "gen": 300,
+     "ttft": 0.24003958702087402
+    }
+   ],
+   "window_s": 2.508901596069336,
+   "tokens_in_window": 299,
+   "sum_decode": 119.17565857044353,
+   "sum_of_rates": 119.21676039130496,
+   "wall_s": 2.749584436416626,
+   "same_text": true
+  },
+  {
+   "per_request": [
+    {
+     "decode": 133.35211489257904,
+     "prompt_read": 206.8175893785785,
+     "prompt_n": 43,
+     "gen": 300,
+     "ttft": 0.22074198722839355
+    }
+   ],
+   "window_s": 2.242917776107788,
+   "tokens_in_window": 299,
+   "sum_decode": 133.30849805776873,
+   "sum_of_rates": 133.35211489257904,
+   "wall_s": 2.464320182800293,
+   "same_text": true
+  },
+  {
+   "per_request": [
+    {
+     "decode": 136.4291245625685,
+     "prompt_read": 241.84115981410602,
+     "prompt_n": 55,
+     "gen": 300,
+     "ttft": 0.2395169734954834
+    }
+   ],
+   "window_s": 2.1923110485076904,
+   "tokens_in_window": 299,
+   "sum_decode": 136.38575611956605,
+   "sum_of_rates": 136.4291245625685,
+   "wall_s": 2.432543992996216,
+   "same_text": true
+  }
+ ]
+}

@@ -9,3 +9,5 @@ neo-report.txt
 models/
 VISION-NOTES.md
 .ci/
+/full-test*/
+full-test-*.tar.gz

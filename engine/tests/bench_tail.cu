@@ -1,6 +1,6 @@
 // Project Neo microbenchmark (round 7): the decode hc chain as three kernels (k_hc_post_norm + k_q8l_mv1<2,2> +
 // k_q8l_hc_up_mix, copies of the real ones) vs the persistent k_hc_tail (hctail.cuh). Random Q8L weights, 40 sets in
-// rotation (L2-cold like decode). Checks bit-identity (res, xn, mixed, inject) for T = 1..8 against the three kernels
+// rotation (L2-cold like decode). Checks bit-identity (res, xn, mixed, inject) for T = 1..16 against the three kernels
 // (for T > 1 the reference runs the one-column matvec per column) and times both with events.
 // usage: bench_tail [iters]
 #define HCT_TS
@@ -210,7 +210,7 @@ int main(int argc, char** argv) {
     fill_q8l(hdi, (size_t)NR * NM, RBDI, 2e-4f);
     uint8_t* dup = up(hup);
     uint8_t* ddi = up(hdi);
-    const int TM = 8;
+    const int TM = 16;
     auto hres = rnd((size_t)TM * KD, 1.f), hout = rnd((size_t)TM * NE, 1.f), hinj = rnd(TM * 4, 1.f);
     auto hnw = rnd((size_t)4 * NE, 1.f);
     float *res[2], *xn[2], *mixed[2], *inj[2], *part[2];
@@ -240,9 +240,9 @@ int main(int argc, char** argv) {
         hc_tail_launch(ddi + m * MDI, RBDI, dup + m * MUP, RBUP, res[k], out, inj[k], nw, xn[k], part[k], mixed[k],
                        inj[k], 2, NR, eps, bar, T, nsm, st);
     };
-    // correctness: 3 chained steps (inject feeds back), T = 1..8
+    // correctness: 3 chained steps (inject feeds back), T = 1..16
     bool allok = true;
-    for (int T = 1; T <= 8; ++T) {
+    for (int T = 1; T <= TM; ++T) {
         for (int k = 0; k < 2; ++k) {
             CK(cudaMemcpy(res[k], hres.data(), hres.size() * 4, cudaMemcpyHostToDevice));
             CK(cudaMemcpy(inj[k], hinj.data(), hinj.size() * 4, cudaMemcpyHostToDevice));
@@ -271,7 +271,7 @@ int main(int argc, char** argv) {
     cudaEvent_t e0, e1;
     cudaEventCreate(&e0);
     cudaEventCreate(&e1);
-    for (int T : {1, 2, 4, 8}) {
+    for (int T : {1, 2, 3, 4, 5, 6, 8, 12, 16}) {
         float ms[2];
         for (int v = 0; v < 2; ++v) {
             for (int i = 0; i < 200; ++i) v ? fused(T, i % NM, 1) : ref(T, i % NM, 0);

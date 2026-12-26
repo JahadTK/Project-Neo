@@ -23,7 +23,8 @@ void gemm_h2_check(const DW& W, const char* name);
 
 // dense: Y[T][ldy] (+)= W X for X [T][K]
 int gemm_row_cap(const DW& W);
-void gemm(const DW& W, const float* X, float* Y, int T, int ldy, int mode, cudaStream_t st, bool reuse = false);
+void gemm(const DW& W, const float* X, float* Y, int T, int ldy, int mode, cudaStream_t st, bool reuse = false, int like = 0);
+// like: K is split (which decides the order of the sums) as for that many rows, of which these are a part
 bool gemm_h2_takes(const DW& W, int rows);  // the half2 GEMM runs W on this many rows of X in one call
 
 // MoE routing tables for prompt reading: pairs (t*n_used+slot) grouped by expert in (t, slot) order, and the
@@ -31,6 +32,10 @@ bool gemm_h2_takes(const DW& W, int rows);  // the half2 GEMM runs W on this man
 void moe_build_tiles(const int* ids, int T, int n_used, int n_expert, int bt, int* pairs, int* toks, GTile* tiles, int* ntiles,
                      cudaStream_t st);
 int moe_max_tiles(int T, int n_used, int n_expert, int bt = 64);
+// test (NEO_DEBUG_STALE=1): n floats (or halves: bytes) that a kernel leaves out, since nothing should read them there, are filled with
+// numbers that are none. What still reads them then shows at once, whatever the length of the prompt
+void stale(const void* p, size_t bytes, cudaStream_t st);
+void stale2d(const void* p, size_t pitch, size_t width, size_t rows, cudaStream_t st);
 // split tile list: ntiles[0] tiles of up to bt tokens, then ntiles[1] tiles of up to cut tokens from tiles + moe_mix_off;
 // the tiles array needs moe_mix_off(...) + n_expert entries, ntiles two ints
 int moe_mix_off(int T, int n_used, int n_expert, int bt);

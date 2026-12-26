@@ -220,6 +220,9 @@ private:
     void rows_f32(int T);  // the uploaded token rows to x0
     void share_out(float* y, int T);  // two cards: y becomes the sum of both cards' y
     void fill_positions(int pos0, int T, int c = 0);
+    void push_positions(int pos0, int T);
+    void settle();
+    void apply_accepted(int il, const struct GdnLazy& lz);
     void between_layers();
     size_t alloc_buffers(int n_attn, int n_recr, int ctx, int batch, size_t pool, bool dry);
     KVView kv_base(int ai);
