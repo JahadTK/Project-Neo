@@ -697,7 +697,7 @@ class Check:
         tests = [t for t in all_tests if t["part"] in want]
         self.partial = len(tests) < len(all_tests)
         total = sum(self.seconds(t) for t in tests)
-        say(paint(f"{len(tests)} tests, about {human(total * 0.85)} to {human(total * (1.3 if self.ngram == "ram" else 1.6))}", "bold") + f" (cards {a.faster:g}x as fast as a P100; --faster changes that)")
+        say(paint(f"{len(tests)} tests, about {human(total * 0.85)} to {human(total * (1.3 if self.ngram == 'ram' else 1.6))}", "bold") + f" (cards {a.faster:g}x as fast as a P100; --faster changes that)")
         say(f"  n-gram table from {'memory' if self.ngram == 'ram' else 'the drive'}, {self.park} GB for conversations that are set aside")
         for p in want:
             v = [t for t in tests if t["part"] == p]
