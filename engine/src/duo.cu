@@ -134,7 +134,8 @@ DuoLink::~DuoLink() {
         if (tmp[r]) {
             gpu_free(tmp[r]);
             for (auto& n : board[r]) cudaEventDestroy(n.ready), cudaEventDestroy(n.done), cudaEventDestroy(n.fetched), cudaEventDestroy(n.clear);
-            cudaStreamDestroy(lane[r]);
+            for (auto& n : board[r]) for (auto& e : n.part) cudaEventDestroy(e);
+            cudaStreamDestroy(lane[r]), cudaStreamDestroy(pull[r]);
         }
     }
     if (err) cudaFreeHost(err);
@@ -149,11 +150,13 @@ void lane_open(DuoLink& L, int rank) {
     if (L.tmp[rank]) return;
     CK(cudaGetDevice(&L.dev[rank]));
     CK(cudaStreamCreateWithFlags(&L.lane[rank], cudaStreamNonBlocking));
+    CK(cudaStreamCreateWithFlags(&L.pull[rank], cudaStreamNonBlocking));
     for (auto& n : L.board[rank]) {
         CK(cudaEventCreateWithFlags(&n.ready, cudaEventDisableTiming));
         CK(cudaEventCreateWithFlags(&n.done, cudaEventDisableTiming));
         CK(cudaEventCreateWithFlags(&n.clear, cudaEventDisableTiming));
         CK(cudaEventCreateWithFlags(&n.fetched, cudaEventDisableTiming));
+        for (auto& e : n.part) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
     }
     L.tmp[rank] = (float*)gpu_alloc((size_t)2 * L.max_rows * W * 4, "exchange between the cards");
     inbox_open(L, rank);  // before the first exchange: whether the cards reach each other
@@ -178,6 +181,13 @@ float* stage_of(DuoLink& L, int rank, unsigned tag, size_t n) {
     }
     return L.stage[rank][k];
 }
+// the large copies go through system memory here. NEO_DUO_DRIVER=1, for measuring: the driver finds their way, as in 1.0.0
+bool staged(const DuoLink& L, int rank) {
+    static const int driver = env_int("NEO_DUO_DRIVER", 0);
+    return L.direct[rank] < 0 && !driver;
+}
+// where piece k of a copy of n values begins
+size_t part_at(size_t n, int parts, int k) { return k >= parts ? n : std::min(n, (n / parts * k + 1023) / 1024 * 1024); }
 }  // namespace
 float* DuoLink::sum_buffer(int rank) {
     lane_open(*this, rank);
@@ -192,13 +202,38 @@ unsigned duo_start(DuoLink& L, int rank, const float* src, size_t n, float* into
     me.p = into;
     CK(cudaEventRecord(me.ready, st));
     me.tag.store(tag, std::memory_order_release);
-    if (L.direct[rank] < 0) {  // out of this card here, into the other one in duo_finish
+    if (staged(L, rank)) {  // out of this card in its lane, into the other one in that one's `pull`, both beside the computation
         float* p = n ? stage_of(L, rank, tag, n * rows) : nullptr;
         CK(cudaStreamWaitEvent(L.lane[rank], me.ready, 0));
-        for (int r = 0; n && r < rows; ++r) CK(cudaMemcpyAsync(p + r * n, src + r * stride, n * 4, cudaMemcpyDeviceToHost, L.lane[rank]));
         me.stage = p, me.n = n, me.at = at, me.stride = stride, me.rows = rows;
+        // a large copy in pieces: the first one goes on into the other card while the next ones leave this one
+        static const int most = std::min(4, std::max(1, env_int("NEO_DUO_PARTS", 4)));
+        me.parts = rows == 1 && n >= ((size_t)1 << 19) ? most : 1;
+        if (rows == 1)
+            for (int k = 0; k < me.parts; ++k) {
+                const size_t o = part_at(n, me.parts, k), m = part_at(n, me.parts, k + 1) - o;
+                if (m) CK(cudaMemcpyAsync(p + o, src + o, m * 4, cudaMemcpyDeviceToHost, L.lane[rank]));
+                CK(cudaEventRecord(me.part[k], L.lane[rank]));
+            }
+        else {
+            for (int r = 0; n && r < rows; ++r) CK(cudaMemcpyAsync(p + r * n, src + r * stride, n * 4, cudaMemcpyDeviceToHost, L.lane[rank]));
+            CK(cudaEventRecord(me.part[0], L.lane[rank]));
+        }
         CK(cudaEventRecord(me.done, L.lane[rank]));
         me.sent.store(tag, std::memory_order_release);
+        // the other card's rows of this round, as soon as they are in system memory and their place here is free
+        spin_until(*L.talk, rank, [&] { return he.sent.load(std::memory_order_acquire) == tag; });
+        CK(cudaStreamWaitEvent(L.pull[rank], me.opened == tag ? me.clear : me.ready, 0));
+        for (int k = 0; k < he.parts; ++k) {
+            CK(cudaStreamWaitEvent(L.pull[rank], he.part[k], 0));
+            if (he.rows == 1) {
+                const size_t o = part_at(he.n, he.parts, k), m = part_at(he.n, he.parts, k + 1) - o;
+                if (m) CK(cudaMemcpyAsync(into + he.at + o, he.stage + o, m * 4, cudaMemcpyHostToDevice, L.pull[rank]));
+            } else
+                for (int r = 0; he.n && r < he.rows; ++r) CK(cudaMemcpyAsync(into + he.at + r * he.stride, he.stage + r * he.n, he.n * 4, cudaMemcpyHostToDevice, L.pull[rank]));
+        }
+        CK(cudaEventRecord(me.fetched, L.pull[rank]));
+        me.landed.store(tag, std::memory_order_release);
         return tag;
     }
     spin_until(*L.talk, rank, [&] { return he.tag.load(std::memory_order_acquire) == tag; });
@@ -213,7 +248,6 @@ void duo_open(DuoLink& L, int rank, int n, cudaStream_t st) {
     static const int on = env_int("NEO_DUO_OPEN", 1);  // 0: a copy waits until both cards' rows are ready
     if (!on) return;
     lane_open(L, rank);
-    if (L.direct[rank] < 0) return;
     for (int i = n + 1; i <= 8; ++i) L.board[rank][(L.sent[rank] + i) % DuoLink::NOTES].opened = 0;  // more than n: not any longer
     for (int i = 1; i <= n; ++i) {
         DuoLink::Note& me = L.board[rank][(L.sent[rank] + i) % DuoLink::NOTES];
@@ -223,14 +257,12 @@ void duo_open(DuoLink& L, int rank, int n, cudaStream_t st) {
 }
 void duo_finish(DuoLink& L, int rank, unsigned tag, cudaStream_t st) {
     DuoLink::Note &me = L.board[rank][tag % DuoLink::NOTES], &he = L.board[1 - rank][tag % DuoLink::NOTES];
-    spin_until(*L.talk, rank, [&] { return he.sent.load(std::memory_order_acquire) == tag; });
-    CK(cudaStreamWaitEvent(st, he.done, 0));  // the other card's rows are here
-    CK(cudaStreamWaitEvent(st, me.done, 0));  // and this card's source may change
-    if (L.direct[rank] < 0) {
-        for (int r = 0; he.n && r < he.rows; ++r) CK(cudaMemcpyAsync(me.p + he.at + r * he.stride, he.stage + r * he.n, he.n * 4, cudaMemcpyHostToDevice, st));
-        CK(cudaEventRecord(me.fetched, st));
-        me.landed.store(tag, std::memory_order_release);
+    if (staged(L, rank)) CK(cudaStreamWaitEvent(st, me.fetched, 0));  // the other card's rows are here
+    else {
+        spin_until(*L.talk, rank, [&] { return he.sent.load(std::memory_order_acquire) == tag; });
+        CK(cudaStreamWaitEvent(st, he.done, 0));
     }
+    CK(cudaStreamWaitEvent(st, me.done, 0));  // and this card's source may change
 }
 void duo_add(float* y, const float* b, int rows, cudaStream_t st) {
     if (!rows) return;

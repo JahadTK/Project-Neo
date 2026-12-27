@@ -1,5 +1,16 @@
 # Changes
 
+## 1.2.1 (2026-12-26)
+
+**Fixed**
+
+- **Two linked cards that exchange everything through system memory read prompts more slowly than with 1.0.0** ([issue 1](https://github.com/JahadTK/Project-Neo/issues/1)). That is the way where the cards cannot write into each other's memory,
+  most often because the IOMMU is on. Since 1.1.0 the receiving card waited for a part of each copy instead of computing meanwhile. Reading is 12% faster there now: 2,482 instead of 2,215 tokens per second with Q4_K_XL on two cards
+  in x16 slots, as fast as direct copies. In slower slots the gain can differ.
+- `tests/full_test.py` did not start with Python 3.9 to 3.11.
+
+Nothing changes for one card, or for two that reach each other directly, and nothing in what is computed: stored conversations are continued.
+
 ## 1.2.0 (2026-12-26)
 
 **Faster, on every setup**

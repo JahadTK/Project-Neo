@@ -200,6 +200,7 @@ it fails, the installed version stays and is started again. Models and settings 
 back to the version before. Project Neo never looks for updates by itself; "Check for updates" on the web page's Advanced tab
 asks GitHub when you click it, shows the release notes, and can install the newer version ("Update") or go back to the one before.
 
+- **To 1.2.1:** nothing to do. Conversations stored by 1.2.0 are continued.
 - **To 1.2.0:** nothing to do. Stored conversations of models on one card, and of two linked cards that serve one at a time, are read again once.
 - **To 1.1.0:** nothing to do. Conversations stored by 1.0.0 are continued.
 - **To 1.0.0:** settings are carried over; the model you had keeps its cards, and its `alias` if you had set one. Without one, apps now see the model under a name of its

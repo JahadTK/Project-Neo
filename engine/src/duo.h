@@ -90,13 +90,16 @@ struct DuoLink {
         size_t n = 0, at = 0, stride = 0;
         int rows = 0;
         std::atomic<unsigned> landed{0};
-        cudaEvent_t fetched = nullptr;     // in this card's stream: it has fetched the other's
+        cudaEvent_t part[4] = {};          // in this card's lane: that piece of the copy is in `stage`
+        int parts = 0;                     // pieces of n / parts values, rounded up to 1,024 (rows = 1), or 1: all of it at once
+        cudaEvent_t fetched = nullptr;     // in this card's `pull`: it has fetched the other's
     };
     static constexpr int STAGES = 8;       // more than the copies under way at once: a mixer's 4 pieces and the routing's 2
     float* stage[2][STAGES] = {};
     size_t stage_n[2][STAGES] = {};        // floats
     Note board[2][NOTES];
     cudaStream_t lane[2] = {};             // [rank]: the copies' own stream
+    cudaStream_t pull[2] = {};             // [rank]: through system memory: the copies from there into this card
     unsigned sent[2] = {0, 0}, sums[2] = {0, 0};
     float* tmp[2] = {};                    // [rank]: on that card: [2 sets][max rows * 2048]
     float* sum_buffer(int rank);           // the set for the next sum
