@@ -70,6 +70,7 @@ struct SeqState {
     // positions of its first member, which may lie before the current window (llama.cpp keeps them per cache cell)
     int *h_pos_all = nullptr, *d_pos_all = nullptr;
     std::list<std::vector<uint8_t>> draft8;  // the draft layer's matrices that were converted (draft8.h), until they are on the card
+    bool mtp_skip_idx = false;
     int mtp_made = -1, mtp_made_tok = -1;  // the first draft of a chain has made the draft layer's K/V row of this position, from this token and the trunk's own residual: a catch-up need not repeat it
     float* mtp_pending = nullptr;  // trunk residual of the last committed position (MTP input of the next token)
     bool shared_step = false;  // its last call was a step shared with others (forward_segs)
@@ -3253,17 +3254,19 @@ void Model::attn_layer(const Layer& L, int T, int pos0, bool sparse, bool graph,
     const bool one = !graph && !I.half && !kv_only && (!last_only || T == 1) && (!sparse || pick_fits(T, pos0)) && kv.lo == 0 && opt.link && I.mail_on && att_one_fits(T, pos0, kv, hp.n_head, hp.n_kv, hp.n_rot, L.wo, L.idx_k);
     if (one) pre = own_pre(0, T, dpos, pk);
     if (pre.rope && sparse) picks(pre, 0, T, dpos, pk, true);
-    if (!pre.rope && (graph || I.half || !att_pre(I.qf, I.kk, I.vv, L.q_norm, L.k_norm, I.qatt, kv, dpos, T, hp.n_head, hp.n_kv, hp.eps, hp.rope_base, hp.n_rot, I.max_T, hp.rope_sections, L.idx_k, I.mixed,
+    if (!pre.rope && (I.mtp_skip_idx || graph || I.half || !att_pre(I.qf, I.kk, I.vv, L.q_norm, L.k_norm, I.qatt, kv, dpos, T, hp.n_head, hp.n_kv, hp.eps, hp.rope_base, hp.n_rot, I.max_T, hp.rope_sections, L.idx_k, I.mixed,
                                     I.ring + (size_t)ai * IDX_RING * ID, pk, I.kst, L.idx_k_norm, I.d_pos_all, opt.max_ctx, st))) {
     qsa_prep(I.qf, I.kk, I.vv, L.q_norm, L.k_norm, kv_only && by8 && T >= 17 && kv.int8 ? nullptr : I.qatt, kv, dpos, T, hp.n_head, hp.n_kv, hp.eps, hp.rope_base,
              hp.n_rot, I.max_T, hp.rope_sections, st);
     MARK("a_prep");
     MARKF("f_a_prep");
+    if (!(I.mtp_skip_idx && !sparse)) {
     mm(L.idx_k, I.mixed, I.kraw, T, ID, st);
     MARKF("f_idx_k");
     idx_pool(I.kraw, I.ring + (size_t)ai * IDX_RING * ID, pk, I.kst, L.idx_k_norm, dpos, T, hp.eps, hp.rope_base, hp.n_rot,
              I.max_T, I.d_pos_all, opt.max_ctx, hp.rope_sections, st);
     MARK("a_idxpool");
+    }
     }
     if (kv_only) return;
     static const int sel_split = env_int("NEO_DUO_SEL", 1);
@@ -4062,7 +4065,8 @@ void Model::mtp_catchup(const int* toks, int n, int pos0) {
     const float* h = I.shared_step ? I.h_keep + (size_t)I.col0 * HC : I.h_all;
     const int cut = I.shared_step ? 0 : I.res_cut;
     static const int skip_on = env_int("NEO_MTP_SKIP", 1);
-    const bool skip = skip_on && !cut && n <= 16 && I.mtp_made == pos0 && I.mtp_made_tok == toks[0] && mtp_fast_ok(4);
+    const bool skip = skip_on && !cut && n <= 16 && I.mtp_made == pos0 && I.mtp_made_tok == toks[0] &&
+                      (mtp_fast_ok(4) || (opt.slots == 1 && !opt.link && env_int("NEO_MTP_KV", 1)));
     I.mtp_made = -1;
     static const int msplit = env_int("NEO_DUO_MTP", 1), kv_env = env_int("NEO_MTP_KV", 1);
     I.mtp_split = cut && msplit && kv_env && n == I.res_T;
@@ -4132,7 +4136,12 @@ void Model::mtp_draft(int tok, int pos, int step, const DraftDraw& dd) {
     mtp_flush();
     CK(cudaMemcpyAsync(I.mtp_hin, step == 0 ? I.mtp_pending : I.mtp_hout, (size_t)HC * 4, cudaMemcpyDeviceToDevice,
                        I.st));
-    mtp_forward(&tok, 1, pos, I.mtp_hin, (float*)1, false, step == 0);  // non-null: compute logits (not copied, see mtp_body)
+    // Skip speculative keys only if every possible later draft stays dense. Catch-up rewrites accepted rows.
+    I.mtp_skip_idx = step > 0 && !opt.link && !I.use_graphs &&
+                     (pos + 16) / hp.kpool <= hp.idx_topk / hp.kpool;
+    mtp_forward(&tok, 1, pos, I.mtp_hin, (float*)1, false, step == 0);
+    I.mtp_skip_idx = false;
+    if (step == 0 && opt.slots == 1 && !opt.link) I.mtp_made = pos, I.mtp_made_tok = tok;
     }
     static const char* dump = getenv("NEO_DUMP_DRAFT");  // test: append the draft logits of every draft step
     if (dump) {

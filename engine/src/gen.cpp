@@ -1188,6 +1188,17 @@ void Generator::draft_chain(std::vector<int>& d) {
     double cum = 1;
     int prev = last_;
     for (int k = 0; k < opt_.mtp_max; ++k) {
+        // Upper bound on the existing post-draft test: acceptance cannot exceed one.
+        // Forced drafts retain their diagnostic behavior.
+        if (k > 0 && !env_int("NEO_DRAFT_ALWAYS", 0)) {
+            double ahead = 0, v = 0, q = cum;
+            for (int i = k + 1; i < opt_.mtp_max; ++i) {
+                q *= .88;
+                v += q * worth - MTP_MS;
+                ahead = std::max(ahead, v - (cost_[i + 2] - cost_[k + 2]));
+            }
+            if (cum * worth + ahead < cost_[k + 2] - cost_[k + 1]) break;
+        }
         m_.mtp_draft(prev, pos + k, k, draft_draw(pos + 1 + k));
         int t;
         float p;

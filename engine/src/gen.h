@@ -22,7 +22,7 @@ class CardGate;          // gate.h
 
 struct GenOptions {
     bool mtp = true;          // draft with the MTP block
-    int mtp_max = 7;          // MTP chain length; 7 at most: the launches of a step take 8 tokens
+    int mtp_max = 13;         // at most 14 verify columns, within the 16-column fallback and 32-row index ring
     float mtp_gate = 0.7f;    // continue the chain while the draft's top probability is at least this
     bool lookup = true;       // draft by matching the recent tokens against the sequence so far
     int lookup_max = 15;      // longest lookup draft
