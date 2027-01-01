@@ -1252,33 +1252,35 @@ __global__ void __launch_bounds__(MVS_WARPS * 32, 2) k_ls_mvs(const uint8_t* __r
     rs_group<0, R * NC, R * NC>(flat, lane, out);
 }
 
-// k_ls_mvs (HP = 2) for K = 2048 and up to 8 columns, with blocks that stay: k_ls_mvs stages the columns again for every 16 rows; here a block
+// k_ls_mvs (HP = 2) for K = 2048*NCH and up to 8 columns, with blocks that stay: k_ls_mvs stages the columns again for every 16 rows; here a block
 // stages them once and its warps go through the rows in turn, the next ones asked for before the current ones are used. The same
-// products, partial sums and lanes' sums: the same bits.
-template <int T, int NC, int R, int NW>
-__global__ void __launch_bounds__(NW * 32, 1) k_ls_mvp(const uint8_t* __restrict__ W, size_t rb, int r0, int nr, const half* __restrict__ xh_g,
-                                                                    float* __restrict__ y, int ldy, int mode, const float* __restrict__ xaux) {
+// products, partial sums and lanes' sums: the same bits. NCH=2 handles a 2048-value chunk per block (K=4096) and writes partial sums.
+template <int T, int NC, int R, int NW, int MINB, int NCH = 1>
+__global__ void __launch_bounds__(NW * 32, MINB) k_ls_mvp(const uint8_t* __restrict__ W, size_t rb, int r0, int nr, const half* __restrict__ xh_g,
+                                                                    float* __restrict__ y, int ldy, int mode, const float* __restrict__ xaux,
+                                                                    float* __restrict__ part) {
     constexpr bool MN = T == T_Q4L || T == T_Q5L;
-    constexpr int K = 2048;
+    constexpr int K = 2048 * NCH, NSB = 8 * NCH;
     __shared__ uint4 sx[8 * NC][32];
     __shared__ float ss[MN ? 8 * NC : 1][32], si[NC][8];
     const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
     I4Tab tb;
     if constexpr (T == T_I4L) tb = i4_tab();
-    const int step = NW * gridDim.x * R;
-    int g0 = (wid * gridDim.x + blockIdx.x) * R;
+    const int nb = gridDim.x / NCH, ck = blockIdx.x % NCH, bid = blockIdx.x / NCH;
+    const int step = NW * nb * R;
+    int g0 = (wid * nb + bid) * R;
     LSRow<T> s[R];
     auto fetch = [&](int g) {
 #pragma unroll
-        for (int r = 0; r < R; ++r) ls_load<T>(W + (size_t)(r0 + min(g + r, nr - 1)) * rb, lane, s[r]);
+        for (int r = 0; r < R; ++r) ls_load<T>(W + (size_t)ck * ls_chunk_bytes<T>() + (size_t)(r0 + min(g + r, nr - 1)) * rb, lane, s[r]);
     };
     if (g0 < nr) fetch(g0);
     for (int k = wid; k < 8 * NC; k += NW) {  // group k / NC of column k % NC
         const int g = k / NC, cc = k % NC;
-        sx[k][lane] = __ldg((const uint4*)(xh_g + cc * K + g * 256 + lane * 8));
-        if constexpr (MN) ss[k][lane] = __ldg(xaux + NC * 8 + cc * (K / 8) + g * 32 + lane);
+        sx[k][lane] = __ldg((const uint4*)(xh_g + (size_t)cc * K + ck * 2048 + g * 256 + lane * 8));
+        if constexpr (MN) ss[k][lane] = __ldg(xaux + NC * NSB + (size_t)cc * (K / 8) + ck * 256 + g * 32 + lane);
     }
-    if (tid < NC * 8) si[tid / 8][tid % 8] = __ldg(xaux + tid);
+    if (tid < NC * 8) si[tid / 8][tid % 8] = __ldg(xaux + (tid / 8) * NSB + ck * 8 + tid % 8);
     __syncthreads();
     const int sbl = lane / 4;
     while (g0 < nr) {
@@ -1353,8 +1355,13 @@ __global__ void __launch_bounds__(NW * 32, 1) k_ls_mvp(const uint8_t* __restrict
         auto out = [&](int k, float v) {
             const int row = at + k / NC;
             if (row < nr) {
-                float* dst = y + (size_t)(k % NC) * ldy + r0 + row;
-                *dst = mode ? *dst + v : v;
+                const int cc = k % NC;
+                if constexpr (NCH == 1) {
+                    float* dst = y + (size_t)cc * ldy + r0 + row;
+                    *dst = mode ? *dst + v : v;
+                } else {
+                    part[((size_t)ck * NC + cc) * nr + row] = v;
+                }
             }
         };
         rs_group<0, R * NC, R * NC>(flat, lane, out);
@@ -1430,10 +1437,33 @@ void launch_ls(const DW& W, int64_t r0, int64_t nr, const float* x, float* y, in
         else if (R == 1) R = 2;
         const unsigned grid = (unsigned)(((nr + MVS_WARPS * R - 1) / (MVS_WARPS * R)) * nch);
         static const int stay = env_int("NEO_MVP", 1);  // 0: k_ls_mvs, as in 1.1
-        if (stay && h16 && !r_env && nch == 1 && nc <= 8) {  // one block an SM and, up to 4 columns, a row at a time: measured with bench_mvw
-#define P(n) case n: k_ls_mvp<T, n, n <= 4 ? 1 : 2, 16><<<S.hct_nsm ? S.hct_nsm : 56, 16 * 32, 0, st>>>(W.d, W.row_bytes, (int)r0, (int)nr, S.mv_xhl, y, ldy, mode, S.mv_xauxl); break;
-            switch (nc) { P(2) P(3) P(4) P(5) P(6) P(7) P(8) }
+        if (stay && h16 && !r_env && nch == 1 && nc <= 8) {  // one block an SM: measured with bench_mvw
+            const int sm = S.hct_nsm ? S.hct_nsm : 56;
+            if (nc <= 4) {
+#define P(n) case n: k_ls_mvp<T, n, 1, 16, 1, 1><<<sm, 16 * 32, 0, st>>>(W.d, W.row_bytes, (int)r0, (int)nr, S.mv_xhl, y, ldy, mode, S.mv_xauxl, nullptr); break;
+                switch (nc) { P(2) P(3) P(4) }
 #undef P
+            } else {
+#define P(n) case n: k_ls_mvp<T, n, 2, 16, 1, 1><<<sm, 16 * 32, 0, st>>>(W.d, W.row_bytes, (int)r0, (int)nr, S.mv_xhl, y, ldy, mode, S.mv_xauxl, nullptr); break;
+                switch (nc) { P(5) P(6) P(7) P(8) }
+#undef P
+            }
+            return;
+        }
+        // K=4096: one 2048-value chunk per block, one block an SM; chunk sums go through S.part and k_reduce in chunk order
+        if (stay && h16 && !r_env && nch == 2 && nc <= 8) {
+            const int sm = S.hct_nsm ? S.hct_nsm : 56;
+            const unsigned grid = (unsigned)(sm < 2 ? 2 : (sm & ~1));
+            if (nc <= 4) {
+#define P(n) case n: k_ls_mvp<T, n, 1, 16, 1, 2><<<grid, 16 * 32, 0, st>>>(W.d, W.row_bytes, (int)r0, (int)nr, S.mv_xhl, y, ldy, mode, S.mv_xauxl, S.part); break;
+                switch (nc) { P(2) P(3) P(4) }
+#undef P
+            } else {
+#define P(n) case n: k_ls_mvp<T, n, 2, 16, 1, 2><<<grid, 16 * 32, 0, st>>>(W.d, W.row_bytes, (int)r0, (int)nr, S.mv_xhl, y, ldy, mode, S.mv_xauxl, S.part); break;
+                switch (nc) { P(5) P(6) P(7) P(8) }
+#undef P
+            }
+            reduce(S, nch, nc, (int)nr, y, ldy, (int)r0, mode, st);
             return;
         }
 #define C1(n, r, hp) k_ls_mvs<T, n, r, hp><<<grid, MVS_WARPS * 32, mvs_smem<T, n>(), st>>>(W.d, W.row_bytes, K, (int)r0, (int)nr, S.mv_xhl, y, ldy, mode, S.part, S.mv_xauxl)

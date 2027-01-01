@@ -1269,6 +1269,179 @@ __global__ void __launch_bounds__(512, 1) k_gdn_out(const float* __restrict__ qk
     else go_matrix_all<NT>(W, rb, ow, pw, tag, err, hold, clk0);
 }
 
+// Split-column k_gdn_fused4 with the exact per-column state-sum grouping: NP=4 row parts of 32 rows and CW=16
+// state columns per 64-thread block (8 blocks per value head -> 256 blocks across all 56 SMs instead of 32 blocks).
+// Gates use k_gdn_bg4 with k_gdn_fused4's exact 512-thread grouping; raw outputs use k_gdn_norm4 with the exact
+// four-warp square-sum grouping and order. Every float operation per column is in the same order: bit-identical.
+template <class TW>
+__global__ void __launch_bounds__(512) k_gdn_bg4(const float* __restrict__ x, const TW* __restrict__ wba,
+                                                const float* __restrict__ dt, const float* __restrict__ ssm_a,
+                                                float* __restrict__ beta_out, float* __restrict__ g_out, int T, int nkh,
+                                                int nvh, int K) {
+    const int h = blockIdx.x, t = blockIdx.y;
+    const int tid = threadIdx.x, lane = tid & 31, wi = tid >> 5;
+    const float* xt = x + (size_t)t * K;
+    float pb = 0.f, pa = 0.f;
+    for (int k = tid * 2; k < K; k += 1024) {
+        const float2 xv = *(const float2*)(xt + k);
+        float2 b, a;
+        if (sizeof(TW) == 4) {
+            b = *(const float2*)(wba + (size_t)h * K + k);
+            a = *(const float2*)(wba + (size_t)(nvh + h) * K + k);
+        } else {
+            const uint32_t wb = *(const uint32_t*)(wba + (size_t)h * K + k);
+            const uint32_t wa = *(const uint32_t*)(wba + (size_t)(nvh + h) * K + k);
+            b = make_float2(__uint_as_float(wb << 16), __uint_as_float(wb & 0xffff0000u));
+            a = make_float2(__uint_as_float(wa << 16), __uint_as_float(wa & 0xffff0000u));
+        }
+        pb = fmaf(b.x, xv.x, pb);
+        pb = fmaf(b.y, xv.y, pb);
+        pa = fmaf(a.x, xv.x, pa);
+        pa = fmaf(a.y, xv.y, pa);
+    }
+    pb = warp_sum(pb);
+    pa = warp_sum(pa);
+    __shared__ float red[2][16];
+    if (lane == 0) red[0][wi] = pb, red[1][wi] = pa;
+    __syncthreads();
+    if (tid == 0) {
+        float b = 0.f, a = 0.f;
+        for (int w = 0; w < 16; ++w) b += red[0][w], a += red[1][w];
+        beta_out[(size_t)t * nvh + h] = sigm(b);
+        g_out[(size_t)t * nvh + h] = softplus(a + dt[h]) * ssm_a[h];
+    }
+}
+
+template <class TW, bool KEEP>
+__global__ void __launch_bounds__(64) k_gdn_fused4x(const float* __restrict__ qkv, const float* __restrict__ x,
+                                                     const TW* __restrict__ wba, const float* __restrict__ dt,
+                                                     const float* __restrict__ ssm_a, float* __restrict__ state,
+                                                     const float* __restrict__ z, int ldz, const float* __restrict__ nw,
+                                                     float* __restrict__ out, int T, int nkh, int nvh, int K, float eps,
+                                                     int commit, float* __restrict__ beta_out,
+                                                     float* __restrict__ g_out, GdnKeep keep, GdnLazy lazy) {
+    constexpr int NP = 4, CW = 16, RP = SD / NP;
+    const int h = blockIdx.y, cb = blockIdx.x;
+    const int tid = threadIdx.x, lane = tid & 31, wi = tid >> 5;
+    const int jl = tid % CW, pp = tid / CW, j = cb * CW + jl;
+    const int kh = h % nkh;
+    const int C = 2 * nkh * SD + nvh * SD;
+    float* S = state + (size_t)h * SD * SD + (size_t)pp * RP * SD;
+    float s[RP];
+#pragma unroll
+    for (int i = 0; i < RP; ++i) s[i] = S[i * SD + j];
+    __shared__ float kq[2][SD];
+    __shared__ float part[2][NP][CW];
+    const float scale = 1.0f / sqrtf((float)SD);
+    for (int t = 0; t < lazy.n; ++t) {
+        const float* row = lazy.c + (size_t)t * C;
+        if (wi == 0) {
+            const float* src = row + nkh * SD + kh * SD;
+            float v[4], ss = 0.f;
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                v[r] = src[lane + 32 * r];
+                ss += v[r] * v[r];
+            }
+            ss = warp_sum(ss);
+            const float sc = rsqrtf(ss / SD + eps / SD);
+#pragma unroll
+            for (int r = 0; r < 4; ++r) kq[0][lane + 32 * r] = (v[r] * sc) * (1.0f / sqrtf((float)SD));
+        }
+        const float vj = row[2 * nkh * SD + h * SD + j];
+        const float beta = lazy.b[(size_t)t * nvh + h], eg = expf(lazy.g[(size_t)t * nvh + h]);
+        __syncthreads();
+        float sum = 0.f;
+#pragma unroll
+        for (int i = 0; i < RP; ++i) {
+            s[i] *= eg;
+            sum += s[i] * kq[0][pp * RP + i];
+        }
+        part[0][pp][jl] = sum;
+        __syncthreads();
+        sum = part[0][0][jl];
+#pragma unroll
+        for (int p = 1; p < NP; ++p) sum += part[0][p][jl];
+        const float delta = (vj - sum) * beta;
+#pragma unroll
+        for (int i = 0; i < RP; ++i) s[i] += kq[0][pp * RP + i] * delta;
+        __syncthreads();
+    }
+    if (lazy.n && !commit)
+#pragma unroll
+        for (int i = 0; i < RP; ++i) S[i * SD + j] = s[i];
+    (void)wba; (void)dt; (void)ssm_a; (void)x; (void)K;
+    for (int t = 0; t < T; ++t) {
+        const float beta = beta_out[(size_t)t * nvh + h], eg = expf(g_out[(size_t)t * nvh + h]);
+        const float* row = qkv + (size_t)t * C;
+        if (wi < 2) {
+            const float* src = row + (wi == 0 ? nkh * SD : 0) + kh * SD;
+            float v[4], ss = 0.f;
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                v[r] = src[lane + 32 * r];
+                ss += v[r] * v[r];
+            }
+            ss = warp_sum(ss);
+            const float sc = rsqrtf(ss / SD + eps / SD);
+#pragma unroll
+            for (int r = 0; r < 4; ++r) kq[wi][lane + 32 * r] = (v[r] * sc) * (1.0f / sqrtf((float)SD));
+        }
+        __syncthreads();
+        const float vj = row[2 * nkh * SD + h * SD + j];
+        float sum = 0.f;
+#pragma unroll
+        for (int i = 0; i < RP; ++i) {
+            s[i] = __fmul_rn(s[i], eg);
+            sum += s[i] * kq[0][pp * RP + i];
+        }
+        part[0][pp][jl] = sum;
+        __syncthreads();
+        sum = part[0][0][jl];
+#pragma unroll
+        for (int p = 1; p < NP; ++p) sum += part[0][p][jl];
+        const float delta = (vj - sum) * beta;
+        float o = 0.f;
+#pragma unroll
+        for (int i = 0; i < RP; ++i) {
+            s[i] = __fmaf_rn(kq[0][pp * RP + i], delta, s[i]);
+            o += s[i] * kq[1][pp * RP + i];
+        }
+        part[1][pp][jl] = o;
+        __syncthreads();
+        o = part[1][0][jl];
+#pragma unroll
+        for (int p = 1; p < NP; ++p) o += part[1][p][jl];
+        o *= scale;
+        if (pp == 0) out[((size_t)t * nvh + h) * SD + j] = o;
+        if (KEEP) {
+            float* const D = (t == 0 ? keep.p[0] : t == 1 ? keep.p[1] : t == 2 ? keep.p[2] : keep.p[3]) + (h * SD + pp * RP) * SD + j;
+#pragma unroll
+            for (int i = 0; i < RP; ++i) D[i * SD] = s[i];
+        }
+    }
+    if (commit)
+#pragma unroll
+        for (int i = 0; i < RP; ++i) S[i * SD + j] = s[i];
+}
+
+// gated RMS norm of k_gdn_fused4x's raw outputs, with k_gdn_fused4's four-warp grouping and sum order
+__global__ void __launch_bounds__(128) k_gdn_norm4(const float* __restrict__ z, int ldz, const float* __restrict__ nw,
+                                                   float* __restrict__ out, int nvh, float eps) {
+    const int h = blockIdx.x, t = blockIdx.y, j = threadIdx.x;
+    const int lane = j & 31, wi = j >> 5;
+    float* const p = out + ((size_t)t * nvh + h) * SD;
+    const float o = p[j];
+    const float sq = warp_sum(o * o);
+    __shared__ float red[4];
+    if (lane == 0) red[wi] = sq;
+    __syncthreads();
+    const float tot = ((red[0] + red[1]) + red[2]) + red[3];
+    const float rs = rsqrtf(tot / SD + eps);
+    const float zz = z[(size_t)t * ldz + h * SD + j];
+    p[j] = ((o * rs) * nw[j]) * sigm(zz);
+}
+
 // rmsnorm over each 128-value head, times the weight, times sigmoid(z) (build_norm_gated)
 __global__ void k_gdn_out_norm(const float* __restrict__ o, const float* __restrict__ z, int ldz,
                                const float* __restrict__ w, float* __restrict__ out, int nvh, float eps) {
@@ -2687,6 +2860,15 @@ __global__ void __launch_bounds__(XE_NW * 32, 2) k_xe_gu(const uint8_t* __restri
         const size_t co = (size_t)(lane / L) * (55 * L / 2);  // chunk of slice `lane` (L slices per chunk)
         i3l_load<L>(Wg + ro + co, lane % L, sg);
         i3l_load<L>(Wu + ro + co, lane % L, su);
+        if (u + step < uend && lane < 14) {  // lines of the next unit's gate/up rows into L2
+            const int un = u + step, tsn = t * 8 + un / M, rn = un % M;
+            const size_t ron = ((size_t)ids[tsn] * M + rn) * rb;
+            const int li = lane % 7;
+            size_t off = (size_t)li * 128;
+            if (off + 128 > rb) off = rb > 128 ? rb - 128 : 0;
+            const uint8_t* wn = (lane < 7 ? Wg : Wu) + ron + off;
+            asm volatile("prefetch.global.L2 [%0];" ::"l"(wn));
+        }
         float g0 = 0.f, g1 = 0.f, u0 = 0.f, u1 = 0.f;
         auto xv = [&](int j) { return xsh[j * 32 + lane]; };
         xe_slice2(sg, gT, xv, g0, g1);
@@ -3760,7 +3942,8 @@ void gdn_conv(const float* qkvz, int ld, float* conv_state, const float* w, floa
         k_gdn_conv8t<256><<<dim3((channels + 255) / 256, (T + 255) / 256), 256, 0, st>>>(qkvz, ld, conv_state, w, out, T, channels);
         if (commit) k_gdn_conv_state<<<(channels + 255) / 256, 256, 0, st>>>(qkvz, ld, conv_state, T, channels);
     } else if (c8 && T >= 17) k_gdn_conv8<<<(channels + 255) / 256, 256, 0, st>>>(qkvz, ld, conv_state, w, out, T, channels, commit);
-    else k_gdn_conv<<<(channels + 255) / 256, 256, 0, st>>>(qkvz, ld, conv_state, w, out, T, channels, commit);
+    else if (T == 1) k_gdn_conv<<<(channels + 255) / 256, 256, 0, st>>>(qkvz, ld, conv_state, w, out, T, channels, commit);  // T1: baseline 8 warps/SM geometry (plain/MTP draft)
+    else k_gdn_conv<<<(channels + 31) / 32, 32, 0, st>>>(qkvz, ld, conv_state, w, out, T, channels, commit);  // 32-thread blocks: all 56 SMs instead of 32
 }
 void gdn_gates(const float* ba, const float* dt, const float* a, float* beta, float* g, int T, int nvh,
                cudaStream_t st) {
@@ -4614,12 +4797,24 @@ void gdn_fused(const float* qkv, const float* x, const DW& ba, const float* dt, 
     const uint16_t* wba = (const uint16_t*)ba.d;
     const GdnKeep none{};
     const GdnLazy lz = lazy ? *lazy : GdnLazy{};
+    // T==1 (plain decode and MTP draft): the split path's three launches per layer cost more than it saves over the
+    // original single k_gdn_fused4 launch; keep the exact baseline path for single-token calls. T>=2 uses the exact split.
+    const int g4x = env_int("NEO_GDN4X", 1) && T >= 2;
 #define F4(TW, K_, W) k_gdn_fused4<TW, K_><<<nvh, 512, 0, st>>>(qkv, x, W, dt, a, state, z, ldz, nw, out, T, nkh, nvh, K, eps, commit ? 1 : 0, beta_out, g_out, keep ? *keep : none, lz)
+#define F4X(TW, K_, W)                                                                                                    \
+    do {                                                                                                                  \
+        if (T > 0) k_gdn_bg4<TW><<<dim3(nvh, T), 512, 0, st>>>(x, W, dt, a, beta_out, g_out, T, nkh, nvh, K);            \
+        k_gdn_fused4x<TW, K_><<<dim3(SD / 16, nvh), 64, 0, st>>>(qkv, x, W, dt, a, state, z, ldz, nw, out, T, nkh, nvh, \
+                                                                  K, eps, commit ? 1 : 0, beta_out, g_out,            \
+                                                                  keep ? *keep : none, lz);                            \
+        if (T > 0) k_gdn_norm4<<<dim3(nvh, T), 128, 0, st>>>(z, ldz, nw, out, nvh, eps);                                 \
+    } while (0)
     if (ba.type == T_F32) {
-        if (keep) F4(float, true, (const float*)ba.d);
-        else F4(float, false, (const float*)ba.d);
-    } else if (keep) F4(uint16_t, true, wba);
-    else if (g4) F4(uint16_t, false, wba);
+        if (keep) { if (g4x) F4X(float, true, (const float*)ba.d); else F4(float, true, (const float*)ba.d); }
+        else { if (g4x) F4X(float, false, (const float*)ba.d); else F4(float, false, (const float*)ba.d); }
+    } else if (keep) { if (g4x) F4X(uint16_t, true, wba); else F4(uint16_t, true, wba); }
+    else if (g4) { if (g4x) F4X(uint16_t, false, wba); else F4(uint16_t, false, wba); }
+#undef F4X
 #undef F4
     else if (lz.n) throw std::runtime_error("gdn: NEO_GDN4=0 needs NEO_GDN_LAZY=0");
     else
@@ -4633,12 +4828,12 @@ namespace neo {
 #define g_hct_part (scratch().hct_part)
 #define g_hct_bar (scratch().hct_bar)
 #define g_hct_nsm (scratch().hct_nsm)
-size_t hc_tail_vram() { return gpu_round((size_t)hct::P * 16 * 260 * 4) + gpu_round(8); }
+size_t hc_tail_vram() { return gpu_round((size_t)hct::P * 16 * 260 * 4) + gpu_round(128); }
 void hc_tail_init() {
     if (g_hct_part) return;
     g_hct_part = (float*)gpu_alloc((size_t)hct::P * 16 * 260 * 4, "hc scratch");
-    g_hct_bar = (unsigned long long*)gpu_alloc(8, "hc scratch");
-    CK(cudaMemset(g_hct_bar, 0, 8));
+    g_hct_bar = (unsigned long long*)gpu_alloc(128, "hc scratch");
+    CK(cudaMemset(g_hct_bar, 0, 128));
     // the SM count of this model's card, not of card 0
     int dev = 0;
     CK(cudaGetDevice(&dev));

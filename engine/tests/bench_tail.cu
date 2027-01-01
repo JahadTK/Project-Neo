@@ -224,8 +224,8 @@ int main(int argc, char** argv) {
     float* out = up(hout);
     float* nw = up(hnw);
     unsigned long long* bar;
-    CK(cudaMalloc(&bar, 8));
-    CK(cudaMemset(bar, 0, 8));
+    CK(cudaMalloc(&bar, 128));
+    CK(cudaMemset(bar, 0, 128));
     const float eps = 1e-6f;
     cudaStream_t st = 0;
 
