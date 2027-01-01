@@ -1642,11 +1642,14 @@ void Model::fill_positions(int pos0, int T, int c) {
 // for every step, draft and catch-up)
 void Model::push_positions(int pos0, int T) {
     Impl& I = *im;
+    // a single-token step that does not finish a 4-cell indexer block writes no pooled key: k_idx_pool reads
+    // d_pos_all only when the window completes a block, and k_idx_ring reads d_pos only
+    if (T == 1 && pos0 % 4 != 3) return;
     static const int all = env_int("NEO_POS_ALL", 0);
     const int a = all ? 0 : pos0 / 4 * 4;
-    for (int k = 0; k < 4; ++k)
-        CK(cudaMemcpyAsync(I.d_pos_all + (size_t)k * opt.max_ctx + a, I.h_pos_all + (size_t)k * opt.max_ctx + a, (size_t)(pos0 + T - a) * sizeof(int),
-                           cudaMemcpyHostToDevice, I.st));
+    // four full-width position planes in one 2D copy: same bytes as four separate copies
+    CK(cudaMemcpy2DAsync(I.d_pos_all + a, (size_t)opt.max_ctx * sizeof(int), I.h_pos_all + a, (size_t)opt.max_ctx * sizeof(int),
+                         (size_t)(pos0 + T - a) * sizeof(int), 4, cudaMemcpyHostToDevice, I.st));
 }
 
 void Model::set_embed_override(const float* rows, int n_rows) {
@@ -2076,9 +2079,8 @@ void Model::forward1(const int* tokens, int T, int pos0, float* logits_host, boo
         CK(cudaStreamSynchronize(st));  // h_ovr is reused by the next call
     }
     // four separate blocks of max_T, not one contiguous run of 4*T
-    for (int k = 0; k < 4 && !one; ++k)
-        CK(cudaMemcpyAsync(I.d_pos + (size_t)k * I.max_T, I.h_pos + (size_t)k * I.max_T, (size_t)T * sizeof(int),
-                           cudaMemcpyHostToDevice, st));
+    if (!one) CK(cudaMemcpy2DAsync(I.d_pos, (size_t)I.max_T * sizeof(int), I.h_pos, (size_t)I.max_T * sizeof(int),
+                                  (size_t)T * sizeof(int), 4, cudaMemcpyHostToDevice, st));
     CK(cudaEventRecord(I.up_ev, st));
 
     const int top_blocks = hp.idx_topk / hp.kpool;
@@ -2100,7 +2102,9 @@ void Model::forward1(const int* tokens, int T, int pos0, float* logits_host, boo
             CK(cudaGraphDestroy(g));
         }
         CK(cudaGraphLaunch(ge, st));
-        CK(cudaStreamSynchronize(st));
+        // a deferred verify window is sampled next on this stream: let sample()'s sync wait for both
+        const bool lazy = deferred && !logits_host && !I.prof && !opt.link;
+        if (!lazy) CK(cudaStreamSynchronize(st));
         if (logits_host) memcpy(logits_host, I.h_logits, (size_t)nlog * hp.n_vocab * 4);
         return;
     }
@@ -2111,7 +2115,9 @@ void Model::forward1(const int* tokens, int T, int pos0, float* logits_host, boo
         I.mark("start");
     }
     body(T, pos0, sparse, all_logits, false, deferred);
-    CK(cudaStreamSynchronize(st));
+    // deferred verify windows are sampled next on this stream: sample()'s sync waits for the body too
+    const bool lazy = deferred && !logits_host && !I.prof && !opt.link;
+    if (!lazy) CK(cudaStreamSynchronize(st));
     I.SeqState::lg_gen = all_logits ? -1 : I.Impl::lg_gen;
     I.lg_pos = pos0 + T;
     I.lg_row = 0;
@@ -2124,9 +2130,9 @@ void Model::forward1(const int* tokens, int T, int pos0, float* logits_host, boo
         }
         I.pcount++;
     }
-    if (nlog <= opt.logit_rows) {
+    if (nlog <= opt.logit_rows && logits_host) {
         CK(cudaStreamSynchronize(st));
-        if (logits_host) memcpy(logits_host, I.h_logits, (size_t)nlog * hp.n_vocab * 4);
+        memcpy(logits_host, I.h_logits, (size_t)nlog * hp.n_vocab * 4);
     }
 }
 
@@ -2191,9 +2197,8 @@ void Model::forward_segs(std::vector<Seg>& segs) {
     I.rows_ok = false;
     CK(cudaMemcpyAsync(I.d_rows, I.h_rows, (size_t)T * tok_rb, cudaMemcpyHostToDevice, st));
     CK(cudaMemcpyAsync(I.d_rows + (size_t)I.max_T * E, hpl, (size_t)T * NH * RB, cudaMemcpyHostToDevice, st));
-    for (int k = 0; k < 4; ++k)
-        CK(cudaMemcpyAsync(I.d_pos + (size_t)k * I.max_T, I.h_pos + (size_t)k * I.max_T, (size_t)T * sizeof(int),
-                           cudaMemcpyHostToDevice, st));
+    CK(cudaMemcpy2DAsync(I.d_pos, (size_t)I.max_T * sizeof(int), I.h_pos, (size_t)I.max_T * sizeof(int),
+                         (size_t)T * sizeof(int), 4, cudaMemcpyHostToDevice, st));
     CK(cudaEventRecord(I.up_ev, st));
     I.copy_logits = false;
     I.last_V = hp.n_vocab;
@@ -3771,13 +3776,15 @@ void Model::mtp_flush() {
 // The MTP block (blk.40, llama.cpp graph_mtp): token t at position pos0+t paired with the trunk residual h_dev[t]
 // of the position before it. Leaves its output residual rows in mtp_out_dev(); logits (of the last token) if asked.
 // kv_only: the block's K/V rows and index keys for these tokens, nothing else (no residual rows, no logits)
-void Model::mtp_forward(const int* tokens, int T, int pos0, const float* h_dev, float* logits_host, bool kv_only) {
+void Model::mtp_forward(const int* tokens, int T, int pos0, const float* h_dev, float* logits_host, bool kv_only, bool sync_in) {
     Impl& I = *im;
     cudaStream_t st = I.st;
     if (!opt.load_mtp) throw std::runtime_error("MTP layer not loaded");
     if (T > I.max_T) throw std::runtime_error("mtp_forward: too many tokens");
     const int E = hp.n_embd, HC = hp.hc * E;
-    CK(cudaStreamSynchronize(st));
+    // a draft after the first follows a sample() that already synchronized the stream; kv_only catch-up and
+    // draft 0 (after an asynchronous catch-up) still wait here before reusing the pinned staging rows
+    if (sync_in || opt.link) CK(cudaStreamSynchronize(st));
     // the catch-up of the tokens the trunk just read: their rows are in d_rows already (NEO_MTP_ROWS=0 copies them again)
     static const int reuse = env_int("NEO_MTP_ROWS", 1);
     const bool same = reuse && kv_only && I.rows_ok && I.rows_pos0 == pos0 && (int)I.rows_tok.size() == T &&
@@ -3791,10 +3798,9 @@ void Model::mtp_forward(const int* tokens, int T, int pos0, const float* h_dev, 
         CK(cudaMemcpyAsync(I.d_rows, I.h_rows, (size_t)T * tok_rb, cudaMemcpyHostToDevice, st));
         I.rows_ok = false;
     }
-    // four separate blocks of max_T, not one contiguous run of 4*T
-    for (int k = 0; k < 4; ++k)
-        CK(cudaMemcpyAsync(I.d_pos + (size_t)k * I.max_T, I.h_pos + (size_t)k * I.max_T, (size_t)T * sizeof(int),
-                           cudaMemcpyHostToDevice, st));
+    // four max_T-pitched position planes in one 2D copy (same bytes as four separate copies)
+    CK(cudaMemcpy2DAsync(I.d_pos, (size_t)I.max_T * sizeof(int), I.h_pos, (size_t)I.max_T * sizeof(int),
+                         (size_t)T * sizeof(int), 4, cudaMemcpyHostToDevice, st));
     CK(cudaEventRecord(I.up_ev, st));
     if (h_dev != I.mtp_hin)
         CK(cudaMemcpyAsync(I.mtp_hin, h_dev, (size_t)T * HC * 4, cudaMemcpyDeviceToDevice, st));
@@ -3820,8 +3826,8 @@ void Model::mtp_forward(const int* tokens, int T, int pos0, const float* h_dev, 
     } else {
         mtp_body(T, pos0, sparse, logits, false);
     }
-    CK(cudaStreamSynchronize(st));
-    // logits stay on the device (sample())
+    if (opt.link) CK(cudaStreamSynchronize(st));
+    // Single-card drafts are sampled next on this stream; linked-card sampling can poll host results instead.
 }
 
 // NEO_PROF_MTP=n (timing builds): what the parts of a draft take, each waited for, printed every n drafts
@@ -4008,9 +4014,9 @@ void Model::sample(int rows, const SampleParams& sp, uint64_t seed, int* tok, fl
     if (adj && !I.last_draft) adjust_rows(lg, rows, I.last_V, adj, *adj_par, I.st);
     if (pen && !I.last_draft) penalize_rows(lg, rows, I.last_V, *pen, I.st);
     if (I.last_draft && rows == 1 && sp.temp <= 0.f && I.dd.it > 0.f && I.d_dmap) draw_draft(lg, I.last_V, I.d_dmap, I.dd, I.d_tok, I.d_p, I.st);
-    else sample_rows(lg, rows, I.last_V, sp, seed, I.d_tok, I.d_p, I.st);
+    else sample_rows(lg, rows, I.last_V, sp, seed, I.d_tok, top_p ? I.d_p : nullptr, I.st);
     CK(cudaMemcpyAsync(I.h_tok, I.d_tok, rows * sizeof(int), cudaMemcpyDeviceToHost, I.st));
-    CK(cudaMemcpyAsync(I.h_p, I.d_p, rows * sizeof(float), cudaMemcpyDeviceToHost, I.st));
+    if (top_p) CK(cudaMemcpyAsync(I.h_p, I.d_p, rows * sizeof(float), cudaMemcpyDeviceToHost, I.st));
     CK(cudaStreamSynchronize(I.st));
     memcpy(tok, I.h_tok, rows * sizeof(int));
     if (I.last_draft)
@@ -4126,7 +4132,7 @@ void Model::mtp_draft(int tok, int pos, int step, const DraftDraw& dd) {
     mtp_flush();
     CK(cudaMemcpyAsync(I.mtp_hin, step == 0 ? I.mtp_pending : I.mtp_hout, (size_t)HC * 4, cudaMemcpyDeviceToDevice,
                        I.st));
-    mtp_forward(&tok, 1, pos, I.mtp_hin, (float*)1);  // non-null: compute logits (not copied, see mtp_body)
+    mtp_forward(&tok, 1, pos, I.mtp_hin, (float*)1, false, step == 0);  // non-null: compute logits (not copied, see mtp_body)
     }
     static const char* dump = getenv("NEO_DUMP_DRAFT");  // test: append the draft logits of every draft step
     if (dump) {

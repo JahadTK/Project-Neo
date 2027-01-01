@@ -123,7 +123,7 @@ public:
     // trunk residual rows of the last forward call (T rows of hc*n_embd, device), the MTP input
     const float* h_rows_dev() const;
     // MTP block over T tokens (see model.cu); logits_host (n_vocab floats, last token) may be null
-    void mtp_forward(const int* tokens, int T, int pos0, const float* h_dev, float* logits_host, bool kv_only = false);
+    void mtp_forward(const int* tokens, int T, int pos0, const float* h_dev, float* logits_host, bool kv_only = false, bool sync_in = true);
     const float* mtp_out_dev() const;
     void mtp_catchup(const int* toks, int n, int pos0);
     void mtp_draft(int tok, int pos, int step, const DraftDraw& dd = DraftDraw());  // dd: the draft is drawn as the answer is (sample.h)
