@@ -1,0 +1,16 @@
+Q4_K_XL on two linked P100s, one conversation, 64K context, 31 December 2026, Scream-P100's bench.py (fresh, edit, long), tokens per second.
+Neo 1.3.0: a run by itself; the two runs of q4_0+1-one.json are two more. 404 Engine 1.1 (16c75cb), its own two-card profile, one run.
+
+Neo 1.3.0 fresh 284.59
+Neo 1.3.0 edit py 484.41
+Neo 1.3.0 edit md 490.85
+Neo 1.3.0 long read 2373.49
+Neo 1.3.0 long, write 206.388
+404 Engine 1.1 fresh 275.72
+404 Engine 1.1 edit py 462.1
+404 Engine 1.1 edit md 461.55
+404 Engine 1.1 long read 2199.2
+404 Engine 1.1 long, write 218.8
+
+404 Engine's own speed test (80 Python tasks, middle value): Neo 1.3.0 480, 404 Engine 1.1 466.
+Writing behind 4K / 16K / 51K tokens, two runs each: Neo 260.8 / 259.6 / 250.2 and 263.5 / 237.8 / 252.7, 404 Engine 263.0 / 236.2 / 252.5 and 240.3 / 258.1 / 248.4.

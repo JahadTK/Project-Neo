@@ -1,6 +1,8 @@
 # Project Neo Unity: execution plan
 
-Status: **for approval**. Nothing below is implemented yet.
+Status: **carried out.** This is the plan from before 0.5.0, which brought copies of a model on several cards, with the measurements made on the way. It is kept as a record and not brought
+up to date: since then images, the web page, several conversations on a card (0.10.0) and two cards that work as one (1.0.0) have come, and names have changed. How it works today: the
+[wiki](https://github.com/JahadTK/Project-Neo/wiki/Several-Cards).
 Base: `public` @ `213fcb7` (Project Neo 0.4.0), `VERSION` already 0.5.0.
 
 ## 1. Goal

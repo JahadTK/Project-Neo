@@ -1,5 +1,46 @@
 # Changes
 
+## 1.3.0 (2026-12-31)
+
+**Faster on two linked cards with Q4_K_XL**
+
+| tokens per second | 1.2.1 | 1.3.0 | |
+| --- | ---: | ---: | ---: |
+| fresh text | 170.6 | 286.2 | +68% |
+| editing a Python / a Markdown file | 364 / 392 | 493 / 498 | +36% / +27% |
+| reading 39K tokens | 2,434 | 2,449 | +1% |
+| writing after it | 137.0 | 215.5 | +57% |
+| four conversations writing at once, together | 239 | 300 | +26% |
+| writing at 900K tokens of context | 81 | 124 | +53% |
+
+- **Writing.** The short steps of 1 to 8 tokens, in which text is written, are new: a layer takes 4 launches instead of about 20, each asks for its weights before it needs them, and the code of a layer stays within the 128 KB the card
+  keeps at hand. The next word is looked for in a 2-bit copy of the output matrix first, with a proven bound; the draft layer proposes from the whole vocabulary and up to 7 words. Several conversations at once use the same steps.
+- **Reading.** The two halves of a partial sum are added in half precision (`NEO_FP16_READ_PAIR=0` in the environment: as before). Perplexity on two texts, in pieces of 8K and 32K tokens, changes by 0.01 to 0.10%; another step size alone
+  changes it by up to 0.2%. How much it brings depends on how warm the cards are: 2,374 and 2,524 tokens per second in two runs; one after the other in a program of its own, 2,440 without and 2,600 with it.
+- IQ3_XXS and IQ2_S on two cards write fresh text at 202 and 196 instead of 175 and 176 tokens per second. On one card they gain 4 and 2%, and up to 6% in edits.
+  The figures of 1.2.1 in the table are those measured with 1.2.0, whose arithmetic it shares.
+
+**New**
+
+- **`thinking_budget`** is a real limit: at so many tokens of reasoning the server closes it with a sentence that says so, and the model answers. Also as `thinking_budget_tokens`, in `chat_template_kwargs`, as OpenRouter's `reasoning.max_tokens` and as
+  Anthropic's `budget_tokens`, which only chose a reasoning level before. A step writes several tokens, so it can be a few more.
+- **`web_origins`**: web apps at other addresses that may use the model from your browser, for example `./neo config web_origins "https://app.example.com"`. Empty, the default: none. They never reach the settings, the log or the figures.
+- **An agent that makes the same tool calls again and again** with the same results gets a note behind the third one that repeating them gives nothing new. The client's messages stay as they are. `loop_guard` off or report: no note.
+
+**Fixed**
+
+- **A tool call that the model writes before it has closed its reasoning is delivered.** It stayed in the reasoning before, the answer came out empty, and an agent stood still. A call that the reasoning goes on after is still only a thought.
+
+**What happens when you update**
+
+- Stored conversations are read again once, on every setup: what is stored with them has grown.
+- A request with a `seed` gives another answer than with 1.2.1.
+
+**For people who change Neo's code**
+
+- `tests/full_test.py` compares every step size from 2 to 16 tokens with single tokens now, with the memory laid out as in use, and looks for loops and leaked tool calls (`server/tests/loops_live.py`).
+  It also goes where a context does not fit the cards and older tokens are streamed. `--only` takes the names of single tests. It takes about three and a half hours on two P100s now.
+
 ## 1.2.1 (2026-12-26)
 
 **Fixed**

@@ -42,7 +42,7 @@ taken off while the server runs.
 conversations side by side instead of one after the other. They share its speed, and a long prompt that comes in does not stop
 the answers being written: the card moves between the two many times a second, and a setting says who goes first. An answer is the
 same, to the last bit, whatever runs next to it. Of two that write together, one gets about 70% and the other about 50% of its
-speed alone, so together the card gets through about 20% more work (30% with four). It suits several people on one card; coding
+speed alone, so together the card gets through about 20% more work (30% with four; only about 10% with `q4` on two cards, where a single answer is much faster). It suits several people on one card; coding
 agents gain little. Each can have a context of up to 1M tokens with two at once, 991K with three and 669K with four.
 [Several conversations](https://github.com/JahadTK/Project-Neo/wiki/Several-Conversations)
 
@@ -73,6 +73,7 @@ Anthropic's Messages API (which Claude Code uses) at the same address (`base_url
   whose arguments follow their schema. For JSON the schema is also shown to the model in one line at the end of the
   system message; `"instruct": false` in `response_format` leaves it out;
 - **log-probabilities:** `logprobs` and `top_logprobs` (0 to 20), computed on the card from the row that chose the token;
+- **a limit for the reasoning:** `thinking_budget` in chat completions, `budget_tokens` in the Messages API;
 - **penalties and `logit_bias`:** `presence_penalty`, `frequency_penalty`, `repetition_penalty`; a setting Neo does not support is refused, not ignored;
 - **`GET /metrics`:** the web page's figures in the Prometheus text format;
 - **`GET /v1/models`** lists every model on the computer, whether it is loaded and what it can do (context, reasoning levels, tools, images), for programs that ask.
@@ -82,7 +83,7 @@ Anthropic's Messages API (which Claude Code uses) at the same address (`base_url
 **Agents and tools.** Tool calls work as with OpenAI (`tools` in, `tool_calls` out, streamed or not, several in one answer)
 and as with Anthropic (`tool_use` and `tool_result`). Reasoning comes back as `reasoning_content` or a `thinking` block;
 on the Messages API the model reasons only if the request has a `thinking` field.
-Control tokens inside a message, a file or a tool result are read as ordinary text, so they cannot end a message or pose
+An agent that makes the same tool calls again and again gets a note that it gives nothing new. Control tokens inside a message, a file or a tool result are read as ordinary text, so they cannot end a message or pose
 as another one. While a long prompt is read, a stream sends a sign of life every 10 seconds so clients do not time out.
 [API](https://github.com/JahadTK/Project-Neo/wiki/API), [Loop guard](https://github.com/JahadTK/Project-Neo/wiki/Loop-Guard)
 
@@ -97,7 +98,7 @@ cd Project-Neo
 ```
 
 Setup asks a few questions (which cards, which model file, where the models are or should go, the context size, port,
-this computer only or the whole network, image input) and does the rest: it downloads the ready-made engine (42 MB), the
+this computer only or the whole network, image input) and does the rest: it downloads the ready-made engine (50 MB), the
 server's Python packages and the model (56.5 GB, or whatever part of it you do not have yet), checks everything, starts
 the server and tests it. No compiler and no CUDA toolkit are needed. It never uses `sudo` and installs nothing outside
 this folder, except the models if you choose another place for them. If it is interrupted, run it again and it continues.
@@ -137,7 +138,7 @@ cable, which is the processor (EPS) type.
 
 It cannot hold the whole model, so Project Neo keeps the experts that were used last on the card, about 180 of each layer's 256, and
 the card fetches the others from system memory when a token needs them. The answers are the same, to the last bit. These speeds were
-measured on a 16 GB card held to the size of the 12 GB one. The real card's own memory is also a quarter slower, which we could not
+measured with 1.0.0 on a 16 GB card held to the size of the 12 GB one. The real card's own memory is also a quarter slower, which we could not
 simulate: expect up to a quarter less than the table, most of all in writing.
 
 | Tokens per second | 16 GB card | held to 12 GB | the same, link as slow as PCIe 3.0 x8 |
@@ -200,6 +201,7 @@ it fails, the installed version stays and is started again. Models and settings 
 back to the version before. Project Neo never looks for updates by itself; "Check for updates" on the web page's Advanced tab
 asks GitHub when you click it, shows the release notes, and can install the newer version ("Update") or go back to the one before.
 
+- **To 1.3.0:** nothing to do. Stored conversations are read again once.
 - **To 1.2.1:** nothing to do. Conversations stored by 1.2.0 are continued.
 - **To 1.2.0:** nothing to do. Stored conversations of models on one card, and of two linked cards that serve one at a time, are read again once.
 - **To 1.1.0:** nothing to do. Conversations stored by 1.0.0 are continued.
@@ -229,46 +231,46 @@ asks GitHub when you click it, shows the release notes, and can install the newe
 
 ## Results
 
-Tesla P100-PCIE-16GB cards at stock clocks (1328 MHz, 175 W limit), tokens per second, greedy, 64K context, nothing else running; version 1.2.0, 26 December 2026. Rows marked ¹ are from 1.0.0 and were not measured again.
+Tesla P100-PCIE-16GB cards at stock clocks (1328 MHz, 175 W limit), tokens per second, greedy, 64K context, nothing else running; version 1.3.0, 31 December 2026. Rows marked ² are from 1.2.0, those marked ¹ from 1.0.0; they were not measured again.
 
 ![Every model on one card and on two that work as one](docs/images/neo-models.png)
 
 | one conversation | fresh text | code / doc edits | reading 39K tokens | writing after it |
 | --- | ---: | ---: | ---: | ---: |
-| Q4_K_XL, two cards | 170.6 | 364 / 392 | 2,434 | 137.0 |
-| IQ3_XXS, two cards | 174.5 | 351 / 382 | 2,341 | 137.7 |
-| IQ2_S, two cards | 176.1 | 344 / 365 | 2,358 | 144.4 |
-| IQ3_XXS, one card | 130.6 | 253 / 275 | 1,133 | 104.7 |
-| IQ2_S, one card | 131.0 | 244 / 265 | 1,147 | 108.7 |
-| Q4_K_XL, one card | 77.2 | 121 / 128 | 581 | 66.7 |
+| Q4_K_XL, two cards | 286.2 | 493 / 498 | 2,449 | 215.5 |
+| IQ3_XXS, two cards | 201.9 | 387 / 402 | 2,389 | 171.7 |
+| IQ2_S, two cards | 196.1 | 375 / 390 | 2,446 | 164.3 |
+| IQ3_XXS, one card | 136.2 | 268 / 277 | 1,132 | 103.5 |
+| IQ2_S, one card | 134.2 | 259 / 268 | 1,134 | 115.3 |
+| Q4_K_XL, one card | 77.6 | 122 / 128 | 579 | 63.7 |
 
-Swift is as fast as IQ3_XXS. What 1.2.0 changed: [CHANGELOG](CHANGELOG.md).
+Swift is as fast as IQ3_XXS. What 1.3.0 changed: [CHANGELOG](CHANGELOG.md).
 
 **With long conversations**, reading the next part / writing the answer, one conversation in a 1M context:
 
 | tokens in the conversation | 32K | 128K | 256K | 512K | 900K |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Q4_K_XL, two cards | 2,314 / 152 | 2,157 / 142 | 1,828 / 129 | 1,495 / 116 | 1,114 / 81 |
-| IQ3_XXS, two cards | 2,272 / 161 | 2,182 / 148 | 2,004 / 137 | 1,787 / 122 | 1,495 / 103 |
+| Q4_K_XL, two cards | 2,462 / 225 | 2,213 / 192 | 1,841 / 186 | 1,474 / 158 | 1,113 / 124 |
+| IQ3_XXS, two cards ² | 2,272 / 161 | 2,182 / 148 | 2,004 / 137 | 1,787 / 122 | 1,495 / 103 |
 | IQ2_S, two cards ¹ | 2,215 / 146 | 2,133 / 127 | 1,944 / 123 | 1,730 / 102 | 1,472 / 81 |
-| IQ3_XXS, one card | 1,149 / 124 | 1,101 / 109 | 1,004 / 104 | 873 / 92 | 715 / 80 |
+| IQ3_XXS, one card ² | 1,149 / 124 | 1,101 / 109 | 1,004 / 104 | 873 / 92 | 715 / 80 |
 | IQ2_S, one card ¹ | 1,111 / 107 | 1,071 / 94 | 993 / 90 | 872 / 79 | 720 / 67 |
 | Q4_K_XL, one card ¹ | 566 / 64 | 558 / 60 | 534 / 60 | 495 / 56 | 441 / 49 |
 
-**Several conversations at once**, all together, with short prompts / at 13K to 17K tokens of context; two of the four texts are code and two prose:
+**Several conversations at once**, all together, with short prompts / at 12K to 19K tokens of context; two of the four texts are code and two prose:
 
 | conversations writing at once | 1 | 2 | 3 | 4 |
 | --- | ---: | ---: | ---: | ---: |
-| Q4_K_XL, two cards | 201 / 187 | 218 / 196 | 241 / 214 | 239 / 214 |
-| IQ3_XXS, two cards | 202 / 190 | 217 / 204 | 242 / 226 | 244 / 225 |
+| Q4_K_XL, two cards | 332 / 277 | 303 / 254 | 313 / 266 | 300 / 255 |
+| IQ3_XXS, two cards | 219 / 192 | 233 / 198 | 260 / 228 | 255 / 222 |
 | IQ2_S, two cards ¹ | 182 / 169 | 200 / 181 | 231 / 206 | 234 / 208 |
-| IQ3_XXS, one card | 166 / 144 | 172 / 152 | 188 / 166 | 190 / 166 |
+| IQ3_XXS, one card | 163 / 158 | 175 / 162 | 189 / 173 | 189 / 170 |
 | IQ2_S, one card ¹ | 141 / 125 | 148 / 133 | 160 / 142 | 159 / 141 |
 | Q4_K_XL, one card ¹ | 81 / 76 | 77 / 73 | 79 / 75 | 77 / 75 |
 
-**Reading while another conversation writes**, with two at once and the default `balance`: 1,404 read and 75 written with Q4_K_XL on two cards, 718 and 58 with IQ3_XXS on one.
+**Reading while another conversation writes**, with two at once and the default `balance`: 1,440 read and 121 written with Q4_K_XL on two cards, 718 and 58 with IQ3_XXS on one (1.2.0).
 
-**Copies on several cards**, one conversation or one prompt per card at once (`bench/cards.py`): the rate of each / the sum of the
+**Copies on several cards** (1.2.0), one conversation or one prompt per card at once (`bench/cards.py`): the rate of each / the sum of the
 rates. Writing and reading are measured apart: neither is in the other's figures.
 
 |  | 1 card | 2 cards | 3 cards |

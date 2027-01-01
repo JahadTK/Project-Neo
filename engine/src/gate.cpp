@@ -232,7 +232,18 @@ int CardGate::step(Generator& g, std::vector<int>& out) {
     return (int)(out.size() - n0);
 }
 
+// NEO_GATE_LOG=file: a line for every step: its start and the ms of planning (with drafts), step and finishing, then each conversation's rows
+static void log_step(double t0, double t1, double t2, double t3, const std::vector<int>& cols) {
+    static FILE* const f = getenv("NEO_GATE_LOG") ? fopen(getenv("NEO_GATE_LOG"), "a") : nullptr;
+    if (!f) return;
+    fprintf(f, "%.3f %.3f %.3f %.3f", t0 * 1e3, (t1 - t0) * 1e3, (t2 - t1) * 1e3, (t3 - t2) * 1e3);
+    for (int c : cols) fprintf(f, " %d", c);
+    fputc('\n', f);
+    fflush(f);
+}
+
 void CardGate::serve(std::unique_lock<std::mutex>& l) {
+    double tp = now_s();
     std::vector<Req*> rs;
     while (!steps_.empty() && (rs.empty() || join_)) {
         rs.push_back(steps_.front());
@@ -258,20 +269,26 @@ void CardGate::serve(std::unique_lock<std::mutex>& l) {
     }
     auto alone = [&](Req* r) {
         std::exception_ptr e;
+        const double t1 = now_s();
+        double t2 = t1;
+        const int n = r->g->step_columns();
         try {
             m_.use_seq(r->slot);
             r->g->step_run();
+            t2 = now_s();
             r->g->step_finish(*r->out);
         } catch (...) {
             e = std::current_exception();
         }
+        log_step(tp, t1, t2, now_s(), {n});
+        tp = now_s();
         done(r, e);
     };
     for (Req* r : lone) alone(r);
     for (size_t i = 0; i < join.size();) {
         int cols = 0;
         std::vector<Req*> now;
-        while (i < join.size() && cols + join[i]->g->step_columns() <= 16) {
+        while (i < join.size() && cols + join[i]->g->step_columns() <= m_.most_columns()) {
             cols += join[i]->g->step_columns();
             now.push_back(join[i++]);
         }
@@ -280,6 +297,9 @@ void CardGate::serve(std::unique_lock<std::mutex>& l) {
             continue;
         }
         std::exception_ptr e;
+        const double t1 = now_s();
+        std::vector<int> each;
+        for (Req* r : now) each.push_back(r->g->step_columns());
         try {
             std::vector<Seg> segs;
             for (Req* r : now) segs.push_back(r->g->step_seg());
@@ -287,6 +307,7 @@ void CardGate::serve(std::unique_lock<std::mutex>& l) {
         } catch (...) {
             e = std::current_exception();
         }
+        const double t2 = now_s();
         for (Req* r : now) {
             std::exception_ptr x = e;
             if (!x) {
@@ -299,6 +320,8 @@ void CardGate::serve(std::unique_lock<std::mutex>& l) {
             }
             done(r, x);
         }
+        log_step(tp, t1, t2, now_s(), each);
+        tp = now_s();
         l.lock();
         st_.joined++;
         st_.shared += (long)now.size();

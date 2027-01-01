@@ -64,6 +64,9 @@ class Forward(unittest.TestCase):
                 self.end_headers()
                 self.wfile.write(b)
 
+            def _origin(self):
+                return self.headers.get("X-Test-Origin") or ""
+
             def do_POST(self):
                 c.forward(self, self.rfile.read(int(self.headers["Content-Length"])))
         self.first = http.server.ThreadingHTTPServer(("127.0.0.1", 0), First)

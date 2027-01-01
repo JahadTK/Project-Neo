@@ -664,6 +664,7 @@ def generate(prompt_ids, p, on_text=None, client=None, worker=None):
     pos4 = images.positions(len(prompt_ids), found) if found else None
     lmode = lg["mode"]
     loop_info = {"mode": lmode, "action": None, "action_token": None}
+    think_max = think_limit(p) if in_think else None
     col = p.get("_lp")  # logprobs.Collector, or None: the request asks for none, and the engine computes none
     if col is not None:
         col.start(in_think)
@@ -802,6 +803,17 @@ def generate(prompt_ids, p, on_text=None, client=None, worker=None):
                     pending = [THINK_END]
                     lps = ENGINE.logprobs() if col is not None else None
                     continue
+            if think_max is not None and in_think and len(ids) >= think_max and done == len(ids) and THINK_END is not None:
+                think_max = None
+                pending, lps = [], None if col is None else []
+                for t in [*THINK_CUT, THINK_END]:
+                    if ENGINE.force(t) != 0:
+                        break
+                    pending.append(t)
+                    if col is not None:
+                        lps += ENGINE.logprobs()
+                if pending:
+                    continue
             pending = ENGINE.step()
             if pending is None:
                 finish = "length"
@@ -847,6 +859,24 @@ def generate(prompt_ids, p, on_text=None, client=None, worker=None):
     }
 
 
+THINK_CUT = []  # the tokens of THINK_CUT_TEXT
+THINK_CUT_TEXT = "\n\nI have used the thinking I was given, so I answer now with what I have.\n"
+
+
+def think_limit(p):
+    """The most tokens of reasoning the request wants, or None: thinking_budget (Qwen's name; thinking_budget_tokens is llama.cpp's), by
+    itself or in chat_template_kwargs, or OpenRouter's reasoning.max_tokens. At the limit the server closes the reasoning, with a sentence
+    that says so, and the model answers. A step writes several tokens, so it can be a few more."""
+    for d, k in ((p, "thinking_budget"), (p, "thinking_budget_tokens"), (p.get("chat_template_kwargs"), "thinking_budget"), (p.get("reasoning"), "max_tokens")):
+        v = d.get(k) if isinstance(d, dict) else None
+        if v is None:
+            continue
+        if isinstance(v, bool) or not isinstance(v, int) or v < -1:
+            raise RequestError(f"{k}: must be a whole number of 0 or more (-1: no limit)")
+        return None if v < 0 else v
+    return None
+
+
 def chat_prompt(p):
     """(prompt ids, whether the answer starts inside the reasoning, tools or None, tool choice)"""
     effort = p.get("reasoning_effort")
@@ -873,6 +903,8 @@ def chat_prompt(p):
             msgs, imgs = images.extract(asked, VISION, VOCAB_N, IMAGE_OPT)
         except images.ImageError as e:
             raise RequestError(str(e), "invalid_image")
+        if loop_settings(p)["mode"] in ("nudge", "end_reasoning", "stop"):  # the same step again and again (a loop inside one answer is the engine's)
+            msgs = tool_calls.note_repeats(msgs)
         messages = tool_calls.history(msgs)
         if choice == "none":
             tools = None  # the model does not see the tools, so it cannot call them
@@ -926,6 +958,7 @@ def check_fields(p):
                           ("stream", (bool, int), "true or false"), ("reasoning", dict, "an object"), ("include_reasoning", bool, "true or false")):
         if p.get(k) is not None and not isinstance(p[k], kind):
             raise RequestError(f"{k}: must be {what}")
+    think_limit(p)
     if p.get("n") not in (None, 1):
         raise RequestError("n: only one answer per request is supported")
     check_not_done(p)
@@ -1209,6 +1242,31 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("request-id", obj.get("request_id") or anthropic_api.new_id("req_"))
         self.end_headers()
         self.wfile.write(b)
+
+    def _origin(self):
+        return serving.page_origin(self.headers, self.path, getattr(ARGS, "web_origin", None), bool(ARGS.api_key))
+
+    def end_headers(self):
+        o = self._origin() if getattr(self, "headers", None) else ""
+        if o:
+            self.send_header("Access-Control-Allow-Origin", o)
+            self.send_header("Vary", "Origin")
+        super().end_headers()
+
+    def do_OPTIONS(self):
+        """A browser asks whether a page of another site may send its request (the setting web_origins)."""
+        ok = bool(self._origin())
+        self.send_response(204 if ok else 501)  # 501: as for any method this server does not have
+        if ok:
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+            asked = self.headers.get("Access-Control-Request-Headers") or ""
+            if re.fullmatch(r"[A-Za-z0-9_, -]{1,2000}", asked):
+                self.send_header("Access-Control-Allow-Headers", asked)
+            if self.headers.get("Access-Control-Request-Private-Network") == "true":  # a public page asks for this computer
+                self.send_header("Access-Control-Allow-Private-Network", "true")
+            self.send_header("Access-Control-Max-Age", "600")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     _anth = False  # the request speaks Anthropic's API: its errors take Anthropic's shape
 
@@ -2598,6 +2656,8 @@ def main(gpus=None, load=True, pairs=None):
                     help="clients must send 'Authorization: Bearer KEY' (better: env NEO_API_KEY, which ps does not show)")
     ap.add_argument("--no-key-on-network", action="store_true",
                     help="allow --host with a network address without an API key: anyone who reaches the port can use the server")
+    ap.add_argument("--web-origin", action="append", metavar="ORIGIN",
+                    help="a web app at this address (https://app.example.com) may use the model from the browser; '*': any, with an API key only")
     ap.add_argument("--allowed-host", action="append", metavar="NAME",
                     help="without an API key: a name under which the web page may be opened, besides addresses and names of the local "
                     "network (for a server behind a proxy with a name of its own); may be given several times")
@@ -2646,6 +2706,7 @@ def main(gpus=None, load=True, pairs=None):
     TOK, VOCAB, EOG = build_tokenizer(kv)
     global THINK_END, ENCODE
     THINK_END = TOK.token_to_id("</think>")
+    THINK_CUT[:] = TOK.encode(THINK_CUT_TEXT, add_special_tokens=False).ids
     ENCODE = prompt_encoder(kv)
     MARKS.update({TOK.token_to_id(t): m for t, m in ((tool_calls.T_OPEN, tool_calls.OPEN), (tool_calls.T_CLOSE, tool_calls.CLOSE))
                   if TOK.token_to_id(t) is not None})

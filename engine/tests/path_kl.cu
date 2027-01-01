@@ -1,6 +1,6 @@
 // path_kl: teacher-forced quality of one forward path against a reference path, on a token file.
 //
-//   path_kl MODEL.gguf TOKENS --win W [--chunk 512] [--chunks N] [--deferred] [--ref-write FILE | --ref FILE]
+//   path_kl MODEL.gguf TOKENS --win W [--chunk 512] [--chunks N] [--batch N] [--deferred] [--ref-write FILE | --ref FILE]
 //
 // Each chunk of the token file is read from position 0 in windows of W tokens (W = 1: one token at a time, the decode
 // path; W = 2..16: verify windows through the matvec kernels; --deferred: forward(..., deferred) then commit(W), as
@@ -48,7 +48,7 @@ int main(int argc, char** argv) {
         fprintf(stderr, "usage: path_kl MODEL.gguf TOKENS --win W [--chunk 512] [--chunks N] [--deferred] [--ref-write F | --ref F]\n");
         return 2;
     }
-    int W = 1, C = 512, NCH = 1 << 30;
+    int W = 1, C = 512, NCH = 1 << 30, batch = 0;
     bool deferred = false;
     std::string refw, refr;
     for (int i = 3; i < argc; ++i) {
@@ -58,6 +58,7 @@ int main(int argc, char** argv) {
         else if (a == "--chunk") C = atoi(val().c_str());
         else if (a == "--chunks") NCH = atoi(val().c_str());
         else if (a == "--deferred") deferred = true;
+        else if (a == "--batch") batch = atoi(val().c_str());  // small: with NEO_KV_STREAM=1 NEO_KV_ALL=0 older rows are then streamed from batch + 2,560 tokens on
         else if (a == "--ref-write") refw = val();
         else if (a == "--ref") refr = val();
     }
@@ -69,7 +70,7 @@ int main(int argc, char** argv) {
     }
     ModelOptions mo;
     mo.max_ctx = C + 16;
-    mo.max_batch = 0;
+    mo.max_batch = batch;
     mo.logit_rows = 16;
     Model m(argv[1], mo);
     m.warm_up();

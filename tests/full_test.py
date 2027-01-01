@@ -13,7 +13,7 @@ the server's APIs, tools, images, long stress runs. Its report can be compared w
       --yes           start without asking
       --estimate      only say how long it will take
       --resume        go on after an interruption: what passed with this very build and these models is not run again
-      --only A,B      only these parts: offline, engine, accuracy, server, speed (the verdict is then INCOMPLETE)
+      --only A,B      only these parts: offline, engine, accuracy, server, speed, or single tests by name (the verdict is then INCOMPLETE)
   python3 tests/full_test.py compare THEIRS OURS [--out FILE.md]
       Two reports (report.json or the .tar.gz) of the same model files next to each other: are the port's results those of the card
       the engine was made for? On the same kind of card the logits must be the same to the last bit.
@@ -59,6 +59,7 @@ LIMITS = {
     "top1_percent": 97.0,       # rows with the same first choice as the reference (or as the other number of cards)
     "kl_mean": 0.005,           # mean KL divergence over the rows, from the 20 likeliest tokens and the rest as one
     "known_answers_less": 2,    # known answers right: at most so many fewer than the reference
+    "step_kl": 0.03,            # mean KL divergence of steps of 2 to 16 tokens from single ones, the same card and text (P100: 0.010 to 0.020)
     "speed_percent": -3.0,      # only between two runs on the same kind of card
 }
 
@@ -89,7 +90,7 @@ MEASURED = {
     17, "one-speed": 194, "two-start-speed": 79, "two-speed": 142}
 # what a port must leave as it is: the programs, questions and texts that judge it. Test programs of its own are welcome beside them
 JUDGES = ("server/tests/*.py", "engine/tests/test_slots.cu", "engine/tests/test_restore.cu", "engine/tests/test_store_sizes.cu", "engine/tests/test_logprobs.cu", "engine/tests/test_multi_ctx.cu",
-          "engine/tests/test_shared_store.cu", "engine/tests/duo_dump.cu", "engine/tests/len_dump.cu", "engine/tools/neo_cli.cpp", "bench/texts/*", "bench/known_answers.json", "bench/variants.py", "bench/mixes.py",
+          "engine/tests/test_shared_store.cu", "engine/tests/duo_dump.cu", "engine/tests/len_dump.cu", "engine/tests/path_kl.cu", "engine/tools/neo_cli.cpp", "bench/texts/*", "bench/known_answers.json", "bench/variants.py", "bench/mixes.py",
           "bench/ctx_speed.py", "bench/snap_exact.py")
 
 COLOUR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
@@ -269,6 +270,8 @@ class Check:
             for b, secs in ((512, 60), (4, 150), (12, 110), (16, 100)):
                 for x in "ab":
                     t(f"{m}-ppl-{x}-steps{b}", "accuracy", secs, 0.7, lambda n, p=path, d=duo, b=b, x=x: self.ppl(n, p, d, x, b, 512), path)
+            t(f"{m}-streaming", "accuracy", 240, 0.8, lambda n, p=path, d=duo: self.streaming(n, p, d), path)
+            t(f"{m}-step-sizes", "accuracy", 330, 0.8, lambda n, p=path, d=duo: self.step_sizes(n, p, d), path)
             t(f"{m}-ppl-long", "accuracy", 90, 0.6, lambda n, p=path, d=duo: self.ppl(n, p, d, "a", 2048, 4096), path)
             t(f"{m}-ppl-spread", "accuracy", 1, 0, lambda n, m=m: self.spread(n, m), path)
         t("one-model-one-or-two-cards", "accuracy", 100, 0.3, self.one_or_two, one)
@@ -284,6 +287,7 @@ class Check:
             t(f"{m}-metrics", "server", 2, 0, live(ST + "test_metrics.py"), path)
             t(f"{m}-logprobs-api", "server", 5, 0.8, live(ST + "test_logprobs.py"), path)
             t(f"{m}-constrained", "server", 15, 0.8, live(ST + "test_constrain_live.py"), path)
+            t(f"{m}-loops", "server", 240, 0.9, live(ST + "loops_live.py", "--part", "stuck,free,leaks", "--tries", "2", "--guard", "on", "--strict"), path)
             t(f"{m}-penalties", "server", 65, 0.8, live(ST + "test_adjust.py"), path)
             t(f"{m}-responses", "server", 70, 0.8, live(ST + "responses_live.py", sdk=True), path)
             t(f"{m}-anthropic", "server", 10, 0.8, live(ST + "anthropic_live.py", sdk=True), path)
@@ -427,6 +431,63 @@ class Check:
             return FAIL, [f"exit code {rc}: {self.last(out)}"], [], ""
         self.values[name] = float(m[1])
         return PASS, [], [], f"perplexity {m[1]}"
+
+    def step_sizes(self, name, path, duo):
+        """Steps of 2 to 16 tokens, as drafting writes them, against single tokens: the same text, every token's distribution compared, with the memory laid out as in
+        use (the perplexities above run with a small batch, where it is not). Until 31 December 2026 nothing did this, and steps of 4 tokens were wrong for a day."""
+        exe, bad, shown, vals = os.path.join(self.build, "path_kl"), [], [], {}
+        with tempfile.TemporaryDirectory(dir=self.out) as tmp:
+            ref = os.path.join(tmp, "ref.f32")
+            for w in (1, 2, 3, 4, 5, 6, 7, 8, 12, 16):
+                cmd = [exe, path, os.path.join(self.out, "a.tokens"), "--win", str(w), "--chunk", "1024", "--chunks", "2", "--ref-write" if w == 1 else "--ref", ref]
+                rc, out = self.call(name if w == 1 else f"{name}-{w}", cmd, self.env(duo), self.limit())
+                m = re.search(r"KL mean ([\d.e+-]+)", out)
+                if rc != 0 or (w > 1 and not m):
+                    return FAIL, [f"steps of {w}: exit code {rc}: {self.last(out)}"], [], ""
+                if w > 1:
+                    vals[w] = float(m[1])
+                    shown.append(f"{w}: {vals[w]:.3f}")
+                    if not vals[w] <= LIMITS["step_kl"]:
+                        bad.append(f"steps of {w} tokens differ from single ones by {vals[w]:.3f} (mean KL); allowed {LIMITS['step_kl']}")
+        self.values[name] = vals
+        return FAIL if bad else PASS, bad, [], "mean KL against single tokens, by step size: " + ", ".join(shown)
+
+    def streaming(self, name, path, duo):
+        """With a context that does not fit, a card keeps the newest tokens and reads older ones from system memory: another way through the attention, the draft layer's too. Forced here
+        with a small context. Until 31 December 2026 no test went there, and two cards with 1M of context crashed at the first answer behind 8,704 tokens."""
+        on = {"NEO_KV_STREAM": "1", "NEO_KV_ALL": "0", "NEO_KV_WINDOW": "3072"}  # with steps of 512: the newest 3,072 tokens, and few places for older ones
+        bad, shown, rate = [], [], []
+        with tempfile.TemporaryDirectory(dir=self.out) as tmp:
+            ref = os.path.join(tmp, "ref.f32")
+            for w in (0, 1, 3, 4, 5, 8):  # 0: single tokens with everything on the card
+                cmd = [os.path.join(self.build, "path_kl"), path, os.path.join(self.out, "a.tokens"), "--win", str(max(w, 1)), "--chunk", "4096", "--chunks", "1", "--batch", "512",
+                       "--ref" if w else "--ref-write", ref]
+                rc, out = self.call(f"{name}-{w}", cmd, self.env(duo, on if w else {"NEO_KV_STREAM": "0"}), self.limit())
+                m = re.search(r"KL mean ([\d.e+-]+)", out)
+                if rc != 0 or (w and not m):
+                    return FAIL, [f"steps of {w or 1}{' with older tokens streamed' if w else ''}: exit code {rc}: {self.last(out)}"], [], ""
+                if w:
+                    if "K/V streaming" not in out:
+                        return FAIL, ["nothing was streamed: the test does not test what it should"], [], ""
+                    shown.append(f"{w}: {float(m[1]):.3f}")
+                    if not float(m[1]) <= LIMITS["step_kl"]:
+                        bad.append(f"steps of {w} tokens with older ones streamed differ by {float(m[1]):.3f} (mean KL); allowed {LIMITS['step_kl']}")
+            with open(os.path.join(self.out, "long.tokens"), encoding="utf-8") as f:
+                few = f.read().split()[:6000]
+            p = os.path.join(tmp, "few.tokens")
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(" ".join(few))
+            for k, e in enumerate(({"NEO_KV_STREAM": "0"}, on)):
+                rc, out = self.call(f"{name}-drafts-{k}", [os.path.join(self.build, "neo_cli"), path, "--tokens", p, "--gen", "400", "--spec", "--mtp", "--ctx", "8192", "--batch", "512", "--no-prompt-logits"],
+                                    self.env(duo, e), self.limit())
+                m = re.search(r"mtp (\d+) steps (\d+) acc", out)
+                if rc != 0 or not m or not int(m[1]):
+                    return FAIL, [f"drafting{' with older tokens streamed' if k else ''}: exit code {rc}: {self.last(out)}"], [], ""
+                rate.append(int(m[2]) / int(m[1]))
+        shown.append(f"drafts accepted a step {rate[0]:.2f}, streamed {rate[1]:.2f}")
+        if rate[1] < 0.7 * rate[0]:
+            bad.append(f"drafts are accepted less often with older tokens streamed: {rate[1]:.2f} a step for {rate[0]:.2f}")
+        return FAIL if bad else PASS, bad, [], "mean KL against single tokens without streaming, by step size: " + ", ".join(shown)
 
     def spread(self, name, m):
         bad, shown = [], []
@@ -593,7 +654,7 @@ class Check:
             if p:
                 models[k] = [{"file": os.path.basename(f), "bytes": os.path.getsize(f), "sha256": sha(f, os.path.basename(f))} for f in splits(p)]
         git = lambda *x: out_of(["git", "-C", ROOT, *x])  # noqa: E731
-        exes = ("libneo.so", "neo_cli", "duo_dump", "len_dump", "test_slots", "test_restore", "test_store_sizes", "test_logprobs", "test_multi_ctx", "test_shared_store")
+        exes = ("libneo.so", "neo_cli", "duo_dump", "len_dump", "path_kl", "test_slots", "test_restore", "test_store_sizes", "test_logprobs", "test_multi_ctx", "test_shared_store")
         return {"format": FORMAT, "started": time.strftime("%Y-%m-%d %H:%M"), "version": open(os.path.join(ROOT, "VERSION")).read().strip(), "commit": git("rev-parse", "HEAD"),
                 "changed_files": [x[3:] for x in git("status", "--porcelain").splitlines() if not x[3:].startswith("full-test")] if git("rev-parse", "HEAD") else ["unknown: not a git checkout"],
                 "diff_sha256": hashlib.sha256(git("diff", "HEAD").encode()).hexdigest(), "script_sha256": sha(os.path.abspath(__file__)),
@@ -617,7 +678,7 @@ class Check:
                 bad += [f"--{k}: {f} is missing" for f in splits(p) if not os.path.isfile(f)]
         if a.mmproj and not os.path.isfile(a.mmproj):
             bad.append(f"--mmproj: {a.mmproj} is missing")
-        need = ["libneo.so", "neo_cli", "duo_dump", "len_dump", "test_slots", "test_restore", "test_store_sizes", "test_logprobs", "test_multi_ctx", "test_shared_store"]
+        need = ["libneo.so", "neo_cli", "duo_dump", "len_dump", "path_kl", "test_slots", "test_restore", "test_store_sizes", "test_logprobs", "test_multi_ctx", "test_shared_store"]
         gone = [x for x in need if not os.path.isfile(os.path.join(self.build, x))]
         if gone:
             bad.append(f"--build {a.build}: {', '.join(gone)} missing; build them with engine/build.sh")
@@ -692,15 +753,18 @@ class Check:
     def run(self):
         a, all_tests = self.a, self.tests()
         want = a.only.split(",") if a.only else list(PARTS)
-        if set(want) - set(PARTS):
-            raise SystemExit(f"--only: the parts are {', '.join(PARTS)}")
-        tests = [t for t in all_tests if t["part"] in want]
+        unknown = set(want) - set(PARTS) - {t["name"] for t in all_tests}
+        if unknown:
+            raise SystemExit(f"--only: {', '.join(sorted(unknown))}: the parts are {', '.join(PARTS)}; single tests by the names in the report, a server's with its start (two-start,two-api)")
+        tests = [t for t in all_tests if t["part"] in want or t["name"] in want]
         self.partial = len(tests) < len(all_tests)
         total = sum(self.seconds(t) for t in tests)
         say(paint(f"{len(tests)} tests, about {human(total * 0.85)} to {human(total * (1.3 if self.ngram == 'ram' else 1.6))}", "bold") + f" (cards {a.faster:g}x as fast as a P100; --faster changes that)")
         say(f"  n-gram table from {'memory' if self.ngram == 'ram' else 'the drive'}, {self.park} GB for conversations that are set aside")
-        for p in want:
+        for p in PARTS:
             v = [t for t in tests if t["part"] == p]
+            if not v:
+                continue
             say(f"  {p:9s} {len(v):3d} tests  about {human(sum(self.seconds(t) for t in v))}")
         if a.estimate:
             return 0

@@ -179,6 +179,8 @@ def command(c, e):
     cmd = [engine.python(), "-B", os.path.join(conf.ROOT, "server", FRONT), "--host", c["host"], "--port", c["port"], "--lib", e["path"], "--stop-grace", c["stop_grace"]]
     if conf.open_without_key(c):  # the user's choice; start and status say so
         cmd += ["--no-key-on-network"]
+    for x in c["web_origins"].split():
+        cmd += ["--web-origin", x]
     words = shlex.split(c["extra_args"])
     for i, x in enumerate(words):  # the only one of the extra options that is the front's
         if x == "--allowed-host" and i + 1 < len(words) or x.startswith("--allowed-host="):

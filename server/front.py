@@ -468,6 +468,7 @@ def main():
     ap.add_argument("--api-key", default=os.environ.get("NEO_API_KEY", ""))
     ap.add_argument("--no-key-on-network", action="store_true")
     ap.add_argument("--allowed-host", action="append", metavar="NAME")
+    ap.add_argument("--web-origin", action="append", metavar="ORIGIN")
     a = ap.parse_args()
     if not serving.is_local(a.host) and not a.api_key and not a.no_key_on_network:
         sys.exit(f"neo: cannot start: --host {a.host} opens the server to the network, and there is no API key. Set NEO_API_KEY, or add --no-key-on-network "

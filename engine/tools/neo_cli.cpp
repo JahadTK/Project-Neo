@@ -8,6 +8,8 @@
 // holds only the --gen answer positions (row 0 = the prompt's last), each fed the greedy token or, with --force, the given one.
 // --image: the same with our own encoder: the token file has one <|image_pad|> where the image goes, which becomes its
 // nx*ny tokens (as the server does it), with the rows and grid from encoding IMG.
+#include <map>
+#include <array>
 #include "../src/gen.h"
 #include "../src/model.h"
 #include "../src/util.h"
@@ -55,6 +57,8 @@ int main(int argc, char** argv) {
         else if (a == "--mtp-max") go.mtp_max = atoi(val().c_str());
         else if (a == "--gate") go.mtp_gate = atof(val().c_str());
         else if (a == "--temp") sp.temp = atof(val().c_str());
+        else if (a == "--top-p") sp.top_p = atof(val().c_str());
+        else if (a == "--top-k") sp.top_k = atoi(val().c_str());
         else if (a == "--image-rows") img_rows = val();
         else if (a == "--image-meta") img_meta = val();
         else if (a == "--force") force_path = val();
@@ -210,8 +214,85 @@ int main(int argc, char** argv) {
     }
 
     if (spec) {
+        go.lookup_max = std::min(15, env_int("NEO_COPY_MAX", go.lookup_max));
+        go.lookup_min = env_int("NEO_DRAFT_MATCH", go.lookup_min);
         Generator g(m, go);
         if (env_int("NEO_CALIBRATE", 1)) g.calibrate();  // =0: prior costs (repeatable drafting)
+        auto ids = [](const std::string& f) {
+            std::vector<int> v;
+            std::ifstream in(f);
+            for (int t; in >> t;) v.push_back(t);
+            return v;
+        };
+        if (const char* f = getenv("NEO_REPLAY")) g.replay = ids(f);
+        // test: NEO_REPLAYS=DIR: every prompt DIR/N.tokens answered with the text DIR/N.txt, NEO_REPLAYS_N times over; the time of all and of the windows by size
+        if (const char* dir = getenv("NEO_REPLAYS")) {
+            // NEO_REPLAY_CHECK=1: where the model's own word is another than the text's, by how often over the rounds. The same near ties each time are rounding; places that come and go are not
+            std::map<std::array<int, 3>, std::array<int, 3>> says;  // [answer, place, word]: times, last window, last row
+            int answer = 0;
+            const bool check = env_int("NEO_REPLAY_CHECK", 0);
+            if (check) g.replay_says = [&](int at, int w, int row, int word) { auto& e = says[{answer, at, word}]; ++e[0], e[1] = w, e[2] = row; };
+            for (int r = 0; r < env_int("NEO_REPLAYS_N", 2); ++r) {
+                double sum = 0, by[17] = {};
+                long n = 0, steps = 0, cnt[17] = {}, tok[17] = {}, dr = 0;
+                for (int k = 0;; ++k) {
+                    const std::string f = std::string(dir) + "/" + std::to_string(k);
+                    const std::vector<int> p = ids(f + ".tokens");
+                    g.replay = ids(f + ".txt");
+                    answer = k;
+                    if (p.empty() || g.replay.empty()) break;
+                    m.reset();
+                    g.prefill(p, sp, 1234);
+                    std::vector<int> o = {g.last()};
+                    const double a = now_s();
+                    while (o.size() < g.replay.size()) {
+                        const double b = now_s();
+                        const long d = g.stats.drafted, w = (long)o.size();
+                        g.step(o);
+                        const int T = (int)std::min(16l, g.stats.drafted - d + 1);
+                        by[T] += now_s() - b, cnt[T]++, tok[T] += (long)o.size() - w, dr += T - 1, ++steps;
+                    }
+                    sum += now_s() - a, n += (long)o.size() - 1;
+                }
+                printf("replays: %.1f tok/s, %ld steps of %.2f ms, %ld drafted |", n / sum, steps, sum / steps * 1e3, dr);
+                for (int T = 1; T <= 16; ++T)
+                    if (cnt[T]) printf(" %d: %ld x %.2f (%.2f)", T, cnt[T], by[T] / cnt[T] * 1e3, (double)tok[T] / cnt[T]);
+                printf("\n");
+                fflush(stdout);
+            }
+            for (auto& [k, e] : says) printf("other word: answer %d place %d word %d: %d times (window %d row %d)\n", k[0], k[1], k[2], e[0], e[1], e[2]);
+            return 0;
+        }
+        // test: NEO_ANSWERS=DIR: every prompt DIR/N.tokens answered with NEO_ANSWERS_N tokens as the options say (--temp ..), and what the drafts brought
+        if (const char* dir = getenv("NEO_ANSWERS")) {
+            const int most = env_int("NEO_ANSWERS_N", 300);
+            for (int r = 0; r < env_int("NEO_ANSWERS_R", 1); ++r) {
+                double sum = 0;
+                long n = 0;
+                uint64_t sign = 0;
+                const auto s0 = g.stats;
+                for (int k = 0;; ++k) {
+                    const std::vector<int> p = ids(std::string(dir) + "/" + std::to_string(k) + ".tokens");
+                    if (p.empty()) break;
+                    m.reset();
+                    g.prefill(p, sp, 1234 + r);
+                    std::vector<int> o = {g.last()};
+                    const double a = now_s();
+                    static const int stop = env_int("NEO_ANSWERS_STOP", -1);  // the token that ends an answer
+                    if (stop >= 0) g.stop_toks = {stop};
+                    while ((int)o.size() < most && o.back() != stop) g.step(o);
+                    sum += now_s() - a, n += (long)o.size() - 1;
+                    for (int t : o) sign = sign * 1000003 + t;
+                }
+                const auto& s = g.stats;
+                printf("answers: %.1f tok/s, %ld steps of %.2f ms, %.3f tokens each, drafted %ld kept %ld, copied steps %ld kept %ld, text %016llx\n", n / sum, (long)(s.steps - s0.steps),
+                       sum / (s.steps - s0.steps) * 1e3, (double)n / (s.steps - s0.steps), (long)(s.drafted - s0.drafted), (long)(s.accepted - s0.accepted), (long)(s.lookup_steps - s0.lookup_steps),
+                       (long)(s.lookup_acc - s0.lookup_acc), (unsigned long long)sign);
+                fflush(stdout);
+            }
+            gen_prof_dump();
+            return 0;
+        }
         double t0 = now_s();
         g.prefill(toks, sp, 1234);
         double t1 = now_s();

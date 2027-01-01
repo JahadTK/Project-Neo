@@ -67,11 +67,19 @@ private:
 };
 
 struct DuoLink {
+    // the first card's mapping of the n-gram table and of the token embedding. Each model maps the file, but only the first one's pages are read in ahead (NEO_NGRAM_WARM): the second card's thread took a
+    // page fault a row, and every step began 0.1 ms later there, with the first card waiting
+    const uint8_t *table = nullptr, *embd = nullptr;
     std::shared_ptr<PageTalk> talk = std::make_shared<PageTalk>();
     static constexpr int SMALL_T = 16;     // rows sent as tagged words; more are copied from card to card
     unsigned long long* mail[2] = {};      // [rank]: [2 sets][SMALL_T * 2048] words, value | round << 32
     unsigned long long* box[2] = {};       // [rank]: [2 sets][BOX] words, for the mixers
     static constexpr size_t BOX = 16 * (260 + 1024);
+    // a set of them: the rows, then what the mixer exchanges, each at the start of a 64 KB page of the receiving card: rows that lie on two pages took four times as long
+    // behind both sets: the lists of the best logits (sample.h), again two sets, a page each: 4 rows
+    static constexpr size_t PAGE = 65536 / 8, IN_BOX = (SMALL_T * (size_t)2048 + PAGE - 1) / PAGE * PAGE, IN_SET = IN_BOX + (BOX + PAGE - 1) / PAGE * PAGE, IN_BEST = 2 * IN_SET, IN4 = IN_BEST + 2 * PAGE, IN_ALL = IN4 + 3 * PAGE;  // IN4: rows of 4-byte values (mailput.cuh), three buffers of 8 rows
+    unsigned round4[2] = {};
+    unsigned best_tag[2] = {};
     std::atomic<unsigned long long*> inbox[2] = {};  // [rank]: the same mailboxes in that card's memory, written by the other
     int direct[2] = {0, 0};                // [rank]: 1: they are used, -1: the cards cannot reach each other's memory
     std::atomic<int> at[2] = {}, good[2] = {};  // [rank]: how far its test of that is, and what it found
@@ -126,8 +134,10 @@ struct DuoMail {
     const unsigned long long* obox = nullptr;
     int rank = 0;
     bool rows_direct = false, box_direct = false;  // in the receiving card's memory
+    unsigned long long* old = nullptr;  // 4-byte values: the buffer the receiver has to clear
 };
-DuoMail duo_mail(DuoLink& L, int rank, int T);
+DuoMail duo_mail(DuoLink& L, int rank, int T, bool four = false);  // four: k_mix receives (mailput.cuh)
+bool duo_rows_direct(DuoLink& L, int rank);  // short windows' rows go straight into the other card's memory
 void duo_send(const DuoMail& m, const float* y, int T, cudaStream_t st);
 void duo_receive(const DuoMail& m, float* y, int T, cudaStream_t st);
 

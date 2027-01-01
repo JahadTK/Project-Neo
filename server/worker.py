@@ -29,10 +29,12 @@ def follow_parent(end):
     threading.Thread(target=run, daemon=True).start()
 
 
-def closing(answer):
-    """The beginning of an HTTP answer, with "Connection: close" as its only word about the connection."""
+def closing(answer, origin=""):
+    """The beginning of an HTTP answer, with "Connection: close" as its only word about the connection. origin: the web app that may read it."""
     head, rest = answer.split(b"\r\n\r\n", 1)
     lines = [x for x in head.split(b"\r\n") if not x.lower().startswith((b"connection:", b"keep-alive:"))]
+    if origin:
+        lines += [b"Access-Control-Allow-Origin: " + origin.encode("latin-1", "replace"), b"Vary: Origin"]
     return b"\r\n".join([*lines, b"Connection: close"]) + b"\r\n\r\n" + rest
 
 
@@ -189,7 +191,7 @@ class Worker:
                             start += d
                             if b"\r\n\r\n" not in start:
                                 continue
-                            d, got = closing(start), True
+                            d, got = closing(start, handler._origin()), True
                         handler.wfile.write(d)
             except OSError:
                 if got:

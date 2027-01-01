@@ -88,6 +88,24 @@ class OtherSites(Real):
         self.assertEqual(st, 501)
         self.assertEqual([k for k in head if k.lower().startswith("access-control")], [])
 
+    def test_an_app_that_the_user_named(self):
+        self.args.web_origin = ["https://app.example.com", "*"]
+        app = dict(Origin="https://app.example.com", Access_Control_Request_Method="POST", Access_Control_Request_Headers="content-type, authorization",
+                   Access_Control_Request_Private_Network="true")
+        st, head, _ = self.ask("OPTIONS", "/v1/chat/completions", **app)
+        self.assertEqual((st, head["Access-Control-Allow-Origin"], head["Access-Control-Allow-Headers"], head["Access-Control-Allow-Private-Network"]),
+                         (204, "https://app.example.com", "content-type, authorization", "true"))
+        st, head, _ = self.ask("POST", "/v1/chat/completions", "{}", Origin="https://app.example.com", Content_Type="application/json")
+        self.assertEqual(head["Access-Control-Allow-Origin"], "https://app.example.com")  # an error can be read too
+        for path, origin in (("/neo/settings", "https://app.example.com"), ("/neo/log", "https://app.example.com"), ("/neo/settings/", "https://app.example.com"),
+                             ("/v1/none", "https://other.example.com"), ("/v1/none", "null")):  # * counts only with a key
+            for method in ("OPTIONS", *(["GET"] if path in ("/neo/log", "/v1/none") else [])):
+                st, head, _ = self.ask(method, path, **dict(app, Origin=origin))
+                self.assertIsNone(head["Access-Control-Allow-Origin"], (method, path, origin))
+        self.args.api_key = "k" * 12
+        self.assertEqual(self.ask("OPTIONS", "/v1/models", **dict(app, Origin="https://other.example.com"))[1]["Access-Control-Allow-Origin"], "*")
+        self.assertIsNone(self.ask("OPTIONS", "/neo/settings", **app)[1]["Access-Control-Allow-Origin"])
+
     def test_the_model_s_own_paths(self):
         chat = json.dumps({"messages": [{"role": "user", "content": "x"}]})
         for origin, kind, want in (("https://example.com", "text/plain", 403), ("null", "text/plain", 403), ("https://example.com", "application/json", 503),

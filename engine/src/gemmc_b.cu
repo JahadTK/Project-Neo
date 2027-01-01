@@ -10,6 +10,10 @@
 
 #include <algorithm>
 
+// the version with SUM16 is compiled only for what two linked cards use: kernel code takes memory of the card
+template <int T> constexpr bool on_pair() { return T == neo::T_Q8L; }
+#define GC_RUN(n) (on_pair<T>() && gemm_sum16() ? k_gemmC<T, n, on_pair<T>()> : k_gemmC<T, n, false>)<<<grid, 256, 0, st>>>(GC_ARGS)
+
 namespace neo {
 template <int T>
 void launchC(const DW& W, const __half* xh, const float* xsinv, const float* xs16, const int* xrow, float* Y, int ldy,
@@ -24,10 +28,10 @@ void launchC(const DW& W, const __half* xh, const float* xsinv, const float* xs1
                 mode, part, pstride, sw
     if constexpr (T == T_I3L8 || T == T_3XXL || T == T_2SL)
         if (W.K >= 2048 && ks == 1 && W.M % BM == 0) {  // ge_load reads groups of 4 rows: only whole row tiles
-            k_gemmC<T, 4><<<grid, 256, 0, st>>>(GC_ARGS);
+            GC_RUN(4);
             return;
         }
-    k_gemmC<T, 0><<<grid, 256, 0, st>>>(GC_ARGS);
+    GC_RUN(0);
 }
 #define GC_INST(T)                                                                                                       \
     template void launchC<T>(const DW&, const __half*, const float*, const float*, const int*, float*, int, const int*,  \

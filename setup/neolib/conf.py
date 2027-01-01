@@ -38,6 +38,7 @@ KEYS = {  # name: (default, what)
     "port": ("8094", "The port the server listens on."),
     "host": ("127.0.0.1", "127.0.0.1: only this computer. 0.0.0.0: the whole network (an api_key is advised)."),
     "api_key": ("", "Clients must send it as 'Authorization: Bearer KEY'. Empty: no key."),
+    "web_origins": ("", "Web apps at other addresses that may use the model from your browser: their addresses, such as https://app.example.com http://localhost:3000. *: any, only with an api_key. Empty: none."),
     "reasoning": ("xhigh", "Default reasoning effort: off, low, high or xhigh. A request can choose its own."),
     # drafting, the loop guard, prompt reading, images and the server (0.6.0: also on the web page's Advanced tab)
     "draft_mtp": ("on", "Drafting with the model's own MTP head: on or off. Only the speed changes."),
@@ -261,6 +262,11 @@ def check(k, v):
         v = {"local": "127.0.0.1", "network": "0.0.0.0"}.get(v, v)
         if not re.fullmatch(r"[0-9A-Za-z.:_-]+", v):
             raise ValueError("the host is an address such as 127.0.0.1 or 0.0.0.0")
+    elif k == "web_origins":
+        v = " ".join(x if x == "*" else x.lower().rstrip("/") for x in re.split(r"[\s,]+", v) if x)
+        for x in v.split():
+            if x != "*" and not re.fullmatch(r"https?://(\[[0-9a-f:]+\]|[0-9a-z._-]+)(:\d{1,5})?", x):
+                raise ValueError("web_origins are addresses such as https://app.example.com or http://localhost:3000, without a path, or *")
     elif k == "reasoning":
         if v not in ("off", "low", "high", "xhigh"):
             raise ValueError("reasoning is off, low, high or xhigh")

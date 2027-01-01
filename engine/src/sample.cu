@@ -4,6 +4,7 @@
 // renormalized distribution. temp <= 0: argmax. Also reports the top probability (softmax at temperature 1),
 // which gates MTP drafts.
 #include "sample.h"
+#include "noise.cuh"
 #include "util.h"
 
 #include <cfloat>
@@ -58,14 +59,6 @@ __device__ int bred_count(int v) {
     return rc;
 }
 
-__device__ __forceinline__ uint64_t mix64(uint64_t x) {
-    x ^= x >> 33;
-    x *= 0xff51afd7ed558ccdull;
-    x ^= x >> 33;
-    x *= 0xc4ceb9fe1a85ec53ull;
-    x ^= x >> 33;
-    return x;
-}
 
 // fp64 argmax with (value, lowest index) ties (the Gumbel draw)
 __device__ void bargmax_d(double v, int i, double* bv, int* bi) {
@@ -260,6 +253,159 @@ __global__ void __launch_bounds__(NT) k_sample(const float* __restrict__ logits,
         }
     }
     bargmax_d(bv, bi, &s_bvd, &s_bi);
+    if (threadIdx.x == 0) out_tok[r] = s_bi;
+}
+
+// a draft's draw: k_sample with the tokens' noise by map, the probability of the best word (its confidence, as for a greedy draft)
+__global__ void __launch_bounds__(NT) k_draw_draft(const float* __restrict__ l, int V, const int* __restrict__ map, DraftDraw dd, int* __restrict__ out_tok, float* __restrict__ out_p) {
+    __shared__ float s_bv;
+    __shared__ double s_bvd;
+    __shared__ int s_bi;
+    float mv = -FLT_MAX;
+    int mi = 0;
+    for (int i = threadIdx.x; i < V; i += NT)
+        if (l[i] > mv) mv = l[i], mi = i;
+    bargmax(mv, mi, &s_bv, &s_bi);
+    const float top = s_bv;
+    const int amax = s_bi;
+    double bv = -DBL_MAX;
+    int bi = amax;
+    for (int i = threadIdx.x; i < V; i += NT) {
+        if (l[i] < top + dd.cut) continue;
+        const double g = (double)(l[i] - top) * (double)dd.it + draft_noise(dd.key, map[i]);
+        if (g > bv) bv = g, bi = i;
+    }
+    bargmax_d(bv, bi, &s_bvd, &s_bi);
+    float se = 0.f;
+    for (int i = threadIdx.x; i < V; i += NT) se += expf(l[i] - top);
+    se = bred(se, false);
+    if (threadIdx.x == 0) out_p[0] = 1.0f / se, out_tok[0] = s_bi;
+}
+
+// a block has a section of a row's half: its largest logit, its sum, and every logit from a cut on that leaves BEST_K to BEST_LIST of them
+__global__ void __launch_bounds__(NT, 1) k_best(const float* __restrict__ logits, int V, int a, int m, float* __restrict__ best, unsigned long long* __restrict__ words, unsigned tag, bool one) {
+    constexpr int MOST = 17;  // 8 sections of half of 248,320 for 1,024 threads: 15.2 a thread
+    const int r = blockIdx.x / BEST_SEC, sec = blockIdx.x % BEST_SEC, n = (m + BEST_SEC - 1) / BEST_SEC;
+    const int c0 = a + sec * n, c1 = min(a + m, c0 + n);
+    const float* l = logits + (size_t)r * V;
+    float v[MOST], mx = -FLT_MAX, mn = FLT_MAX;
+#pragma unroll
+    for (int k = 0; k < MOST; ++k) {
+        const int i = c0 + threadIdx.x + k * NT;
+        asm volatile("{ .reg .pred q; setp.lt.s32 q, %2, %3; mov.f32 %0, 0fff7fffff; @q ld.global.f32 %0, [%1]; }" : "=&f"(v[k]) : "l"(l + i), "r"(i), "r"(c1));  // else -FLT_MAX; without a branch: at each the compiler waits for the load before (17 x 1 us)
+    }
+#pragma unroll
+    for (int k = 0; k < MOST; ++k) {
+        mx = fmaxf(mx, v[k]);
+        if (v[k] != -FLT_MAX) mn = fminf(mn, v[k]);
+    }
+    const float top = bred(mx, true);
+    float se = 0.f;
+#pragma unroll
+    for (int k = 0; k < MOST; ++k)
+        if (v[k] != -FLT_MAX) se += expf(v[k] - top);
+    se = bred(se, false);
+    float lo = one ? top : -bred(-mn, true), hi = top, cut = lo;
+    int c = 0, all = 0;
+    for (int it = 0; it < 48; ++it) {
+        c = 0;
+#pragma unroll
+        for (int k = 0; k < MOST; ++k) c += v[k] >= cut;
+        all = bred_count(c);
+        if (all >= BEST_K && all <= BEST_LIST) break;
+        if (all > BEST_LIST) lo = cut;
+        else if (cut == lo) break;  // the whole section is a short list
+        else hi = cut;
+        cut = it ? .5f * (lo + hi) : fmaxf(lo, top - 8.f);
+    }
+    const size_t at0 = (size_t)r * BEST_ROW + sec * BEST_W;
+    auto put = [&](int i, uint32_t v) {
+        if (words) words[at0 + i] = v | (unsigned long long)tag << 32;
+        else ((uint32_t*)best)[at0 + i] = v;
+    };
+    if (all <= BEST_LIST) {  // places in the order of the threads
+        __shared__ int w[33];
+        int before = c;
+#pragma unroll
+        for (int k = 1; k < 32; k <<= 1) {
+            const int x = __shfl_up_sync(0xffffffffu, before, k);
+            if ((threadIdx.x & 31) >= k) before += x;
+        }
+        if ((threadIdx.x & 31) == 31) w[threadIdx.x >> 5] = before;
+        __syncthreads();
+        int at = before - c;
+        for (int k = 0; k < (threadIdx.x >> 5); ++k) at += w[k];
+        if (c)
+#pragma unroll
+            for (int k = 0; k < MOST; ++k)
+                if (v[k] >= cut) put(at, __float_as_uint(v[k])), put(BEST_LIST + at++, (uint32_t)(c0 + (int)threadIdx.x + k * NT));
+    }
+    if (threadIdx.x == 0) put(2 * BEST_LIST, __float_as_uint(top)), put(2 * BEST_LIST + 1, __float_as_uint(se)), put(2 * BEST_LIST + 2, (uint32_t)(all <= BEST_LIST ? all : -1));
+}
+
+__global__ void __launch_bounds__(NT) k_sample_best(const float* __restrict__ mine, const float* __restrict__ other, SampleParams sp, uint64_t seed,
+                                                    int* __restrict__ out_tok, float* __restrict__ out_p, const unsigned long long* words, unsigned tag) {
+    static_assert(2 * BEST_SEC * BEST_LIST == NT, "a place a thread");
+    const int r = blockIdx.x, sec = threadIdx.x / BEST_LIST, k = threadIdx.x % BEST_LIST;
+    const bool far_ = sec >= BEST_SEC && words;
+    const size_t at = (size_t)r * BEST_ROW + (sec % BEST_SEC) * BEST_W;
+    const float* const near_ = sec < BEST_SEC ? mine : other;
+    auto get = [&](int i) {
+        if (!far_) return near_[at + i];
+        const unsigned long long* const p = words + at + i;
+        unsigned long long v;
+        for (unsigned n = 0;; ++n) {
+            asm volatile("ld.volatile.global.u64 %0, [%1];" : "=l"(v) : "l"(p));
+            if ((unsigned)(v >> 32) == tag || n > 40000000u) break;
+        }
+        return __uint_as_float((unsigned)v);
+    };
+    const int n = __float_as_int(get(2 * BEST_LIST + 2));
+    const bool is = k < n;
+    const float l = is ? get(k) : -FLT_MAX;
+    const int id = is ? __float_as_int(get(BEST_LIST + k)) : 0x7fffffff;
+    __shared__ float s_bv;
+    __shared__ double s_bvd;
+    __shared__ int s_bi;
+    bargmax(l, id, &s_bv, &s_bi);
+    const float lmax = s_bv;
+    const int amax = s_bi;
+    const bool no = bred_count(k == 0 && n < 0) > 0;
+    const float se = bred(k == 0 ? get(2 * BEST_LIST + 1) * expf(get(2 * BEST_LIST) - lmax) : 0.f, false);
+    if (threadIdx.x == 0 && out_p) out_p[r] = 1.0f / se;
+    if (no || sp.temp <= 0.f) {
+        __threadfence_system();  // whoever sees the token finds the probability
+        if (threadIdx.x == 0) out_tok[r] = no ? -1 : amax;
+        return;
+    }
+    // the cut of cut_row
+    const float it = 1.0f / sp.temp;
+    float lo = -bred(is ? -l : -FLT_MAX, true), hi = lmax;
+    for (int i = 0; i < 40; ++i) {
+        const float mid = 0.5f * (lo + hi);
+        if (bred_count(is && l >= mid) >= sp.top_k) lo = mid;
+        else hi = mid;
+    }
+    float thr = lo;
+    if (sp.min_p > 0.f) thr = fmaxf(thr, lmax + sp.temp * logf(sp.min_p));
+    if (sp.top_p < 1.f) {
+        const float e = is && l >= thr ? expf((l - lmax) * it) : 0.f, z = bred(e, false);
+        lo = thr, hi = lmax;
+        for (int i = 0; i < 40; ++i) {
+            const float mid = 0.5f * (lo + hi);
+            if (bred(is && l >= mid ? e : 0.f, false) >= sp.top_p * z) lo = mid;
+            else hi = mid;
+        }
+        thr = fmaxf(thr, lo);
+    }
+    double g = -DBL_MAX;
+    if (is && l >= thr && (double)(l - lmax) * (double)it >= -40.5) {
+        const uint64_t h = mix64(seed * 0x9E3779B97F4A7C15ull + (uint64_t)r * 0x100000001B3ull + (uint64_t)id);
+        const double u = ((double)(h >> 12) + 0.5) * (1.0 / 4503599627370496.0);
+        g = (double)(l - lmax) * (double)it - log(-log(u));
+    }
+    bargmax_d(g, g == -DBL_MAX ? amax : id, &s_bvd, &s_bi);
+    __threadfence_system();
     if (threadIdx.x == 0) out_tok[r] = s_bi;
 }
 
@@ -466,9 +612,22 @@ void adjust_rows(float* logits, int rows, int V, const AdjEntry* e, const AdjPar
     if (p.n > 0) k_adjust<<<std::min((p.n + 255) / 256, 448), 256, 0, st>>>(logits, rows, V, e, p);
 }
 
+void draw_draft(const float* logits, int V, const int* map, const DraftDraw& dd, int* out_tok, float* out_p, cudaStream_t st) {
+    k_draw_draft<<<1, NT, 0, st>>>(logits, V, map, dd, out_tok, out_p);
+    CK(cudaGetLastError());
+}
+
 void sample_rows(const float* logits, int rows, int V, const SampleParams& sp, uint64_t seed, int* out_tok,
                  float* out_p, cudaStream_t st) {
     k_sample<<<rows, NT, 0, st>>>(logits, V, sp, seed, out_tok, out_p);
+}
+
+void best_rows(const float* logits, int rows, int V, int a, int m, float* best, cudaStream_t st, unsigned long long* words, unsigned tag, bool one) {
+    if ((m + BEST_SEC - 1) / BEST_SEC > 17 * NT) throw std::runtime_error("best_rows: too many columns");
+    k_best<<<rows * BEST_SEC, NT, 0, st>>>(logits, V, a, m, best, words, tag, one);
+}
+void sample_best(const float* mine, const float* other, int rows, const SampleParams& sp, uint64_t seed, int* out_tok, float* out_p, cudaStream_t st, const unsigned long long* words, unsigned tag) {
+    k_sample_best<<<rows, NT, 0, st>>>(mine, other, sp, seed, out_tok, out_p, words, tag);
 }
 
 }  // namespace neo

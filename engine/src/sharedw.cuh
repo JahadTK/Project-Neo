@@ -136,6 +136,6 @@ __global__ void __launch_bounds__(SW_NW * 32, 1) k_sw_dn256(const uint8_t* __res
         const size_t i = (size_t)tq * M + i1;
         const float s = moe[i] + val[tq][q % NR] * sigm(sg[tq]);
         moe[i] = s;
-        if (mail) mail[i] = __float_as_uint(s) | (unsigned long long)tag << 32;
+        if (mail) mail_put(mail, i, s, tag);
     }
 }

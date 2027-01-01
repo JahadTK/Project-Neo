@@ -139,8 +139,8 @@ static std::mutex g_load_mu;
 // NEO_ARITH: the format of what is stored. The arithmetic itself no longer needs a hand-kept number: arith_probe() below
 // measures it at load, and its hash is part of the fingerprint (0.8.0). Before that, NEO_ARITH had to be raised with every
 // change that altered K/V rows, index keys or recurrent state (2: 0.7.0, H16; 3: 0.8.0, windows of 9-16 tokens with the hc
-// chain in the fp32 tail kernel and 9 columns in one pass, and the probe in the fingerprint).
-static constexpr int NEO_ARITH = 3;
+// chain in the fp32 tail kernel and 9 columns in one pass, and the probe in the fingerprint; 4: 32 raw index keys a layer in a snapshot, IDX_RING).
+static constexpr int NEO_ARITH = 4;
 // the probe's hash, from the first card that loaded (every card computes it; a card that disagrees says so)
 static std::mutex g_arith_mu;
 static std::string g_arith;
@@ -299,7 +299,8 @@ void* neo_open_pair(const char* path, int ctx, int batch, int mtp, int lookup, i
         go.mtp = mtp != 0;
         go.lookup = lookup != 0;
         go.mtp_odds = env_int("NEO_DRAFT_ODDS", 1) != 0;  // NEO_DRAFT_ODDS=0 NEO_DRAFT_MATCH=3: the drafting of 0.10
-        go.mtp_max = std::min(5, env_int("NEO_MTP_MAX", go.mtp_odds ? 5 : 3));
+        go.mtp_max = std::min(7, env_int("NEO_MTP_MAX", go.mtp_odds ? 7 : 3));
+        go.lookup_max = std::min(15, env_int("NEO_COPY_MAX", go.lookup_max));
         go.lookup_min = env_int("NEO_DRAFT_MATCH", go.lookup_min);
         if (const char* v = getenv("NEO_MTP_GATE")) go.mtp_gate = (float)atof(v);
         c->path = path;

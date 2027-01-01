@@ -14,6 +14,7 @@ void launchC(const DW& W, const __half* xh, const float* xsinv, const float* xs1
              const int* yrow, const GTile* tiles, const int* ntiles, int max_tiles, int mode, cudaStream_t st, int ks,
              float* part, size_t pstride);
 void gemmn_set_dbg(int v);
+bool gemm_sum16();  // k_gemmC adds the halves of a partial sum in one instruction (gc_add): on two linked cards, NEO_FP16_READ_PAIR=0: never
 // k_gemm_few (gemmc_b.cu): rows m0 .. m0 + nr - 1 (at most 4) of a Q8L matrix, K in ks parts pstride apart in out
 void gemm_few_launch(const DW& W, int m0, int nr, const __half* xh, const float* xsinv, float* out, int ldy, size_t pstride, int T, int ks,
                      cudaStream_t st);

@@ -86,7 +86,8 @@ ok(err(raw("POST", "/v1/chat/completions", "{nope"), 400, "invalid_json"), "brok
 ok(err(raw("POST", "/v1/chat/completions", "[1]"), 400), "JSON that is no object")
 ok(err(raw("GET", "/nothing"), 404), "unknown address")
 ok(err(raw("POST", "/v1/embeddings", "{}"), 404), "unknown endpoint")
-for name, kw in {"no messages": {"messages": []}, "messages of the wrong type": {"messages": "hi"}, "unknown role": {"messages": [{"role": "x", "content": "y"}]},
+for name, kw in {"no messages": {"messages": []}, "messages of the wrong type": {"messages": "hi"}, "a message that is none": {"messages": ["hi"]}, "a text that is a number": {"messages": [{"role": "user", "content": [{"type": "text", "text": 5}]}]},
+                 "unknown role": {"messages": [{"role": "x", "content": "y"}]},
                  "an image": {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}]},
                  "temperature as text": {"temperature": "hot"}, "top_p of 7": {"top_p": 7}, "n = 2": {"n": 2}, "bad effort": {"reasoning_effort": "huge"},
                  "stop of the wrong type": {"stop": 5}, "tools of the wrong type": {"tools": "x"}, "tool_choice without that tool": {"tools": TOOLS, "tool_choice": {

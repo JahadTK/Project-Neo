@@ -410,20 +410,51 @@ class Reply:
         self.drop_cut = False  # leave out a call that max_tokens cut off, instead of giving its raw text as content
         self.reasoning, self.content = "", ""
         self.calls = []
+        self.held = ""  # the reasoning from a call's mark on, while it may still be a call that the answer ends with
+        self.held_code = Code()
+        self.thought = []  # the calls that stood at the end of the reasoning, if it was closed after them
 
     def text(self, kind, s):
         """Takes a piece from the generator. True: the answer is complete, stop."""
         if kind == "reasoning":
-            s = plain(s)
-            self.reasoning += s
-            self.emit("reasoning", s)
+            self._think(s)
             return False
+        if self.held:  # the reasoning is over
+            self.thought = self._held_calls()
+            self._think("", True)
         if not self.parser:
             s = plain(s)
             self.content += s
             self.emit("content", s)
             return False
         return self._events(self.parser.feed(s))
+
+    # The model sometimes calls a tool without closing its reasoning first, and ends its turn there. Such a call is delivered; one that
+    # the reasoning goes on after was only a thought, and stays text. So from a call's mark on the reasoning waits until that is known.
+    def _reason(self, s):
+        s = plain(s)
+        self.held_code.feed(s)
+        self.reasoning += s
+        self.emit("reasoning", s)
+
+    def _held_events(self, last=False):
+        return Parser(self.parser.tools).feed(self.held, last)
+
+    def _held_calls(self, last=False):
+        ev = self._held_events(last)
+        return [] if any(k == "text" and x.strip() for k, x in ev) else [x for k, x in ev if k == "call"]
+
+    def _think(self, s, last=False):
+        self.held += s
+        while self.held:
+            k = self.held.find(OPEN) if self.parser else -1
+            if k == 0 and not last and not self.held_code.inside() and not any(e == "text" and x.strip() for e, x in self._held_events()):
+                return
+            if k == 0:  # text after all, up to the next mark
+                k = self.held.find(OPEN, 1)
+            head = self.held if k < 0 else self.held[:k]
+            self.held = self.held[len(head):]
+            self._reason(head)
 
     def _events(self, ev):
         for kind, x in ev:
@@ -445,6 +476,12 @@ class Reply:
             return finish
         if self.parser and not (self.one and self.calls):
             self._events(self.parser.feed("", True))
+        late = self._held_calls(finish == "stop") if self.held else self.thought
+        if finish == "stop" and late and not self.calls and not self.content.strip():
+            self.held = ""
+            self._events([("call", x) for x in (late[:1] if self.one else late)])
+            return "tool_calls"
+        self._think("", True)
         if self.calls:
             HISTORY.add(self)
             if finish == "stop":
@@ -497,7 +534,7 @@ HISTORY = History()
 
 
 def text_of(content):
-    if isinstance(content, list) and all(isinstance(x, dict) and x.get("type") == "text" for x in content):
+    if isinstance(content, list) and all(isinstance(x, dict) and x.get("type") == "text" and isinstance(x.get("text"), (str, type(None))) for x in content):
         return "".join(x.get("text") or "" for x in content)
     return content
 
@@ -527,6 +564,8 @@ def history(messages):
                 continue
             if not isinstance(part, (dict, str)) or (isinstance(part, dict) and part.get("type") != "text"):
                 raise ToolError(f"messages[{i}]: only text and images are supported, no {part.get('type') if isinstance(part, dict) else type(part).__name__}")
+            if isinstance(part, dict) and not isinstance(part.get("text"), (str, type(None))):
+                raise ToolError(f"messages[{i}]: a part's text must be a string")
         if not m.get("tool_calls"):
             out.append({k: guard(v) if k in TEXT else v for k, v in m.items() if k != "tool_calls"})
             continue
@@ -550,6 +589,51 @@ def history(messages):
             calls.append((t.get("id"), f["name"], a))
         out.append(dict({k: guard(v) if k in TEXT else v for k, v in m.items()}, **recall(m, calls), _ids=[c[0] for c in calls]))
     return in_order(out)
+
+
+REPEATS = 3  # so many equal steps in a row are a loop
+NOTE = ("\n\n[Note from the server: the last {n} {steps} made the same tool calls and got the same results. Repeating them will not give anything new. Use what "
+        "you already know, try something different, or say what is missing. Repeat a call only to wait for something that is still running.]")
+
+
+def note_repeats(messages):
+    """An agent sometimes makes the same tool call again and again, and every copy in the conversation makes the next one likelier. Each step is a request of
+    its own, so only the messages show it. Where the last steps are equal REPEATS times over (the same calls with the same results; also rows of 2 to 4 steps
+    that repeat), a note goes behind the last result. It depends on nothing but the messages before it, so it stands in the same place in every later prompt,
+    and nothing is read again. The client's messages stay as they are. Returns the messages, new ones where a note was added."""
+    if not isinstance(messages, list) or not all(isinstance(m, dict) for m in messages):
+        return messages  # history() says what is wrong with them
+    out, steps, i = list(messages), [], 0
+    while i < len(out):
+        m = out[i]
+        if m.get("role") != "assistant" or not isinstance(m.get("tool_calls"), list) or not m["tool_calls"]:
+            if m.get("role") in ("user", "assistant"):
+                steps = []  # somebody said something in between
+            i += 1
+            continue
+        j = i + 1
+        while j < len(out) and out[j].get("role") == "tool":
+            j += 1
+        try:
+            calls = [(c["function"]["name"], json.dumps(json.loads(c["function"]["arguments"]) if isinstance(c["function"].get("arguments"), str) else c["function"].get("arguments"),
+                                                        sort_keys=True)) for c in m["tool_calls"]]
+        except (KeyError, TypeError, ValueError, AttributeError):
+            calls = [object()]  # equal to nothing; history() says what is wrong with it
+        got = [text_of(x.get("content")) for x in out[i + 1:j]]
+        if all(isinstance(x, (str, type(None))) for x in got):
+            steps.append((calls, got))
+        else:
+            steps = []  # a picture among the results
+        for period in range(1, 5):
+            n = 0
+            while (n + 2) * period <= len(steps) and steps[len(steps) - (n + 2) * period:len(steps) - (n + 1) * period] == steps[len(steps) - period:]:
+                n += 1
+            if n + 1 >= REPEATS and j > i + 1:
+                text = NOTE.format(n=n + 1 if period == 1 else (n + 1) * period, steps="steps" if period == 1 else f"steps were the same {period} over and over: they")
+                out[j - 1] = dict(out[j - 1], content=(got[-1] or "") + text)
+                break
+        i = j
+    return out
 
 
 def recall(m, calls):

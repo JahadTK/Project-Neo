@@ -623,6 +623,12 @@ __global__ void k_gh_check(const uint8_t* __restrict__ W, size_t rb, long nrows,
 int g_h2 = -1;
 int g_gn = env_int("NEO_GEMM_N", 1);  // k-paired half2 GEMM (gemmn.cuh); 0 = k_gemmH
 
+}  // namespace
+bool gemm_sum16() {
+    static const int on = env_int("NEO_FP16_READ_PAIR", 1);
+    return on && scratch().pair;
+}
+namespace {
 // k_gemmC's switches (gemm.h): bit of a type, and the bits that are on
 constexpr bool kq_t(int t) { return t == T_Q4_K || t == T_Q5_K || t == T_Q6_K; }  // halves of experts only (gemm_c_expert)
 constexpr int gc_bit(int t) {

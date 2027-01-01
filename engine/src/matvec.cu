@@ -2,7 +2,9 @@
 // One warp per output row; lane j dequantizes values 8j..8j+7 of each 256-value super-block (dequant.cuh) and
 // multiplies them with fp32 activations, accumulating in fp32. llama.cpp's P100 path quantizes the activations to
 // q8_1 first; this keeps them in fp32, which is at least as precise.
+#include "mailput.cuh"
 #include "matvec.h"
+#include <type_traits>
 #include "gemm.h"
 #include "mem.h"
 #include "scratch.h"
@@ -10,6 +12,7 @@
 #include "dot.cuh"
 #include "util.h"
 #include "q8l.cuh"
+#include "noise.cuh"
 
 #include <cstring>
 #include <vector>
@@ -354,7 +357,7 @@ __global__ void k_reduce_send(const float* __restrict__ part, int P, int nc, int
     float s = 0.f;
     for (int p = 0; p < P; ++p) s += part[((size_t)p * nc + c) * nr + r];
     y[(size_t)c * ldy + r] = s;
-    mail[(size_t)c * ldy + r] = __float_as_uint(s) | (unsigned long long)tag << 32;
+    mail_put(mail, (size_t)c * ldy + r, s, tag);
 }
 // k_reduce, k_gdn_conv (ops.cu) and the copy of its inputs in one: a thread has one row of the matrix and all tokens. The same bits. The
 // rows of the convolution are not written to y: nothing reads them there
@@ -885,6 +888,109 @@ __global__ void __launch_bounds__(NW * 32, 1) k_q8l_stay1(const uint8_t* __restr
         }
         if (g >= ng) return;
     }
+}
+
+// The draft layer's output on two linked cards, everything in one launch: k_ls_mv1 on this card's half of the draft words' rows (nr of them, the first is number r0), the best word and
+// its probability at temperature 1 over both halves. A warp keeps its best row and the sum of exp(score - best); a block's go out as words, the second card's into the first one's
+// memory, where block 0 puts them together and writes the word (its number in the draft set) and the probability into system memory. Ties: the lower number, as k_sample
+constexpr int DO_MAX = 1024;  // words a card: three a block
+// the end of the draft layer's output: block 0 of the first card, 128 threads, puts all blocks' words together (value, number, the sum of the others against it) and writes the word and its probability
+__device__ __forceinline__ void do_finish(const unsigned long long* words, int nb, int others, unsigned tag, int* tok, float* prob, float* sm, int* si, float* ss) {
+    const int tid = threadIdx.x, lane = tid & 31, wi = tid >> 5;
+    int best;
+    float m, sum;
+    // a thread takes a block's three words, all asked for at once
+    m = -INFINITY, best = 0x7fffffff, sum = 0.f;
+#pragma unroll 1
+    for (int b = tid; b < nb + others; b += 128) {
+        const unsigned long long* const p = words + (b < nb ? 3 * b : DO_MAX + 3 * (b - nb));
+        unsigned long long w[3];
+        for (unsigned n = 0;; ++n) {
+#pragma unroll
+            for (int i = 0; i < 3; ++i) asm volatile("ld.volatile.global.u64 %0, [%1];" : "=l"(w[i]) : "l"(p + i));
+            if (((unsigned)(w[0] >> 32) == tag & (unsigned)(w[1] >> 32) == tag & (unsigned)(w[2] >> 32) == tag) || n > 40000000u) break;
+        }
+        const float v = __uint_as_float((uint32_t)w[0]), a = __uint_as_float((uint32_t)w[2]);
+        const int id = (int)(uint32_t)w[1];
+        if (v == -INFINITY) continue;
+        const float d = v - m;
+        sum = d > 0.f ? sum * (m == -INFINITY ? 0.f : expf(-d)) + a : sum + a * expf(d);
+        if (d > 0.f || (d == 0.f && id < best)) m = v, best = id;
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float v = __shfl_xor_sync(0xffffffffu, m, o), a = __shfl_xor_sync(0xffffffffu, sum, o);
+        const int id = __shfl_xor_sync(0xffffffffu, best, o);
+        const float t = fmaxf(m, v);
+        sum = (m == -INFINITY ? 0.f : sum * expf(m - t)) + (v == -INFINITY ? 0.f : a * expf(v - t));
+        if (v > m || (v == m && id < best)) best = id;
+        m = t;
+    }
+    if (lane == 0) sm[wi] = m, si[wi] = best, ss[wi] = sum;
+    __syncthreads();
+    if (tid == 0) {
+#pragma unroll
+        for (int k = 1; k < 4; ++k)
+            if (sm[k] > m || (sm[k] == m && si[k] < best)) m = sm[k], best = si[k];
+        float a = 0.f;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) a += sm[k] == -INFINITY ? 0.f : ss[k] * expf(sm[k] - m);
+        *prob = 1.f / a;
+        __threadfence_system();
+        *tok = best;
+    }
+}
+template <int T>
+__global__ void __launch_bounds__(128) k_draft_out(const uint8_t* __restrict__ W, size_t rb, int r0, int nr, const float* __restrict__ x, unsigned long long* words, unsigned tag, int rank,
+                                                   int others, int* tok, float* prob) {
+    const int tid = threadIdx.x, lane = tid & 31, wi = tid >> 5, stride = gridDim.x * 4;
+    __shared__ float sm[4], ss[4];
+    __shared__ int si[4];
+    float xs[64];
+    {
+        const float4* xp = (const float4*)(x + lane * 64);
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const float4 v = __ldg(xp + i);
+            xs[4 * i] = v.x, xs[4 * i + 1] = v.y, xs[4 * i + 2] = v.z, xs[4 * i + 3] = v.w;
+        }
+    }
+    I4Tab tb;
+    if constexpr (T == T_I4L) tb = i4_tab();
+    int rr = blockIdx.x * 4 + wi, best = 0x7fffffff;
+    float m = -INFINITY, sum = 0.f;
+    LSRow<T> s0, s1;
+    if (rr < nr) ls_load<T>(W + (size_t)rr * rb, lane, s0);
+    auto step = [&](const LSRow<T>& cur, LSRow<T>& nxt) {
+        const int nx = rr + stride;
+        if (nx < nr) ls_load<T>(W + (size_t)nx * rb, lane, nxt);
+        float v = ls_dot1<T>(cur, xs, 0.f, 0.f, lane, tb, false);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        const float d = v - m;  // the first row: infinite
+        sum = d > 0.f ? sum * expf(-d) + 1.f : sum + expf(d);
+        if (d > 0.f) m = v, best = r0 + rr;
+        rr = nx;
+        return rr < nr;
+    };
+    if (rr < nr)
+        while (step(s0, s1) && step(s1, s0)) {
+        }
+    if (lane == 0) sm[wi] = m, si[wi] = best, ss[wi] = sum;
+    __syncthreads();
+    auto put = [&](int i, uint32_t v) { words[(size_t)rank * DO_MAX + 3 * blockIdx.x + i] = v | (unsigned long long)tag << 32; };
+    if (tid == 0) {
+#pragma unroll
+        for (int k = 1; k < 4; ++k)
+            if (sm[k] > m || (sm[k] == m && si[k] < best)) m = sm[k], best = si[k];
+        float a = 0.f;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) a += sm[k] == -INFINITY ? 0.f : ss[k] * expf(sm[k] - m);
+        put(0, __float_as_uint(m)), put(1, (uint32_t)best), put(2, __float_as_uint(a));
+    }
+    if (rank || blockIdx.x) return;
+    __syncthreads();
+    do_finish(words, gridDim.x, others, tag, tok, prob, sm, si, ss);
 }
 
 // rs_group with its stages unrolled by the template (rs_stage, q8l.cuh): groups of 32 in rs_group keep w on the stack
@@ -1699,5 +1805,90 @@ uint32_t ls_repack(uint32_t type, uint8_t* d, int64_t K, int64_t M, cudaStream_t
     if (memcmp(ha.data(), hb.data(), ha.size() * 4) != 0)
         throw std::runtime_error(fmt("ls_repack: %s rows differ after re-arrangement", qinfo(type).name));
     return lt;
+}
+bool draft_out(const DW& W, int r0, int nr, int nr_other, const float* x, unsigned long long* words, unsigned tag, int rank, int* tok, float* prob, cudaStream_t st) {
+    const int most = 4 * 56, mine = std::min((nr + 3) / 4, most), others = std::min((nr_other + 3) / 4, most);
+    if (W.K != 2048 || 3 * most > DO_MAX) return false;
+#define DO(T) case T: k_draft_out<T><<<mine, 128, 0, st>>>(W.d + (size_t)r0 * W.row_bytes, W.row_bytes, r0, nr, x, words, tag, rank, others, tok, prob); break;
+    switch (W.type) {
+        DO(T_Q6L) DO(T_I4L)
+        default: return false;
+    }
+#undef DO
+    CK(cudaGetLastError());
+    return true;
+}
+namespace {
+#include "rough.cuh"
+#include "draft2.cuh"
+}
+size_t draft2_bytes(int rows) { return (size_t)((rows + 1) / 2) * (512 + 8) + (size_t)rows * 4; }
+void draft2_pack(const DW& W, int r0, int nr, const int* id, uint8_t* mem, cudaStream_t st) {  // the copy of rows [r0, r0 + nr)
+    const int step = 8192;
+    const size_t np = (nr + 1) / 2;
+    CK(cudaMemcpy(mem + np * 520, id, (size_t)nr * 4, cudaMemcpyHostToDevice));
+#define DP(T) case T: for (int a = 0; a < nr; a += step) k_draft2_pack<T><<<std::min(step, nr - a), 64, 0, st>>>(W.d + (size_t)r0 * W.row_bytes, W.row_bytes, a, nr, (uint4*)mem, (float2*)(mem + np * 512)); break;
+    switch (W.type) { DP(T_Q6L) DP(T_I4L) }
+#undef DP
+    CK(cudaGetLastError());
+    CK(cudaStreamSynchronize(st));
+}
+size_t draft2_tail_bytes(int n) { return (size_t)((n + 3) / 4) * (512 + 16) + (size_t)n * 4; }
+void draft2_tail_pack(const DW& W, const int* id, int n, uint8_t* mem, cudaStream_t st) {
+    const size_t nq = (n + 3) / 4;
+    int* const d = (int*)(mem + nq * 528);
+    CK(cudaMemcpy(d, id, (size_t)n * 4, cudaMemcpyHostToDevice));
+    const int step = 8192;
+#define DP(T) case T: for (int a = 0; a < n; a += step) k_draft2_pack_t<T><<<std::min(step, n - a), 64, 0, st>>>(W.d, W.row_bytes, a, d, n, (uint4*)mem, (float4*)(mem + nq * 512)); break;
+    switch (W.type) { DP(T_Q6L) DP(T_I4L) }
+#undef DP
+    CK(cudaGetLastError());
+    CK(cudaStreamSynchronize(st));
+}
+bool draft_out2(const DW& W, const uint8_t* copy, int r0, int nr, int nr_other, const float* x, unsigned long long* words, unsigned tag, int rank, int* tok, float* prob, cudaStream_t st, const uint8_t* tail, const DW* all, int nt, int first,
+                const DraftDraw& dd) {
+    DraftTail dt;
+    if (tail) {
+        const size_t nq = (nt + 3) / 4;
+        dt.P = (const uint4*)tail, dt.sc = (const float4*)(tail + nq * 512), dt.id = (const int*)(tail + nq * 528), dt.W = all->d, dt.n = nt, dt.first = first;
+    }
+    if (W.K != 2048 || !copy || 3 * D2_B > DO_MAX || std::min(nr, nr_other) < D2_B * D2_W) return false;
+    const size_t np = (nr + 1) / 2;
+    const int* const id = (const int*)(copy + np * 520);
+#define D2A(T, D) k_draft2<T, D><<<D2_B, D2_W * 32, 0, st>>>((const uint4*)copy, (const float2*)(copy + np * 512), W.d + (size_t)r0 * W.row_bytes, W.row_bytes, r0, nr, x, words, tag, rank, D2_B, tok, prob, dt, id, dd)
+#define D2(T) case T: if (dd.it > 0.f) D2A(T, true); else D2A(T, false); break;
+    switch (W.type) {
+        D2(T_Q6L) D2(T_I4L)
+        default: return false;
+    }
+#undef D2
+#undef D2A
+    CK(cudaGetLastError());
+    return true;
+}
+size_t rough_bytes(int V) { return (size_t)((V / 2 + 32 + 31) / 32) * 32 * RO_REC + RO_WORDS * 8 + (size_t)8 * 2048 * 4; }
+bool rough_fits(uint32_t type, int64_t K) { return K == 2048 && (type == T_Q6L || type == T_I4L); }
+// the 2-bit copy of rows [r0, r0 + nr) of the output matrix
+void rough_pack(const DW& W, int r0, int nr, Rough& R, uint8_t* mem, cudaStream_t st) {
+    const size_t rows = (size_t)(nr + 31) / 32 * 32;
+    if (nr > RO_B * RO_G * 32) return;
+    R.P = mem, R.se = (float*)(mem + rows * RO_ROW), R.own = (unsigned long long*)(mem + rows * RO_REC), R.x = (float*)(R.own + RO_WORDS), R.r0 = r0, R.nr = nr;
+    CK(cudaMemsetAsync(R.P, 0, rows * RO_REC + RO_WORDS * 8, st));
+    const uint8_t* d = W.d + (size_t)r0 * W.row_bytes;
+    if (W.type == T_Q6L) k_rough_pack<T_Q6L><<<nr, 64, 0, st>>>(d, W.row_bytes, nr, (uint4*)R.P, (float4*)R.se, (uint4*)(R.se + 4 * rows));
+    else k_rough_pack<T_I4L><<<nr, 64, 0, st>>>(d, W.row_bytes, nr, (uint4*)R.P, (float4*)R.se, (uint4*)(R.se + 4 * rows));
+    CK(cudaGetLastError());
+}
+// the best words of T tokens (tok, in system memory, by the first card); R.x keeps their inputs. false: not for this many
+bool rough_best(const DW& W, const Rough& R, const float* x, int T, unsigned long long* in, unsigned long long* out, unsigned tag, int rank, int* tok, cudaStream_t st, int first) {
+    if (!R.P || T > RO_T) return false;
+    x += (size_t)first * 2048, tok += first;
+    const uint8_t* d = W.d + (size_t)R.r0 * W.row_bytes;
+#define RO(Y, n) case n: k_rough<Y, n><<<RO_B, RO_W * 32, 0, st>>>((const uint4*)R.P, (const float4*)R.se, (const uint4*)(R.se + 4 * ((size_t)(R.nr + 31) / 32 * 32)), d, W.row_bytes, R.nr, R.r0, x, R.own, in, out, tag, rank, tok, R.x + (size_t)first * 2048); break;
+    if (W.type == T_Q6L) switch (T) { RO(T_Q6L, 1) RO(T_Q6L, 2) RO(T_Q6L, 3) RO(T_Q6L, 4) RO(T_Q6L, 5) RO(T_Q6L, 6) }
+    else switch (T) { RO(T_I4L, 1) RO(T_I4L, 2) RO(T_I4L, 3) RO(T_I4L, 4) RO(T_I4L, 5) RO(T_I4L, 6) }
+#undef RO
+    CK(cudaGetLastError());
+    return true;
 }
 }  // namespace neo

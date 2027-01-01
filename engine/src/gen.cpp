@@ -9,6 +9,7 @@
 #include "util.h"
 
 #include <algorithm>
+#include <fstream>
 #include <iterator>
 #include <set>
 #include <cmath>
@@ -678,7 +679,6 @@ int Generator::constrained_draw(int row, uint64_t seed) {
 int Generator::prefill(const std::vector<int>& prompt, const SampleParams& sp, uint64_t seed) {
     sp_ = sp;
     seed_ = seed;
-    ncall_ = 0;
     // M-RoPE positions for every cell of this prompt (an image's 2-D grid, and the shift of the text after it), and for the
     // answer after it; without an image every cell is its index, as text has always been
     if (pos_override_ && pos_override_n_ == (int)prompt.size() && !prompt.empty()) {
@@ -1046,14 +1046,16 @@ int Generator::prefill(const std::vector<int>& prompt, const SampleParams& sp, u
     gen0_ = (int)prompt.size();
     if (trace()) trace_prompt();
     if (opt_.mtp_odds) {  // each answer starts from the same: a request sent again is drafted the same way, whatever ran before it
-        recent_ = .75, gain_ms_ = 160, gain_n_ = 20;
+        static const double us = env_int("NEO_MTP_US", 400), tok_us = env_int("NEO_TOK_US", 8000);
+        MTP_MS = us * 1e-3;
+        recent_ = .75, gain_ms_ = 20 * tok_us * 1e-3, gain_n_ = 20;
         acc_s_[1] = 9, acc_t_[1] = 10;
     }
     loop_ = LoopState();
     loop_nudged = loop_obs = 0;
     loop_secs = 0;
     int tok;
-    const uint64_t sd = seed_ ^ (++ncall_ * 0x2545F4914F6CDD1Dull);
+    const uint64_t sd = noise_seed(seed_, (int)prompt.size());
     if (adjust.on) adj_begin(prompt);
     m_.sample(1, sp_, sd, &tok, nullptr, nullptr, adjust.on ? adj_ : nullptr, &adj_par_);
     cons_stats = ConstraintStats();
@@ -1163,6 +1165,20 @@ int Generator::step(std::vector<int>& out) {
     return step_finish(out);
 }
 
+// How the draft of the word at place `at` is drawn: a sampled answer's with the noise that word will be drawn with, so that the two agree
+// as often as the distributions allow. Only the draft depends on it, never the answer
+DraftDraw Generator::draft_draw(int at) const {
+    static const int on = env_int("NEO_DRAFT_DRAW", 1);
+    static const double rel = env_int("NEO_DRAFT_CUT", 50) * 1e-2;
+    DraftDraw dd;
+    if (!on || sp_.temp <= 0.f) return dd;
+    static const double sharp = env_int("NEO_DRAFT_SHARP", 150) * 1e-2;
+    dd.it = (float)(sharp / sp_.temp);
+    dd.cut = (float)(sp_.temp * std::log(std::max({(double)sp_.min_p, (1. - sp_.top_p) * rel, 1e-6})));
+    dd.key = noise_seed(seed_, at);
+    return dd;
+}
+
 // The MTP block's drafts: a token goes into the window while its chance of being accepted, times what a token is worth now, pays for
 // its column, counting what drafting on may bring
 void Generator::draft_chain(std::vector<int>& d) {
@@ -1172,7 +1188,7 @@ void Generator::draft_chain(std::vector<int>& d) {
     double cum = 1;
     int prev = last_;
     for (int k = 0; k < opt_.mtp_max; ++k) {
-        m_.mtp_draft(prev, pos + k, k);
+        m_.mtp_draft(prev, pos + k, k, draft_draw(pos + 1 + k));
         int t;
         float p;
         m_.sample(1, greedy, 0, &t, &p);
@@ -1180,6 +1196,13 @@ void Generator::draft_chain(std::vector<int>& d) {
         const double z = -.861 + .588 * std::min(9.0, std::log(p / (1 - p + 1e-5))) - (k == 0 ? 0 : k == 1 ? .361 : .618) +
                          .337 * std::log(recent_ / (1 - recent_));
         const double a = 1 / (1 + std::exp(-z));
+        static const int always = env_int("NEO_DRAFT_ALWAYS", 0);  // test: so many drafts whatever their chance, and what they were
+        if (always) {
+            if (trace()) fprintf(trace(), "D %d %.5f %.4f\n", k, p, recent_);
+            d.push_back(t), prev = t;
+            if (k + 1 == always) return;
+            continue;
+        }
         cum *= a;
         double ahead = 0, v = 0, q = cum;
         for (int i = k + 1; i < opt_.mtp_max; ++i) {
@@ -1284,11 +1307,21 @@ int Generator::step_finish(std::vector<int>& out) {
     const bool from_lookup = plan_.from_lookup, any_pen = plan_.any_pen;
     const RowPen& pen = plan_.pen;
     int s[32];
-    const uint64_t sd = seed_ ^ (++ncall_ * 0x2545F4914F6CDD1Dull);
+    const uint64_t sd = noise_seed(seed_, pos + 1);  // row j draws the word at pos + 1 + j
     if (adjust.on)
         for (int j = 0; j < K; ++j) adj_entry(d[j]), adj_par_.d[j] = d[j];
     m_.sample(1 + K, sp_, sd, s, nullptr, any_pen ? &pen : nullptr, adjust.on ? adj_ : nullptr, &adj_par_);
     const double tv = (now_s() - plan_.t0) * 1e3;
+    // test (replay): the answer is that text whatever the rows say, so that two builds do the same steps
+    if (!replay.empty() && replay_says)  // where the model would have written another word than the text (rows behind right drafts only)
+        for (int j = 0; j <= K; ++j) {
+            const size_t at = (size_t)std::max(0, pos + 1 + j - gen0_);
+            if (at >= replay.size()) break;
+            if (s[j] != replay[at]) replay_says((int)at, K + 1, j, s[j]);
+            if (j < K && d[j] != replay[at]) break;
+        }
+    if (!replay.empty())
+        for (int j = 0; j <= K; ++j) s[j] = replay[std::min((size_t)std::max(0, pos + 1 + j - gen0_), replay.size() - 1)];
     if (constraint) {
         // row j decides the token after the drafts before it: each row's token in the state those drafts lead to, drawn again
         // if refused; a draft that the (new) token equals is accepted and the next row is checked, as below
@@ -1376,6 +1409,7 @@ namespace neo {
 
 // time verify windows of 1..16 rows (deferred, never committed; the state is reset after) to seed the cost model
 void Generator::calibrate() {
+    m_.set_rough(false);  // random tokens leave nearly every word possible: 6 ms instead of 0.3 (rough.cuh)
     SampleParams greedy;
     // varied tokens: real windows route to different experts (repeating one token would keep them in L2)
     std::vector<int> toks(16);
@@ -1391,6 +1425,7 @@ void Generator::calibrate() {
         }
         cost_[T] = best;
     }
+    m_.set_rough(true);
     reset();
     if (getenv("NEO_GEN_VERBOSE")) {
         fprintf(stderr, "neo: verify window cost (ms):");

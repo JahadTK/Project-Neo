@@ -88,6 +88,33 @@ int main(int argc, char** argv) {
             m.mtp_catchup(conv(q) + c, k, c);
         }
     };
+    std::vector<std::vector<uint8_t>> kept(S);  // the states alone, to say what differs
+    auto where = [&](int q) {  // snap[0] against kept[q]: the first differing parts, in state_parts()'s order (model.cu)
+        const HParams& h = m.hp;
+        const size_t C = 2 * h.ssm_kh * h.ssm_state + h.ssm_vh * h.ssm_state, V4 = (size_t)V * 4, tail = (size_t)h.hc * h.n_embd * 4;
+        size_t recr = 0;
+        for (auto& L : m.layers) recr += L.recr;
+        const size_t attn = m.layers.size() - recr, own = m.state_bytes() / m.page_parts();
+        const size_t conv = recr * 3 * C * 4, ssm = recr * h.ssm_vh * h.ssm_state * h.ssm_state * 4, ple = (size_t)(h.ple_kernel - 1) * h.ple_ngram * tail;
+        const size_t ring = own - V4 - tail - conv - ssm - ple, row = (size_t)h.idx_dim * 4, a_layer = ring / attn / row;
+        const std::pair<const char*, size_t> parts[] = {{"convolution", conv}, {"recurrent state", ssm}, {"embedding history", ple}, {"index keys", ring}, {"draft layer's input", tail}};
+        for (int c = 0; c < m.page_parts(); ++c) {
+            size_t at = c * own;
+            for (auto& p : parts) {
+                size_t n = 0, first = 0;
+                for (size_t i = 0; i < p.second; i += 4)
+                    if (memcmp(snap[0] + at + i, kept[q].data() + at + i, 4)) first = n++ ? first : i;
+                if (n) {
+                    printf("      conversation %d, card %d, %s: %zu of %zu values differ, the first at %zu", q, c, p.first, n, p.second / 4, first / 4);
+                    if (p.second == ring)
+                        for (size_t r = 0; r < ring / row; ++r)
+                            if (memcmp(snap[0] + at + r * row, kept[q].data() + at + r * row, row)) printf("%s%zu.%zu", r * row <= first ? "; layer.place " : " ", r / a_layer, r % a_layer);
+                    printf("\n");
+                }
+                at += p.second;
+            }
+        }
+    };
     auto state = [&](int q) {
         m.use_seq(q);
         m.save_state(snap[0]);
@@ -103,7 +130,22 @@ int main(int argc, char** argv) {
     for (int depth : depths) {
         std::vector<int> pos0 = {depth, depth / 2 + 37, depth - 5, depth / 4 + 2};
         // alone
-        std::vector<std::vector<uint64_t>> ref(S);
+        std::vector<std::vector<uint64_t>> ref(S), word(S), draft(S);
+        // the words the sampler takes from a step's rows, and two drafts after it
+        auto words = [&](int n) {
+            int t[16];
+            m.sample(n, SampleParams(), 0, t, nullptr);
+            return fnv(t, (size_t)n * 4);
+        };
+        int last_drafts[2] = {};
+        auto drafts = [&](int q, int p) {
+            int t[2];
+            m.use_seq(q);
+            m.mtp_draft(conv(q)[p], p, 0), m.sample(1, SampleParams(), 0, t, nullptr);
+            m.mtp_draft(t[0], p + 1, 1), m.sample(1, SampleParams(), 0, t + 1, nullptr);
+            last_drafts[0] = t[0], last_drafts[1] = t[1];
+            return fnv(t, 8);
+        };
         std::vector<uint64_t> ref_state(S);
         std::vector<int> endp(S);
         for (int q = 0; q < S; ++q) {
@@ -114,18 +156,21 @@ int main(int argc, char** argv) {
                 m.use_seq(q);
                 m.forward(conv(q) + p, n, p, lg.data(), true, true);
                 ref[q].push_back(fnv(lg.data(), (size_t)n * V * 4));
+                word[q].push_back(words(n));
                 m.commit(keep);
                 m.mtp_catchup(conv(q) + p, keep, p);
                 p += keep;
+                draft[q].push_back(drafts(q, p));
             }
             endp[q] = p;
             ref_state[q] = state(q);
+            kept[q].assign(snap[0], snap[0] + m.state_bytes());
         }
         // in shared steps
         for (int K = 2; K <= S; ++K) {
             for (int q = 0; q < K; ++q) read(q, pos0[q]);
             std::vector<int> p = pos0;
-            int diff = 0;
+            int diff = 0, dword = 0, ddraft = 0;
             for (int i = 0; i < steps; ++i) {
                 std::vector<Seg> segs;
                 // a different order of columns every step
@@ -133,20 +178,35 @@ int main(int argc, char** argv) {
                     const int q = (k + i) % K;
                     segs.push_back({q, conv(q) + p[q], plans[q][i % plans[q].size()], p[q]});
                 }
-                m.forward_segs(segs);
-                for (Seg& s : segs) {
-                    m.use_seq(s.seq);
-                    m.read_logits(s.T, lg.data());
-                    diff += fnv(lg.data(), (size_t)s.T * V * 4) != ref[s.seq][i];
-                    const int keep = 1 + (i * 7 + s.seq) % s.T;
-                    m.commit(keep);
-                    m.mtp_catchup(conv(s.seq) + p[s.seq], keep, p[s.seq]);
-                    p[s.seq] += keep;
+                // as the server packs them (gate.cpp): as many as one step takes
+                for (size_t at = 0; at < segs.size();) {
+                    std::vector<Seg> now;
+                    int cols = 0;
+                    while (at < segs.size() && cols + segs[at].T <= m.most_columns()) cols += segs[at].T, now.push_back(segs[at++]);
+                    m.forward_segs(now);
+                    for (Seg& s : now) {
+                        m.use_seq(s.seq);
+                        dword += words(s.T) != word[s.seq][i];
+                        m.read_logits(s.T, lg.data());
+                        diff += fnv(lg.data(), (size_t)s.T * V * 4) != ref[s.seq][i];
+                        const int keep = 1 + (i * 7 + s.seq) % s.T;
+                        m.commit(keep);
+                        m.mtp_catchup(conv(s.seq) + p[s.seq], keep, p[s.seq]);
+                        p[s.seq] += keep;
+                    }
+                }
+                for (const Seg& s : segs) {
+                    const bool other = drafts(s.seq, p[s.seq]) != draft[s.seq][i];
+                    if (other) printf("      conversation %d, step %d, cell %d: other drafts, %d and %d\n", s.seq, i, p[s.seq], last_drafts[0], last_drafts[1]);
+                    ddraft += other;
                 }
             }
             check(fmt("depth %d: %d conversations in shared steps: %d of %d windows differ", depth, K, diff, K * steps), diff == 0);
+            check(fmt("depth %d: %d conversations in shared steps: %d of %d windows' words differ", depth, K, dword, K * steps), dword == 0);
+            check(fmt("depth %d: %d conversations in shared steps: %d of %d windows' drafts differ", depth, K, ddraft, K * steps), ddraft == 0);
             int sd = 0;
-            for (int q = 0; q < K; ++q) sd += state(q) != ref_state[q];
+            for (int q = 0; q < K; ++q)
+                if (state(q) != ref_state[q]) ++sd, where(q);
             check(fmt("depth %d: %d conversations: %d states differ at the end", depth, K, sd), sd == 0);
         }
         // a prompt read while another conversation writes between its layers
@@ -190,7 +250,7 @@ int main(int argc, char** argv) {
             for (int q = 0; q < S; ++q) read(q, depth - q);
             for (int K = 1; K <= S; ++K)
                 for (int n : {1, 2, 3, 4, 5, 6, 8}) {
-                    if (K * n > 16 || (K > 1 && n < 2)) continue;
+                    if (K * n > (K > 1 ? m.most_columns() : 16) || (K > 1 && n < 2)) continue;
                     double best = 1e9, sum = 0;
                     for (int r = 0; r <= reps; ++r) {
                         const double t0 = now_s();

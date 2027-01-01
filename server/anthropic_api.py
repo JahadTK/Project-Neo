@@ -9,7 +9,7 @@ Mapped: system (text or text blocks), and system messages between the turns (tex
 assistant messages with text, image (base64; a url only with image_fetch on), tool_use, tool_result (text or blocks;
 is_error) and thinking blocks; tools with input_schema, also with defer_loading (tool_reference, tool_addition and
 tool_removal bring them in and out); tool_choice auto, any, tool and none, with disable_parallel_tool_use; thinking
-(adaptive, enabled with budget_tokens, disabled; without the field the model does not reason) and output_config.effort to
+(adaptive, enabled with budget_tokens, which is kept to, disabled; without the field the model does not reason) and output_config.effort to
 Neo's reasoning effort; stop_sequences,
 temperature, top_p, top_k, max_tokens. Accepted and ignored: metadata, cache_control on any block (prefix reuse is
 automatic), service_tier, and the like. Refused with a clear 400: PDF documents, Anthropic's own tools, MCP servers,
@@ -490,6 +490,9 @@ def to_chat(body):
         p["_no_think"] = True
     if eff is not None:
         p["reasoning_effort"] = eff
+    th = body.get("thinking")
+    if isinstance(th, dict) and th.get("type") == "enabled" and th.get("budget_tokens") is not None:
+        p["thinking_budget"] = th["budget_tokens"]  # the server ends the thinking there (neo_server.think_limit)
     fmt = (body.get("output_config") or {}).get("format") or body.get("output_format")  # its name while it was in beta
     if fmt is not None:
         if not isinstance(fmt, dict) or fmt.get("type") != "json_schema" or not isinstance(fmt.get("schema"), dict):

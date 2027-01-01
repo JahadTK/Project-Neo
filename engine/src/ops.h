@@ -47,15 +47,96 @@ void qsa_prep(const float* qf, const float* kin, const float* vin, const float* 
 // dpos: device position of the first token; pos0 (host) sizes the grid unless nch_force > 0.
 // ag: the combined rows go on through the gate (gate_sigmoid_mul) to the output matrix W; done: qsa_attend did that too, and out is not
 // written, only its fp16 form for the prompt GEMM
+bool mix_takes(int T);
+// asks the next mixer to do route()'s work too (two linked cards, short windows; scratch().rjoin.done says whether it did)
+void route_with_mixer(const DW& g, const DW& u, const float* wsg, const DW& router, float* h, float* sg, int* ids, float* w, int T, cudaStream_t st);
+bool route(const DW& g, const DW& u, const float* wsg, const DW& router, const float* x, float* h, float* sg, int* ids, float* w, int T, cudaStream_t st);
+// several small copies from pinned system memory in one launch: words [off, off + n) of src to dst, one after the other
+struct UpSeg {
+    void* dst;
+    int off, n;
+};
+constexpr int UP_SEGS = 12;
+void upload(const uint32_t* src, const UpSeg* seg, int k, cudaStream_t st);
+// the same from several places of pinned memory: n words from src to dst, in one launch
+struct UpFrom {
+    const void* src;
+    void* dst;
+    int n;
+};
+void upload_from(const UpFrom* seg, int k, cudaStream_t st);
+// the draft layer's input matrix for 1 to 4 tokens (eh: mtp_prep's rows): the four streams' residual as the sum of f0 and f1; then the mixer that takes it from there, with what
+// Scratch::join asks for (mix.cuh). false: not done
+// rows [a0, a0 + n0) of W0 and [a1, a1 + n1) of W1 (bf16, 2,048 columns) times 1 to 4 rows x, into their places in y0 and y1: one launch (plein.cuh). false: not such matrices
+bool ple_in(const DW& W0, const DW& W1, int a0, int n0, int a1, int n1, const float* x, int T, float* y0, float* y1, cudaStream_t st);
+bool mtp_in(const DW& W, const float* eh, float* f0, float* f1, int T, cudaStream_t st);
+bool mix_fresh(const DW& di, const DW& up, float* res, const float* f0, const float* f1, float* inject, const float* nw, float* mixed, int T, float eps, unsigned* err, cudaStream_t st);
+// qsa_prep, the index keys' matrix and idx_pool in one launch, for short windows; false: not done
+bool att_pre(const float* qf, const float* kin, const float* vin, const float* q_norm, const float* k_norm, float* q_out, KVView kv, const int* dpos, int T, int n_head, int n_kv, float eps,
+             float rope_base, int n_rot, int max_T, const int* sect, const DW& Wi, const float* x, float* ring, uint8_t* pk, size_t kst, const float* w, const int* dpos_all, int max_ctx, cudaStream_t st);
+// What an attention layer does before it attends (k_att_pre), for a launch that does it itself: the matrices' results and their norms, and the index keys' part (attidx.cuh)
+struct AttPre {
+    const float *qf = nullptr, *kin = nullptr, *vin = nullptr, *qn = nullptr, *kn = nullptr;
+    const int* dpos = nullptr;
+    int max_T = 0, n_rot = 0;
+    float eps = 0.f, base = 0.f;
+    int sect[4] = {};
+    const float* rope = nullptr;   // rope_rows
+    const uint16_t* Wi = nullptr;  // null: no index keys
+    const float *x = nullptr, *w = nullptr;
+    float* ring = nullptr;
+    uint8_t* pk = nullptr;
+    size_t kst = 0;
+    const int* dpos_all = nullptr;
+    int max_ctx = 0;
+    unsigned long long* words = nullptr;
+    unsigned tag = 0, *err = nullptr;
+    const int* list = nullptr;     // idx_pick's: not every cell is read
+    const int* list2 = nullptr;    // more than 4 tokens: that of the tokens from split on
+    int split = 0;
+    int tok0 = 0;                  // the first token's bit in it
+    bool made = false;             // queries and the cache's rows are there already: only the list
+};
+// the indexer of a short window in one launch (idxpick.cuh)
+struct PickPar {
+    const uint16_t *Wk = nullptr, *Wq = nullptr;  // Wk null: the keys of the window are made already
+    const float *x = nullptr, *wk = nullptr, *wq = nullptr, *rope = nullptr;
+    float* ring = nullptr;
+    uint8_t* pk = nullptr;
+    size_t kst = 0;
+    const int *dpos = nullptr, *dpos_all = nullptr;
+    int max_T = 0, max_ctx = 0, n_rot = 0, top = 0;
+    float eps = 0.f, base = 0.f;
+    int sect[4] = {};
+    unsigned long long* words = nullptr;
+    unsigned *hist = nullptr, *clear = nullptr;
+    int* list = nullptr;
+    unsigned tag = 0, *err = nullptr;
+};
+size_t idx_pick_bytes();
+bool idx_pick_fits(int T, int pos0, int heads, int dim, int top, int n_rot, const DW& Wk, const DW& Wq);
+const int* idx_pick(PickPar a, int T, cudaStream_t st, int which = 0);  // the list, for AttPre
 struct AttGate {
     const float* qf;
     const DW* W;
     bool done = false;
+    // two cards, a short window: set, the output matrix may come in the same launch too, with its rows in y and on their way to the other card; sent says so
+    float* y = nullptr;
+    unsigned long long* mail = nullptr;
+    unsigned tag = 0, *err = nullptr;
+    bool sent = false;
+    AttPre* pre = nullptr;  // set (att_one_fits): att_pre was not called, the attention does its work
 };
 void qsa_attend(const float* q, KVView kv, float* out, float* part, int pos0, const int* dpos, int T, int n_head,
                 int n_kv, float scale, cudaStream_t st, const int* cells = nullptr, const int* ncell = nullptr,
                 int lmax = 0, int nch_force = 0, int t1 = 0, int t2 = 0, int last = -1, AttGate* ag = nullptr);  // last: this group combines the chunk (-1: the one that ends it)
 // t1, t2 (t2 > 0; cells lists, T > 16): only the tokens [t1, t2) of the chunk
+// the rotation's cosines and sines of a window whose tokens have one position each (text, no picture before): row (position % ROPE_ROWS) of a table, HD / 2 cosines and as many sines; made a few
+// hundred positions ahead. pos4: the window's four positions, max_T apart, in system memory. null: other positions
+constexpr int ROPE_ROWS = 1024;
+const float* rope_rows(const int* pos4, int max_T, int T, int n_rot, float base, cudaStream_t st);
+// two cards, 1 to 3 tokens, every cell read: may qsa_attend do att_pre's work?
+bool att_one_fits(int T, int pos0, const KVView& kv, int n_head, int n_kv, int n_rot, const DW& W, const DW& Wi);
 void qsa_set_c(int on);  // prompt attention in k_qsa_attend_c (attnc.cu): 1, 0 k_qsa_attend_s, -1 NEO_ATTN_C (default 1). Same results
 
 // QSA indexer (llama.cpp build_qsa_sel): blocks of kpool=4 cells, each scored by one pooled key = rope(rms(mean of
@@ -65,6 +146,9 @@ void qsa_set_c(int on);  // prompt attention in k_qsa_attend_c (attnc.cu): 1, 0 
 // kst: bytes between groups of 1,024 blocks in pk; the keys are stored with pk_bits() bits (pkfmt.h)
 // dpos: four positions per token (t, h, w, sequential), one block of max_T each; sect: the rope sections (M-RoPE)
 // dpos_all: the four positions per sequence position (max_ctx each), for a pooled block whose first member is older
+// rows of raw index keys kept a layer: the open block's up to 3 before a window must outlive all of its rows (16), as those may be rejected. (8 up to 1.2.1: one of them could be overwritten from
+// 7 rows on)
+constexpr int IDX_RING = 32;
 void idx_pool(const float* kraw, float* ring, uint8_t* pk, size_t kst, const float* k_norm, const int* dpos, int T, float eps,
               float rope_base, int n_rot, int max_T, const int* dpos_all, int max_ctx, const int* sect, cudaStream_t st);
 // q [T][heads][128] normalized+roped in place; cells [T][lmax], ncell [T]. scores: scratch of score_cap floats; the tokens are
@@ -79,6 +163,8 @@ void router_topk(const float* logits, int* ids, float* w, int T, int n_expert, i
 bool moe_halves(const DW& g, const DW& d);  // halves of K-quant experts (two cards): moe_gate_up and moe_down have kernels for windows too
 // wide windows on two cards: the pairs of tokens and experts grouped by expert (kqwin.cuh); yp[pair][2048], for moe_combine
 struct GTile;
+// two cards, 1 to 4 tokens: moe_gate_up, moe_down and shared_down_q8l in one launch (exone.cuh); sends the rows if there is mail. false: not for these matrices
+bool experts_one(const DW& g, const DW& u, const DW& d, const DW& sd, const float* x, const int* ids, const float* w, const float* hs, const float* sg, float* y, int T, int n_used, cudaStream_t st);
 bool moe_window_ok(const DW& g, const DW& u, const DW& d, int T, int n_used);
 void moe_window(const DW& g, const DW& u, const DW& d, const float* x, const int* ids, float* h, float* yp, int T, int* order, GTile* tiles,
                 int* ntiles, cudaStream_t st);
@@ -163,6 +249,10 @@ struct GdnLazy {
     int n = 0;
 };
 bool gdn_lazy_ok(const DW& ba);
+// two cards: gdn_fused, its output matrix W and the rows for the other card (mail) in one launch; y: this card's sums. false: not for this shape
+bool gdn_out(const float* qkv, const float* x, const DW& ba, const float* dt, const float* a, float* state, const float* z, int ldz, const float* nw, int T, int nkh, int nvh, int K,
+             float eps, bool commit, float* beta_out, float* g_out, cudaStream_t st, const GdnKeep* keep, const GdnLazy* lazy, const struct DW& W, float* y, unsigned long long* mail, unsigned tag,
+             unsigned* err);
 void gdn_fused(const float* qkv, const float* x, const DW& ba, const float* dt, const float* a, float* state,
                const float* z, int ldz, const float* nw, float* out, int T, int nkh, int nvh, int K, float eps,
                bool commit, float* beta_out, float* g_out, cudaStream_t st, const GdnKeep* keep = nullptr, const GdnLazy* lazy = nullptr);

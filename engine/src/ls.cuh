@@ -19,6 +19,9 @@
 // the FFMA forms q x 2^(p-49) with the same single rounding as q x (power-of-two scaling is exact for normal numbers),
 // so a weight costs one AND and one FFMA. Accumulators are kept per field position and scaled back exactly.
 #pragma once
+#ifndef LDW  // how weights are loaded: "" through the SM's own cache, ".cg" past it. A sector (32 bytes) that a warp reads in two halves crosses the chip twice with .cg: experts 72 against 57 us
+#define LDW ""
+#endif
 
 namespace neo {
 
@@ -28,12 +31,12 @@ template <int T> __host__ __device__ constexpr int ls_chunk_bytes() { return 8 *
 
 __device__ __forceinline__ uint32_t ls_ldcg(const uint32_t* p) {
     uint32_t v;
-    asm volatile("ld.global.cg.u32 %0, [%1];" : "=r"(v) : "l"(p));
+    asm volatile("ld.global" LDW ".u32 %0, [%1];" : "=r"(v) : "l"(p));
     return v;
 }
 __device__ __forceinline__ uint32_t ls_ldcg16(const uint16_t* p) {
     unsigned short v;
-    asm volatile("ld.global.cg.u16 %0, [%1];" : "=h"(v) : "l"(p));
+    asm volatile("ld.global" LDW ".u16 %0, [%1];" : "=h"(v) : "l"(p));
     return v;
 }
 __device__ __forceinline__ uint32_t ls_prmt(uint32_t a, uint32_t b, uint32_t sel) {

@@ -43,6 +43,26 @@ constexpr int E = 2048, NLO = 256, KDI = 4 * E, P = 8, NWARP = 20, NTHR = NWARP 
 
 __device__ __forceinline__ float sigm_(float x) { return 1.0f / (1.0f + expf(-x)); }
 __device__ __forceinline__ float silu_(float x) { return x / (1.0f + expf(-x)); }
+// The same without a jump (Q): 1.f / d has a way for rare numbers that is called, and in front of a call a warp waits for all it has asked for. The card's reciprocal, one step of Newton's, and for
+// the quotient its remainder: the division's own quick way, so the same bits as without Q (a step's size must not show in a token, conversations share steps). e^80: both ways, no larger d. Q is for
+// steps of 1 and 2 tokens: in wider ones the compiler then keeps more at hand than there are registers
+__device__ __forceinline__ float rcq_(float d) {
+    float r;
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(d));
+    return fmaf(r, fmaf(-d, r, 1.0f), r);
+}
+template <bool Q>
+__device__ __forceinline__ float sigq_(float x) {
+    const float d = 1.0f + expf(fminf(-x, 80.f));
+    return Q ? rcq_(d) : 1.0f / d;
+}
+template <bool Q>
+__device__ __forceinline__ float silq_(float x) {
+    const float d = 1.0f + expf(fminf(-x, 80.f));
+    if (!Q) return x / d;
+    const float r = rcq_(d), a = __fmul_rn(x, r);
+    return fmaf(r, fmaf(-d, a, x), a);
+}
 __device__ __forceinline__ float wsum_(float v) {
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
@@ -92,6 +112,11 @@ __device__ __forceinline__ void x16l1(const float* p, float (&xv)[16]) {
 // RX (two cards, mode 2): out holds this card's half; the first blocks add the other's, which comes by mail while the weights load
 // W: the activations staged so that neighbouring lanes read neighbouring addresses, and each weight decoded once for up to 4 (B) or all (C)
 // tokens; the same bits
+// From 8 tokens on there are several groups, and the weights have to last over the loop: with the card's byte converter (sw_dot's CVT) the registers did not do, 352 bytes a thread
+// lay in memory, and the launch took half as long again
+#ifndef HCT_CVT_TO
+#define HCT_CVT_TO 8
+#endif
 template <int N> struct HcN {
     static constexpr int value = N;
 };
@@ -253,7 +278,7 @@ __global__ void __launch_bounds__(NTHR, 1)
 #pragma unroll
                     for (int c = 0; c < NP; ++c) acc[r][c] = 0.f;
 #pragma unroll
-                    for (int k = 0; k < 2; ++k) sw_dot<NC, NP>(wb[k][r], xf, 128 * k + lane, 32, acc[r]);
+                    for (int k = 0; k < 2; ++k) sw_dot<NC, NP, (NT < HCT_CVT_TO)>(wb[k][r], xf, 128 * k + lane, 32, acc[r]);
                     const float v = sw_sum<NP>(acc[r], lane);
                     const int row = gB * 2 + r, c = lane / (32 / NP);
                     if (lane % (32 / NP) == 0 && c < NC && row < nr) part[((size_t)pB * NT + t0 + c) * nr + row] = v;

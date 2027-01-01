@@ -1,5 +1,6 @@
 // Project Neo: weight matrices on the GPU and the matrix-vector products of decode.
 #pragma once
+#include "sample.h"
 #include <cstdint>
 #include <cstddef>
 #include <cuda_runtime.h>
@@ -27,6 +28,29 @@ void matvec_rows(const DW& W, int64_t r0, int64_t nr, const float* x, float* y, 
 
 // dequantize rows [r0, r0+nr) of W to fp32 (tests, and the dense path of prompt reading)
 void dequant_rows(const DW& W, int64_t r0, int64_t nr, float* out, cudaStream_t st);
+
+// two linked cards: the best of the draft words and its probability in one launch (matvec.cu, k_draft_out); rows [r0, r0 + nr) of W are this card's. words: in the first card's memory,
+// 2,048 of them. false: a type it does not take
+// the same from a 2-bit copy of those rows and the matrix' rows of the best ones only (draft2.cuh)
+size_t draft2_bytes(int rows);
+void draft2_pack(const DW& W, int r0, int nr, const int* id, uint8_t* mem, cudaStream_t st);  // id: those rows' words
+bool draft_out2(const DW& W, const uint8_t* copy, int r0, int nr, int nr_other, const float* x, unsigned long long* words, unsigned tag, int rank, int* tok, float* prob, cudaStream_t st, const uint8_t* tail = nullptr, const DW* all = nullptr, int nt = 0, int first = 0,
+                const DraftDraw& dd = DraftDraw());  // dd: a sampled answer's draft
+// the tail (draft2.cuh): rows id[0 .. n) of the whole matrix, into tail
+size_t draft2_tail_bytes(int n);
+void draft2_tail_pack(const DW& all, const int* id, int n, uint8_t* mem, cudaStream_t st);
+bool draft_out(const DW& W, int r0, int nr, int nr_other, const float* x, unsigned long long* words, unsigned tag, int rank, int* tok, float* prob, cudaStream_t st);
+// Two linked cards: the best words of a greedy step without all logits (rough.cuh): a 4-bit copy of a card's rows [r0, r0 + nr) of the output matrix
+struct Rough {
+    uint8_t* P = nullptr;
+    float *se = nullptr, *x = nullptr;  // a scale and an error bound a row; the last step's inputs, for whole_logits
+    unsigned long long* own = nullptr;
+    int r0 = 0, nr = 0;
+};
+size_t rough_bytes(int V);
+bool rough_fits(uint32_t type, int64_t K);
+void rough_pack(const DW& W, int r0, int nr, Rough& R, uint8_t* mem, cudaStream_t st);
+bool rough_best(const DW& W, const Rough& R, const float* x, int T, unsigned long long* in, unsigned long long* out, unsigned tag, int rank, int* tok, cudaStream_t st, int first = 0);  // first: of x and tok, the step's token to begin with
 
 }  // namespace neo
 

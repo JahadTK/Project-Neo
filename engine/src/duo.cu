@@ -1,5 +1,6 @@
 // Project Neo: two cards as one, the exchange and the second card's thread (duo.h).
 #include "duo.h"
+#include "mailput.cuh"
 #include "mem.h"
 #include "model.h"
 #include "util.h"
@@ -54,7 +55,7 @@ __global__ void __launch_bounds__(256) k_duo_small(float* __restrict__ y, unsign
 }
 __global__ void k_duo_send(const float* __restrict__ y, unsigned long long* mine, unsigned tag) {
     const int i = blockIdx.x * 256 + threadIdx.x;
-    mine[i] = __float_as_uint(y[i]) | (unsigned long long)tag << 32;
+    mail_put(mine, i, y[i], tag);
 }
 __global__ void k_duo_add(float4* __restrict__ y, const float4* __restrict__ b, int n4) {
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += gridDim.x * blockDim.x) {
@@ -315,6 +316,7 @@ bool peer_test(DuoLink& L, int rank, size_t n) {
     }
     gpu_tmp_free(bad);
     CK(cudaMemset(L.inbox[rank].load(), 0, n * 8));
+    CK(cudaMemset(L.inbox[rank].load() + DuoLink::IN4, 0xff, 3 * DuoLink::PAGE * 8));
     CK(cudaDeviceSynchronize());
     L.good[rank].store(no ? -1 : 1, std::memory_order_release);
     meet(L, rank);  // the mailboxes are empty again, and both know what both found
@@ -356,8 +358,9 @@ bool inbox_open(DuoLink& L, int rank) {
     if (!L.tmp[rank]) lane_open(L, rank);  // calls this again
     if (L.direct[rank]) return L.direct[rank] > 0;
     static const int on = env_int("NEO_DUO_INBOX", 1);  // 0: everything between the cards goes through system memory
-    const size_t n = 2 * (DuoLink::SMALL_T * W + DuoLink::BOX);
+    const size_t n = DuoLink::IN_ALL;
     auto* p = (unsigned long long*)gpu_alloc(n * 8, "exchange between the cards");
+    if ((size_t)p % 65536) fprintf(stderr, "neo: note: the mailbox between the cards does not start at a page\n");
     CK(cudaMemset(p, 0, n * 8));
     CK(cudaDeviceSynchronize());
     L.inbox[rank].store(p, std::memory_order_release);  // L.dev[rank] is set before
@@ -378,22 +381,35 @@ bool inbox_open(DuoLink& L, int rank) {
     return ok;
 }
 }  // namespace
-DuoMail duo_mail(DuoLink& L, int rank, int T) {
+static int env_rows_direct() {
+    static const int rows = std::min(4, env_int("NEO_DUO_ROWS_DIRECT", 4));
+    return rows;
+}
+DuoMail duo_mail(DuoLink& L, int rank, int T, bool four) {
     const unsigned tag = ++L.round[rank];  // two sets in turn, as in duo_sum
+    if (four) {
+        // three buffers in turn: the receiver of round n clears that of round n - 1, which the other card fills again in round n + 2, when it has seen our round n + 1
+        const size_t at = DuoLink::IN4 + (L.round4[rank]++ % 3) * DuoLink::PAGE;
+        DuoMail m{L.inbox[1 - rank].load() + at, L.inbox[rank].load() + at, tag | MAIL4, L.err + rank, nullptr, nullptr, rank};
+        m.rows_direct = true, m.old = L.inbox[rank].load() + DuoLink::IN4 + ((L.round4[rank] + 1) % 3) * DuoLink::PAGE;
+        return m;
+    }
     const size_t o = (size_t)(tag & 1) * DuoLink::SMALL_T * W, b = (tag & 1) * DuoLink::BOX;
     DuoMail m{L.mail[rank] + o, L.mail[1 - rank] + o, tag, L.err + rank, L.box[rank] + b, L.box[1 - rank] + b, rank};
     // windows of up to this many tokens; wider ones cross faster through system memory
-    static const int rows = std::min(4, env_int("NEO_DUO_ROWS_DIRECT", 1)), box = std::min(4, env_int("NEO_DUO_BOX_DIRECT", 3));
+    const int rows = env_rows_direct();
+    static const int box = std::min(4, env_int("NEO_DUO_BOX_DIRECT", 3));
     if (T <= std::max(rows, box) && inbox_open(L, rank)) {
-        const size_t set = (tag & 1) * (DuoLink::SMALL_T * W + DuoLink::BOX);
+        const size_t set = (tag & 1) * DuoLink::IN_SET;
         unsigned long long *in = L.inbox[rank].load() + set, *out = L.inbox[1 - rank].load() + set;
         static const bool lost = env_int("NEO_TEST_PEER_LOST", 0) == 2;
         if (lost) out = L.mail[rank] + set % (DuoLink::SMALL_T * W);  // where nobody looks
         if (T <= rows) m.mine = out, m.other = in, m.rows_direct = true;
-        if (T <= box) m.box = out + DuoLink::SMALL_T * W, m.obox = in + DuoLink::SMALL_T * W, m.box_direct = true;
+        if (T <= box) m.box = out + DuoLink::IN_BOX, m.obox = in + DuoLink::IN_BOX, m.box_direct = true;
     }
     return m;
 }
+bool duo_rows_direct(DuoLink& L, int rank) { return env_rows_direct() >= 1 && inbox_open(L, rank); }
 void duo_send(const DuoMail& m, const float* y, int T, cudaStream_t st) {
     k_duo_send<<<T * W / 256, 256, 0, st>>>(y, m.mine, m.tag);
     CK(cudaGetLastError());

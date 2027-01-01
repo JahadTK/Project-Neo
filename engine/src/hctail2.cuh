@@ -45,10 +45,10 @@ __global__ void __launch_bounds__(NTHR, 1)
     const int i0 = rank * HC2 + min(gw, HC2 - 1), hf = lane >> 4;
     Q8Lw wb[2], wc[2];
 #pragma unroll
-    for (int k = 0; k < 2; ++k) q8l_load(Wdi + (size_t)rB * rbdi, (rank * (P / 2) + pB) * 2 + k, lane, wb[k]);
+    for (int k = 0; k < 2; ++k) q8l_load(Wdi + (size_t)rB * rbdi, (rank * (P / 2) + pB) * 2 + k, lane, wb[k], hasB);
     auto loadC = [&]() {
 #pragma unroll
-        for (int k = 0; k < 2; ++k) q8l_load256(Wup + (size_t)((hf + 2 * k) * E + i0) * rbup, lane, wc[k]);
+        for (int k = 0; k < 2; ++k) q8l_load256(Wup + (size_t)((hf + 2 * k) * E + i0) * rbup, lane, wc[k], hasC);
     };
     constexpr bool CEARLY = NT <= 2;
     if (CEARLY) loadC();
@@ -142,7 +142,7 @@ __global__ void __launch_bounds__(NTHR, 1)
 #pragma unroll
     for (int j = 0; j < NQ; ++j) {
         const int v = min(32 * j + lane, 4 * NT - 1);
-        xq[j] = __ldcg(xn + (size_t)v * E + i0);
+        xq[j] = ldf_if(xn + (size_t)v * E + i0, hasC);
     }
     gbar(bar);
     // this card's half of the sums goes to the other; the halves are added by every block for itself (BD) or once, into li
@@ -256,7 +256,7 @@ __global__ void __launch_bounds__(NTHR, 1)
     const int i0 = rank * HC2 + min(gw, HC2 - 1), hf = lane >> 4;
     Q8Lw wb[2];
 #pragma unroll
-    for (int k = 0; k < 2; ++k) q8l_load(Wdi + (size_t)min(rB, nr - 1) * rbdi, (rank * (P / 2) + min(pB, P / 2 - 1)) * 2 + k, lane, wb[k]);
+    for (int k = 0; k < 2; ++k) q8l_load(Wdi + (size_t)min(rB, nr - 1) * rbdi, (rank * (P / 2) + min(pB, P / 2 - 1)) * 2 + k, lane, wb[k], hasB);
 
     // ---- 0: the other card's rows
     for (int ts = blockIdx.x; ts < n * 4; ts += gridDim.x) {
@@ -318,12 +318,12 @@ __global__ void __launch_bounds__(NTHR, 1)
     }
     Q8Lw wc[2];
 #pragma unroll
-    for (int k = 0; k < 2; ++k) q8l_load256(Wup + (size_t)((hf + 2 * k) * E + i0) * rbup, lane, wc[k]);
+    for (int k = 0; k < 2; ++k) q8l_load256(Wup + (size_t)((hf + 2 * k) * E + i0) * rbup, lane, wc[k], hasC);
     // this column's xn, streams hf and hf + 2, of the token whose gates this lane gets
     const int l16 = lane & 15, tq = l16 / (16 / NT);
     float xq[2];
 #pragma unroll
-    for (int k = 0; k < 2; ++k) xq[k] = __ldcg(xn + ((size_t)min(tq, n - 1) * 4 + hf + 2 * k) * E + i0);
+    for (int k = 0; k < 2; ++k) xq[k] = ldf_if(xn + ((size_t)min(tq, n - 1) * 4 + hf + 2 * k) * E + i0, hasC);
     gbar(bar);
     float* const li = part + (size_t)(P / 2) * n * nr;
     for (int i = blockIdx.x * NTHR + tid; i < n * nr; i += gridDim.x * NTHR) {

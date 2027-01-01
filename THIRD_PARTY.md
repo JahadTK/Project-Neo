@@ -24,6 +24,7 @@ The ready-made engine library (the `neo-engine-*.tar.gz` file of a GitHub releas
 | component | source | licence |
 | --- | --- | --- |
 | NVIDIA CUDA runtime 12.6.77 (`libcudart_static.a`) | NVIDIA CUDA Toolkit | [CUDA Toolkit End User License Agreement](https://docs.nvidia.com/cuda/eula/index.html); its Attachment A lists this file among those that may be distributed with an application. Project Neo's MIT licence does not cover it. |
+| stb_image and libwebp's decoder | see above | see above |
 | libstdc++ and libgcc (GCC 13) | [GCC](https://gcc.gnu.org) | GPL 3.0 with the [GCC Runtime Library Exception 3.1](https://www.gnu.org/licenses/gcc-exception-3.1.html) |
 
 Not included, downloaded by `./neo setup` (checked against pinned SHA-256 values):

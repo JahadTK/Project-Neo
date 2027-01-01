@@ -11,6 +11,9 @@
 // The decode kernels (ops.cu) read the grid bytes as denormal floats (the sign moved in with a PRMT), times
 // activations scaled by 2^100 (2^40 when a slice holds |x| >= 2^27), so they need -ftz=false like ls.cuh.
 #pragma once
+#ifndef LDW  // how weights are loaded: "" through the SM's own cache, ".cg" past it. A sector (32 bytes) that a warp reads in two halves crosses the chip twice with .cg: experts 72 against 57 us
+#define LDW ""
+#endif
 
 #if defined(__CUDA_ARCH__) && defined(__USE_FAST_MATH__)
 #error "i3l.cuh kernels read grid values as denormals: do not build with --use_fast_math (-ftz=true)"
@@ -125,17 +128,17 @@ struct I3Slice {
 
 __device__ __forceinline__ uint32_t i3_ldcg(const uint32_t* p) {
     uint32_t v;
-    asm volatile("ld.global.cg.u32 %0, [%1];" : "=r"(v) : "l"(p));
+    asm volatile("ld.global" LDW ".u32 %0, [%1];" : "=r"(v) : "l"(p));
     return v;
 }
 __device__ __forceinline__ uint32_t i3_ldcg16(const uint16_t* p) {
     unsigned short v;
-    asm volatile("ld.global.cg.u16 %0, [%1];" : "=h"(v) : "l"(p));
+    asm volatile("ld.global" LDW ".u16 %0, [%1];" : "=h"(v) : "l"(p));
     return v;
 }
 __device__ __forceinline__ uint32_t i3_ldcg8(const uint8_t* p) {
     unsigned short v;
-    asm volatile("ld.global.cg.u8 %0, [%1];" : "=h"(v) : "l"(p));
+    asm volatile("ld.global" LDW ".u8 %0, [%1];" : "=h"(v) : "l"(p));
     return v;
 }
 

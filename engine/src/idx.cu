@@ -7,6 +7,10 @@
 #include "mrope.cuh"
 #include "bscan.cuh"
 #include "pkfmt.h"
+#include "idxkey.cuh"
+#include "q8l.cuh"
+#include "scratch.h"
+#include "qtypes.h"
 
 #include <cuda_fp16.h>
 
@@ -17,27 +21,7 @@ namespace neo {
 
 namespace {
 
-constexpr int ID = 128;  // indexer head dim
-
-__device__ __forceinline__ float wsum(float v) {
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-    return v;
-}
-__device__ __forceinline__ float bsum128(float v) {  // 128 threads
-    __shared__ float sh[4];
-    v = wsum(v);
-    __syncthreads();
-    if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = v;
-    __syncthreads();
-    return sh[0] + sh[1] + sh[2] + sh[3];
-}
-
-// pooled keys: block b in group b / 1024 at pk + (b / 1024) * kst bytes (pkfmt.h). BITS: how they are stored
-template <int BITS>
-__device__ __forceinline__ const uint8_t* pk_at(const uint8_t* pk, int b, size_t kst) {
-    return pk + (size_t)(b >> 10) * kst + (size_t)(b & 1023) * pk_key_bytes(BITS);
-}
+using namespace idxk;
 template <int BITS>
 __device__ __forceinline__ float pk_scale(const uint8_t* pk, int b, size_t kst) {
     return BITS == 8 ? *(const float*)(pk + (size_t)(b >> 10) * kst + PK_SCALES + (size_t)(b & 1023) * 4) : 1.f;
@@ -54,28 +38,6 @@ __device__ __forceinline__ float4 pk_load4(const uint8_t* k, int d, float sc) {
     const char4 c = *(const char4*)(k + d);
     return make_float4((float)c.x * sc, (float)c.y * sc, (float)c.z * sc, (float)c.w * sc);
 }
-// 128 threads, one value each: the key of block b
-template <int BITS>
-__device__ __forceinline__ void pk_store(uint8_t* pk, int b, size_t kst, int d, float x) {
-    uint8_t* k = (uint8_t*)pk_at<BITS>(pk, b, kst);
-    if (BITS == 32) {
-        ((float*)k)[d] = x;
-    } else if (BITS == 16) {
-        ((__half*)k)[d] = __float2half_rn(x);
-    } else {  // the largest value becomes 127
-        __shared__ float mx[4];
-        float m = fabsf(x);
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
-        __syncthreads();
-        if ((d & 31) == 0) mx[d >> 5] = m;
-        __syncthreads();
-        const float sc = fmaxf(fmaxf(mx[0], mx[1]), fmaxf(mx[2], mx[3])) / 127.f;
-        ((signed char*)k)[d] = sc > 0.f ? (signed char)rintf(x / sc) : 0;
-        if (d == 0) *(float*)&pk[(size_t)(b >> 10) * kst + PK_SCALES + (size_t)(b & 1023) * 4] = sc;
-    }
-}
-
 // rms-normalize x (one value per thread of 128) times w, then neox rope of the first n_rot dims at pos
 __device__ float norm_rope(float x, const float* w, int d, int pos, float eps, float base, int n_rot) {
     __shared__ float buf[ID];
@@ -87,25 +49,6 @@ __device__ float norm_rope(float x, const float* w, int d, int pos, float eps, f
     if (d < n_rot) {
         const int i = d < half ? d : d - half;
         const float theta = (float)pos * powf(powf(base, -2.0f / n_rot), (float)i);
-        const float c = cosf(theta), s = sinf(theta);
-        const float x0 = buf[i], x1 = buf[i + half];
-        x = d < half ? x0 * c - x1 * s : x0 * s + x1 * c;
-    }
-    __syncthreads();
-    return x;
-}
-
-// the same, with the position of each pair taken from the token's four (see mrope_pos)
-__device__ float norm_rope4(float x, const float* w, int d, const Pos4& p, const int* sect, float eps, float base, int n_rot) {
-    __shared__ float buf[ID];
-    const float ss = bsum128(x * x);
-    x = (x * rsqrtf(ss / ID + eps)) * w[d];
-    buf[d] = x;
-    __syncthreads();
-    const int half = n_rot / 2;
-    if (d < n_rot) {
-        const int i = d < half ? d : d - half;
-        const float theta = (float)mrope_pos(p, i, sect) * powf(powf(base, -2.0f / n_rot), (float)i);
         const float c = cosf(theta), s = sinf(theta);
         const float x0 = buf[i], x1 = buf[i + half];
         x = d < half ? x0 * c - x1 * s : x0 * s + x1 * c;
@@ -128,7 +71,7 @@ __global__ void k_idx_pool(const float* __restrict__ kraw, const float* __restri
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const int p = 4 * b + i;
-        v[i] = p >= pos0 ? kraw[(size_t)(p - pos0) * ID + d] : ring[(p % 8) * ID + d];
+        v[i] = p >= pos0 ? kraw[(size_t)(p - pos0) * ID + d] : ring[(p % IDX_RING) * ID + d];
     }
     const float mean = (((v[0] + v[1]) + v[2]) + v[3]) * 0.25f;
     // A pooled key is rotated to the M-RoPE position of its first member, cell 4*b (llama.cpp: planes t, y, x, t of that
@@ -141,7 +84,7 @@ __global__ void k_idx_pool(const float* __restrict__ kraw, const float* __restri
 __global__ void k_idx_ring(const float* __restrict__ kraw, float* __restrict__ ring, const int* __restrict__ dpos, int T, int max_T) {
     const int pos0 = dpos[3 * max_T];
     const int d = threadIdx.x;
-    for (int p = max(pos0, pos0 + T - 8); p < pos0 + T; ++p) ring[(p % 8) * ID + d] = kraw[(size_t)(p - pos0) * ID + d];
+    for (int p = max(pos0, pos0 + T - IDX_RING); p < pos0 + T; ++p) ring[(p % IDX_RING) * ID + d] = kraw[(size_t)(p - pos0) * ID + d];
 }
 
 __global__ void k_idx_q(float* __restrict__ q, const float* __restrict__ w, const int* __restrict__ dpos, float eps, float base, int n_rot,
@@ -465,6 +408,7 @@ __global__ void __launch_bounds__(1024) k_idx_sel2(const int2* __restrict__ cand
     put_tail(cl, ncell + t, p, nv, top);
 }
 
+#include "idxpick.cuh"
 // test: scores on a coarse grid, so that many blocks tie at the cut
 __global__ void k_coarse(const float* __restrict__ s, float* __restrict__ o, size_t n, float step) {
     for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) o[i] = floorf(s[i] / step) * step;
@@ -531,6 +475,28 @@ void idx_pool(const float* kraw, float* ring, uint8_t* pk, size_t kst, const flo
     k_idx_ring<<<1, ID, 0, st>>>(kraw, ring, dpos, T, max_T);
 }
 
+constexpr int IP_LIST = 4 + 4 * 512 + 64;
+size_t idx_pick_bytes() { return (size_t)IP_WORDS * 8 + (size_t)2 * IP_HIST * 4 + (size_t)2 * IP_LIST * 4; }
+bool idx_pick_fits(int T, int pos0, int heads, int dim, int top, int n_rot, const DW& Wk, const DW& Wq) {
+    static const int on = env_int("NEO_IDX_PICK", 8);  // windows up to this many tokens (0: seven launches); more than 4: two launches
+    const Scratch& S = scratch();
+    return T <= std::min(on, 8) && S.pick_mem && S.hct_nsm == IP_B && heads == 4 && dim == ID && top == 512 && n_rot == 64 && Wk.type == T_BF16 && Wq.type == T_BF16 && Wk.K == 2048 && Wq.K == 2048 &&
+           Wk.M == 128 && Wq.M == 512 && pos0 / 4 >= top && (pos0 + T) / 4 + 1 <= IP_B * (IP_SC / std::min(T, 4));
+}
+const int* idx_pick(PickPar a, int T, cudaStream_t st, int which) {
+    Scratch& S = scratch();
+    a.words = (unsigned long long*)S.pick_mem;
+    unsigned* const h = (unsigned*)(S.pick_mem + (size_t)IP_WORDS * 8);
+    a.tag = ++S.pick_tag;
+    a.hist = h + (a.tag & 1) * IP_HIST, a.clear = h + (~a.tag & 1) * IP_HIST;
+    a.list = (int*)(h + 2 * IP_HIST) + which * IP_LIST;
+    a.err = S.pick_err;
+#define IP(n) case n: PK_BITS(B, (k_idx_pick<n, B><<<IP_B, IP_W * 32, 0, st>>>(a))) break;
+    switch (T) { IP(1) IP(2) IP(3) IP(4) }
+#undef IP
+    CK(cudaGetLastError());
+    return a.list;
+}
 void idx_select(float* q, const float* q_norm, const uint8_t* pk, size_t kst, float* scores, size_t score_cap, int nvmax, int* cells, int* ncell,
                 const int* dpos, int pos0, int T, int heads, int top_blocks, int lmax, float eps, float rope_base, int n_rot,
                 int max_T, const int* sect, cudaStream_t st) {

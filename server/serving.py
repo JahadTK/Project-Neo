@@ -111,6 +111,16 @@ def page_refused(headers, method, path, more=()):
     return "A web page must send its request as JSON (Content-Type: application/json) to a server without an API key."
 
 
+def page_origin(headers, path, origins, key=False):
+    """The origin to allow in the answer to a page of another site, or "": only what the user named, and only the model's own paths,
+    never the settings, the log or the figures. "*" counts only with an API key."""
+    o = headers.get("Origin")
+    path = path.split("?")[0]
+    if not o or not isinstance(origins, (list, tuple)) or not (path.startswith("/v1/") or path == "/health"):
+        return ""
+    return o if o.lower() in {x.lower().rstrip("/") for x in origins} else "*" if key and "*" in origins else ""
+
+
 def error(msg, kind="invalid_request_error", code=None, param=None):
     return {"error": {"message": msg, "type": kind, "param": param, "code": code}}
 

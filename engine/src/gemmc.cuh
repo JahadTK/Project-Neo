@@ -396,8 +396,19 @@ __device__ __forceinline__ void ge_stage(const GeRaw<N>& g, int ph, GcRaw& r) {
     }
 }
 
+// The two fp16 halves of a partial sum, added in fp32. SUM16 (two linked cards, NEO_FP16_READ_PAIR): by one instruction instead of three, which rounds
+// the sum to fp16 on the way, as each of the 16 products before it is rounded. No such sum comes near fp16's limit (docs/notes-speed.md)
+template <bool SUM16>
+__device__ __forceinline__ float gc_add(const half2& v) {
+    if constexpr (SUM16) {
+        float r;
+        asm("{ .reg .f16 l, u, s; mov.b32 {l, u}, %1; add.f16 s, l, u; cvt.f32.f16 %0, s; }" : "=f"(r) : "r"(*(const uint32_t*)&v));
+        return r;
+    } else return __low2float(v) + __high2float(v);
+}
+
 // N = 0: a stage's weights are loaded for that stage alone; 4: GeRaw
-template <int T0, int N>
+template <int T0, int N, bool SUM16>
 __global__ void __launch_bounds__(256, 1) k_gemmC(const uint8_t* __restrict__ W, size_t rb, size_t eb, int K, int M,
                                                   const __half* __restrict__ Xh, const float* __restrict__ sinv,
                                                   const float* __restrict__ xs16, const int* __restrict__ xrow,
@@ -538,7 +549,7 @@ __global__ void __launch_bounds__(256, 1) k_gemmC(const uint8_t* __restrict__ W,
                         for (int i = 0; i < RME; ++i) {
                             const float d = *(const float*)(wb + NTY * i * RB + 64 + 4 * h);
 #pragma unroll
-                            for (int j = 0; j < RTE; ++j) acc[i][j] = fmaf(d, __low2float(ah[i][j]) + __high2float(ah[i][j]), acc[i][j]);
+                            for (int j = 0; j < RTE; ++j) acc[i][j] = fmaf(d, gc_add<SUM16>(ah[i][j]), acc[i][j]);
                         }
                     };
                     // one step of 4 k (two k pairs); FIRST opens a flush period
@@ -582,7 +593,7 @@ __global__ void __launch_bounds__(256, 1) k_gemmC(const uint8_t* __restrict__ W,
                             const float2 dm = *(const float2*)(wb + NTY * i * RB + 64);
 #pragma unroll
                             for (int j = 0; j < RTE; ++j)
-                                acc[i][j] = fmaf(-dm.y, xm[j], fmaf(dm.x, __low2float(ah[i][j]) + __high2float(ah[i][j]), acc[i][j]));
+                                acc[i][j] = fmaf(-dm.y, xm[j], fmaf(dm.x, gc_add<SUM16>(ah[i][j]), acc[i][j]));
                         }
                     } else {
                         flush(FL == 16 ? 1 : 0);

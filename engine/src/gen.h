@@ -22,7 +22,7 @@ class CardGate;          // gate.h
 
 struct GenOptions {
     bool mtp = true;          // draft with the MTP block
-    int mtp_max = 5;          // MTP chain length; 5 at most: the index ring holds 8 rows, the open block of 4 among them
+    int mtp_max = 7;          // MTP chain length; 7 at most: the launches of a step take 8 tokens
     float mtp_gate = 0.7f;    // continue the chain while the draft's top probability is at least this
     bool lookup = true;       // draft by matching the recent tokens against the sequence so far
     int lookup_max = 15;      // longest lookup draft
@@ -268,7 +268,8 @@ private:
     size_t conv_bytes(const Conv& c) const;
     Model& m_;
     SampleParams sp_;
-    uint64_t seed_ = 0, ncall_ = 0;
+    uint64_t seed_ = 0;
+    DraftDraw draft_draw(int at) const;
     std::vector<int> seq_;  // tokens fed and committed, position = index
     int gen0_ = 0;          // first generated position of the current request
     void loop_observe(LoopState& s, const int* ext, int p);
@@ -281,7 +282,7 @@ private:
     int lookup_draft(int ctx_last, int maxlen, std::vector<int>& d);
     int best_len(int avail, double a) const;
     void draft_chain(std::vector<int>& d);
-    static constexpr double MTP_MS = 0.9;                    // one step of the MTP block
+    double MTP_MS = 0.9;                    // one step of the MTP block
     double gain_ms_ = 160, gain_n_ = 20, recent_ = 0.75;     // decayed: time and tokens of the last steps; first drafts accepted
     struct Plan {
         std::vector<int> in;
@@ -293,6 +294,8 @@ private:
     void trace_prompt();  // NEO_DRAFT_TRACE (gen.cpp)
     void trace_chains();
 public:
+    std::function<void(int at, int window, int row, int word)> replay_says;  // tests: each place where the model's word is another
+    std::vector<int> replay;  // tests: the answers' tokens, whatever the model says (neo_cli: NEO_REPLAY, NEO_REPLAYS)
     void calibrate();
     void costs_from(const Generator& g) { std::copy(std::begin(g.cost_), std::end(g.cost_), std::begin(cost_)); }
 private:

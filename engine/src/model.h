@@ -115,15 +115,20 @@ public:
     void ngram_rows(const int* seq, int p, size_t* rows) const;  // the table rows of token p: hp.ple_heads of them
     void commit(int n);
     void forward_segs(std::vector<Seg>& segs);
+    bool fast_model() const;
+    void set_rough(bool on);   // false: greedy steps make all logits (calibration)
+    int most_columns() const;  // of a shared step: those that give a token the same result as alone
     void read_logits(int rows, float* out);
+    void whole_logits();
     // trunk residual rows of the last forward call (T rows of hc*n_embd, device), the MTP input
     const float* h_rows_dev() const;
     // MTP block over T tokens (see model.cu); logits_host (n_vocab floats, last token) may be null
     void mtp_forward(const int* tokens, int T, int pos0, const float* h_dev, float* logits_host, bool kv_only = false);
     const float* mtp_out_dev() const;
     void mtp_catchup(const int* toks, int n, int pos0);
-    void mtp_draft(int tok, int pos, int step);
+    void mtp_draft(int tok, int pos, int step, const DraftDraw& dd = DraftDraw());  // dd: the draft is drawn as the answer is (sample.h)
     void mtp_reset();
+    void mtp_flush();  // a catch-up that was put off for the next draft (mtp_fast) is done now, by itself
     // sample rows of the last call's logits on the GPU (tok: ids; top_p: top probability at temperature 1)
     // pen (optional): loop guard penalties per row, applied to the logits before sampling (trunk logits only)
     void sample(int rows, const SampleParams& sp, uint64_t seed, int* tok, float* top_p, const RowPen* pen = nullptr,
@@ -230,12 +235,15 @@ private:
     int own_page(int id);
     void write_out(int ai, int end);
     KVView kv_view(int ai, int T, int pos0);
-    void kv_attend(const KVView& kv, int ai, int T, int pos0, const int* dpos, int c0 = 0);
+    void kv_attend(const KVView& kv, int ai, int T, int pos0, const int* dpos, int c0 = 0, int q0 = -1);
     void reserve(size_t weights, int n_attn, int n_recr);
     void body(int T, int pos0, bool sparse, bool all_logits, bool graph, bool deferred);
+    void mtp_fast(const int* toks, int T, int pos0, int at, bool kv_only);
+    void tok_back();
+    bool mtp_fast_ok(int T) const;
     void mtp_body(int T, int pos0, bool sparse, bool logits, bool graph, bool kv_only = false);
     void head(const float* res, const float* norm, const DW& down, const DW& up, int n, int nv = 0);
-    void attn_layer(const Layer& L, int T, int pos0, bool sparse, bool graph, const int* dpos = nullptr, bool kv_only = false);
+    void attn_layer(const Layer& L, int T, int pos0, bool sparse, bool graph, const int* dpos = nullptr, bool kv_only = false, bool last_only = false);
     void ffn_layer(const Layer& L, int T);
     // expert streaming (experts.h): only used when not all experts fit on the card
     template <bool X> void ffn_layer_t(const Layer& L, int T);

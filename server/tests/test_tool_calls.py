@@ -140,6 +140,100 @@ class Calls(unittest.TestCase):
                 self.assertEqual(m["content"], T.plain(t))
 
 
+class Thinking(unittest.TestCase):
+    """Calls written before the reasoning was closed."""
+
+    def go(self, think, content=None, finish="stop", one=False):
+        want = None
+        for seed in [None, *range(30)]:
+            got = {"reasoning": "", "content": "", "calls": []}
+
+            def emit(kind, *v):
+                if kind == "call":
+                    got["calls"].append(v[1])
+                else:
+                    got[kind] += v[0]
+            r, rnd = T.Reply(TOOLS, emit, one), random.Random(seed)
+            for kind, text in (("reasoning", think), ("content", content or "")):
+                i = 0
+                while i < len(text):
+                    n = rnd.randint(1, 12) if seed is not None else len(text)
+                    r.text(kind, text[i:i + n])
+                    i += n
+            f = r.finish(finish)
+            self.assertEqual((got["reasoning"], got["content"], got["calls"]), (r.reasoning, r.content, [T.public(c) for c in r.calls]))
+            self.assertNotIn(T.OPEN, got["reasoning"])
+            now = got["reasoning"], got["content"], [(c["function"]["name"], json.loads(c["function"]["arguments"])) for c in got["calls"]], f
+            self.assertEqual(want or now, now)
+            want = now
+        return want
+
+    def test_at_the_end(self):
+        c = call("calc", a="3")
+        self.assertEqual(self.go("I need it.\n" + c), ("I need it.\n", "", [("calc", {"a": 3})], "tool_calls"))
+        self.assertEqual(self.go(c + "\n" + call("now"))[2], [("calc", {"a": 3}), ("now", {})])
+        self.assertEqual(self.go(c + "\n" + call("now"), one=True)[2], [("calc", {"a": 3})])
+        self.assertEqual(self.go(c[:-1])[2], [("calc", {"a": 3})])  # only the closing mark is missing
+
+    def test_closed_after_it(self):
+        c = call("calc", a="3")
+        r = self.go("So: " + c, "\n\n")
+        self.assertEqual((r[2], r[3]), ([("calc", {"a": 3})], "tool_calls"))
+        r = self.go("So: " + c, call("now"))  # the answer has its own
+        self.assertEqual((r[0], r[2]), ("So: " + T.plain(c), [("now", {})]))
+        self.assertEqual(self.go("So: " + c, "It is 3.")[1:], ("It is 3.", [], "stop"))
+
+    def test_only_a_thought(self):
+        c = call("calc", a="3")
+        for t in ("I could write " + c + " but no.", "`" + c + "`", c + " no " + T.OPEN + "x", T.OPEN + "nothing"):
+            self.assertEqual(self.go(t), (T.plain(t), "", [], "stop"))
+        self.assertEqual(self.go(c, finish="length"), (T.plain(c), "", [], "length"))
+
+
+class Repeats(unittest.TestCase):
+    """Rows of equal steps in an agent's conversation."""
+
+    @staticmethod
+    def step(name, result, **args):
+        step = Repeats.step
+        step.n = getattr(step, "n", 0) + 1
+        return [{"role": "assistant", "content": None, "tool_calls": [{"id": f"c{step.n}", "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}]},
+                {"role": "tool", "tool_call_id": f"c{step.n}", "content": result}]
+
+    def notes(self, *steps):
+        ms = [{"role": "user", "content": "go"}] + [m for s in steps for m in s]
+        before = json.dumps(ms)
+        out = T.note_repeats(ms)
+        self.assertEqual(json.dumps(ms), before)  # the client's own messages are not touched
+        for k in range(len(ms)):  # what a prompt holds does not change when the conversation goes on
+            self.assertEqual(T.note_repeats(ms[:k]), out[:k] if not ms[k - 1].get("tool_calls") else T.note_repeats(ms[:k]))
+        return [i for i, m in enumerate(out) if "Note from the server" in str(m.get("content"))]
+
+    def test_rows(self):
+        a, b = (lambda: self.step("calc", "3", a=1)), (lambda: self.step("now", "x"))
+        self.assertEqual(self.notes(a(), a()), [])
+        self.assertEqual(self.notes(a(), a(), a(), a()), [6, 8])
+        self.assertEqual(self.notes(a(), a(), self.step("calc", "4", a=1), a()), [])  # another result
+        self.assertEqual(self.notes(a(), a(), self.step("calc", "3", a=2), a()), [])  # other arguments
+        self.assertEqual(self.notes(a(), a(), [{"role": "user", "content": "again"}], a()), [])
+        self.assertEqual(self.notes(a(), b(), a(), b(), a(), b()), [12])  # two steps in turn
+
+    def test_odd_messages(self):
+        for bad in ([{"role": "assistant", "tool_calls": [{}]}] * 4, [{"role": "tool", "content": "x"}] * 4, [{"role": "assistant", "tool_calls": "x"}]):
+            self.assertEqual(T.note_repeats(bad), bad)
+        for bad in ("hi", None, 5, {}, ["hi"], [None], [[1]], [{"role": "user"}, "x"]):  # history() answers these with a 400
+            self.assertEqual(T.note_repeats(bad), bad)
+        for bad in ("hi", ["hi"], [{"role": "user", "content": [{"type": "text", "text": 5}]}]):
+            self.assertRaises(T.ToolError, T.history, bad)
+        import random
+        rnd = random.Random(7)
+        odd = [None, 5, "x", "", [], {}, [None], ["x"], [{}], {"name": 1}, [{"function": "x"}], [{"function": {"name": "a", "arguments": 3}}], [{"function": {"name": [], "arguments": "{"}}],
+               [{"type": "text", "text": 5}], [{"type": "text"}], [{"type": "image"}], "assistant", "tool", "user"]
+        for _ in range(20000):  # whatever a client sends, nothing is thrown here
+            T.note_repeats([{k: rnd.choice(odd) for k in ("role", "content", "tool_calls", "tool_call_id") if rnd.random() < .8} for _ in range(rnd.randint(0, 9))])
+            T.note_repeats([dict({"role": rnd.choice(("assistant", "assistant", "tool"))}, content=rnd.choice(odd), tool_calls=rnd.choice(odd)) for _ in range(rnd.randint(4, 9))])
+
+
 class History(unittest.TestCase):
     def test_raw(self):
         raw = "Look:\n\n" + call("calc", a="7.0", tags='["a","b"]') + "\n\n" + call("now")

@@ -8,9 +8,11 @@
 // API (neo_prefill, neo_step, neo_force) calls neo_set_device first, which sets it. Loading is serialised (api.cpp),
 // so a model being constructed is the only one on its thread.
 #pragma once
+#include <vector>
 #include "matvec.h"
 
 #include <cstddef>
+#include <unordered_map>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -22,6 +24,7 @@ struct Scratch {
     // two cards with several slots: a window's tokens may be computed next to other conversations', so only kernels whose result for a
     // token does not depend on how many are in the window (from 2 on; a single one never shares a step)
     bool exact = false;
+    bool fast = false;  // every layer has the formats of the joined launches (Model::fast_model)
     bool pair = false;  // this model runs on two cards
     // the recurrent layers' input matrix: set, the k_reduce that ends it also does what follows for its first C rows, the convolution
     // (gdn_conv) and the copy a later commit reads (px), and clears it
@@ -73,6 +76,45 @@ struct Scratch {
     int* cnt = nullptr;  // split-K arrival counters
     // ops.cu: hc tail
     float* hct_part = nullptr;
+    unsigned long long* hct_words = nullptr;  // hcslice2.cuh
+    // two cards, a short window: set, the mixer (k_mix) also does the matrix behind it and `front`, in the same launch, and says so
+    struct Join {
+        const uint8_t* W[3] = {};  // up to three matrices of 2,048 columns, m rows each
+        size_t rb = 0;
+        int m[3] = {};
+        float* y[3] = {};  // m values a token
+        bool done = false;
+    } join;
+    struct RouteJoin {  // what the mixer before the experts is asked to do as well (route.cuh's work); done: it did
+        const uint8_t *wr = nullptr, *Wg = nullptr, *Wu = nullptr;
+        size_t rb = 0;
+        float *h = nullptr, *sg = nullptr, *w = nullptr;
+        int* ids = nullptr;
+        bool done = false;
+    } rjoin;
+    static constexpr size_t ROUTER16 = (size_t)257 * 2048 * 2;
+    uint8_t* router16_buf = nullptr;  // room for router16_n layers' (Model sets the number, counts the room)
+    int router16_n = 0;
+    std::unordered_map<const void*, uint8_t*> router16;  // a layer's scalar gate and router rows as bf16, by the router's address (null: they are not bf16)
+    float* mxj_words = nullptr;  // mix.cuh: two buffers for the mixed rows, in turn
+    int mxj_set = 0, mxj_rows[2] = {};
+    unsigned mxf_tag = 0;  // mix_fresh
+    float* mxz = nullptr;  // rows of zeros, for a mixer with nothing to add
+    unsigned* link_err = nullptr;  // two linked cards: where this one's launches report a wait given up (DuoLink::err)
+    unsigned long long* rt_words = nullptr;  // k_route: the router's scores; behind them its error word
+    unsigned rt_tag = 0;
+    uint8_t* pick_mem = nullptr;  // idx_pick: words, counters, the list
+    unsigned pick_tag = 0, *pick_err = nullptr;
+    float* rope_tab = nullptr;  // rope_rows: cosines and sines of text positions, a ring; rope_have: which position a row is of
+    std::vector<int> rope_have;
+    unsigned long long* atp_words = nullptr;  // k_att_pre: the index keys of a window, value | launch << 32; behind them its error word
+    unsigned atp_tag = 0;
+    unsigned long long* hcw_words = nullptr;  // hcwhole.cuh
+    unsigned long long* gdn_words = nullptr;  // k_gdn_out
+    unsigned gdn_tag = 0;  // the number of the launch that wrote them
+    float* xo_hid = nullptr;                  // k_ex_one: two sets of hidden values, behind them a word for waits given up
+    int xo_set = 0;
+    int xo_n[2] = {};  // tokens of the launch that filled each half
     unsigned long long* hct_bar = nullptr;
     int hct_nsm = 0;
 };
@@ -82,5 +124,8 @@ Scratch* current_scratch();
 void set_current_scratch(Scratch* s);
 // The same, for code that must have one: throws rather than dereference null.
 Scratch& scratch();
+
+// NEO_SLOTS_FAST: several slots on two linked cards use the joined launches of single conversations, in forms whose results for a token do not depend on the others (mix.cuh, exone.cuh)
+bool fast_exact();
 
 }  // namespace neo
