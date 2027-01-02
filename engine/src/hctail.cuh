@@ -467,6 +467,7 @@ __global__ void __launch_bounds__(NTHR, 1)
 }  // namespace hct
 
 // host launcher: grid = SM count (56 on the P100), one block per SM. bar: a zeroed 8-byte device counter.
+#ifndef NEO_NO_HC_LAUNCH  // for sources that only need the parts above: this makes a copy of every k_hc_tail, 2.2 MB of the card each
 inline void hc_tail_launch(const uint8_t* Wdi, size_t rbdi, const uint8_t* Wup, size_t rbup, float* res,
                            const float* out, const float* inject_in, const float* nw, float* xn, float* part,
                            float* mixed, float* inject_out, int mode, int nr, float eps, unsigned long long* bar, int T,
@@ -494,5 +495,6 @@ inline void hc_tail_launch(const uint8_t* Wdi, size_t rbdi, const uint8_t* Wup, 
     }
 #undef HCT
 }
+#endif
 
 }  // namespace neo

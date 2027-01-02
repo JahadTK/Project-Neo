@@ -3,36 +3,6 @@
 // lane takes a 64-value slice straight from global memory, grid bytes used as denormals with the sign moved in by a PRMT.
 // The products are those of k_xd_*; the fp32 summation order differs (per slice, then across the lanes).
 
-// the 8 groups of slice r times xv(j) (j = 0-15: 4 activations each): sum of scale * (sum of the group's products)
-template <int T, class XF>
-__device__ __forceinline__ float xf_slice(const D2Raw& r, const uint32_t* __restrict__ gT, const uint2* __restrict__ sm8, XF xv) {
-    constexpr int GS = (T == T_2XXL || T == T_3XXL) ? 4 : 2;  // groups per scale
-    float s = 0.f;
-#pragma unroll
-    for (int b = 0; b < 8; b += GS) {
-        float a = 0.f;
-#pragma unroll
-        for (int t = b; t < b + GS; ++t) {
-            const uint32_t ix = d2_idx<T>(r, t);
-            uint2 g;
-            if constexpr (T == T_3XXL) g = make_uint2(gT[ix & 255], gT[ix >> 8]);
-            else g = ((const uint2*)gT)[ix];
-            const uint2 m = sm8[d2_sgn<T>(r, t)];
-            const float4 p = xv(2 * t), q = xv(2 * t + 1);
-            a = fmaf(__uint_as_float(i3l_prmt(g.x, m.x, 0x4880)), p.x, a);
-            a = fmaf(__uint_as_float(i3l_prmt(g.x, m.x, 0x5881)), p.y, a);
-            a = fmaf(__uint_as_float(i3l_prmt(g.x, m.x, 0x6882)), p.z, a);
-            a = fmaf(__uint_as_float(i3l_prmt(g.x, m.x, 0x7883)), p.w, a);
-            a = fmaf(__uint_as_float(i3l_prmt(g.y, m.y, 0x4880)), q.x, a);
-            a = fmaf(__uint_as_float(i3l_prmt(g.y, m.y, 0x5881)), q.y, a);
-            a = fmaf(__uint_as_float(i3l_prmt(g.y, m.y, 0x6882)), q.z, a);
-            a = fmaf(__uint_as_float(i3l_prmt(g.y, m.y, 0x7883)), q.w, a);
-        }
-        s = fmaf(d2_scale<T>(r, b / 2), a, s);
-    }
-    return s;
-}
-
 // gate/up, K = 2048: unit = (slot of token t, row); lane l takes slice l of the gate and the up row
 template <int T>
 __global__ void __launch_bounds__(XE_NW * 32, 2) k_xf_gu(const uint8_t* __restrict__ Wg, const uint8_t* __restrict__ Wu,

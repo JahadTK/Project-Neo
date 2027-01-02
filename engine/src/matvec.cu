@@ -1822,6 +1822,7 @@ namespace {
 #include "rough.cuh"
 #include "draft2.cuh"
 }
+size_t draft2_words() { return (size_t)2 * DO_MAX * 8; }
 size_t draft2_bytes(int rows) { return (size_t)((rows + 1) / 2) * (512 + 8) + (size_t)rows * 4; }
 void draft2_pack(const DW& W, int r0, int nr, const int* id, uint8_t* mem, cudaStream_t st) {  // the copy of rows [r0, r0 + nr)
     const int step = 8192;
@@ -1852,10 +1853,10 @@ bool draft_out2(const DW& W, const uint8_t* copy, int r0, int nr, int nr_other, 
         const size_t nq = (nt + 3) / 4;
         dt.P = (const uint4*)tail, dt.sc = (const float4*)(tail + nq * 512), dt.id = (const int*)(tail + nq * 528), dt.W = all->d, dt.n = nt, dt.first = first;
     }
-    if (W.K != 2048 || !copy || 3 * D2_B > DO_MAX || std::min(nr, nr_other) < D2_B * D2_W) return false;
+    if (W.K != 2048 || !copy || 3 * D2_B > DO_MAX || (nr_other ? std::min(nr, nr_other) : nr) < D2_B * D2_W) return false;
     const size_t np = (nr + 1) / 2;
     const int* const id = (const int*)(copy + np * 520);
-#define D2A(T, D) k_draft2<T, D><<<D2_B, D2_W * 32, 0, st>>>((const uint4*)copy, (const float2*)(copy + np * 512), W.d + (size_t)r0 * W.row_bytes, W.row_bytes, r0, nr, x, words, tag, rank, D2_B, tok, prob, dt, id, dd)
+#define D2A(T, D) k_draft2<T, D><<<D2_B, D2_W * 32, 0, st>>>((const uint4*)copy, (const float2*)(copy + np * 512), W.d + (size_t)r0 * W.row_bytes, W.row_bytes, r0, nr, x, words, tag, rank, nr_other ? D2_B : 0, tok, prob, dt, id, dd)
 #define D2(T) case T: if (dd.it > 0.f) D2A(T, true); else D2A(T, false); break;
     switch (W.type) {
         D2(T_Q6L) D2(T_I4L)
@@ -1866,12 +1867,12 @@ bool draft_out2(const DW& W, const uint8_t* copy, int r0, int nr, int nr_other, 
     CK(cudaGetLastError());
     return true;
 }
-size_t rough_bytes(int V) { return (size_t)((V / 2 + 32 + 31) / 32) * 32 * RO_REC + RO_WORDS * 8 + (size_t)8 * 2048 * 4; }
+size_t rough_bytes(int V, bool one) { return (size_t)(((one ? V : V / 2 + 32) + 31) / 32) * 32 * RO_REC + RO_WORDS * 8 + (size_t)8 * 2048 * 4; }
 bool rough_fits(uint32_t type, int64_t K) { return K == 2048 && (type == T_Q6L || type == T_I4L); }
 // the 2-bit copy of rows [r0, r0 + nr) of the output matrix
 void rough_pack(const DW& W, int r0, int nr, Rough& R, uint8_t* mem, cudaStream_t st) {
     const size_t rows = (size_t)(nr + 31) / 32 * 32;
-    if (nr > RO_B * RO_G * 32) return;
+    if (nr > RO_B * RO_G1 * 32) return;
     R.P = mem, R.se = (float*)(mem + rows * RO_ROW), R.own = (unsigned long long*)(mem + rows * RO_REC), R.x = (float*)(R.own + RO_WORDS), R.r0 = r0, R.nr = nr;
     CK(cudaMemsetAsync(R.P, 0, rows * RO_REC + RO_WORDS * 8, st));
     const uint8_t* d = W.d + (size_t)r0 * W.row_bytes;
@@ -1884,6 +1885,16 @@ bool rough_best(const DW& W, const Rough& R, const float* x, int T, unsigned lon
     if (!R.P || T > RO_T) return false;
     x += (size_t)first * 2048, tok += first;
     const uint8_t* d = W.d + (size_t)R.r0 * W.row_bytes;
+    if (!in) {  // one card, all rows
+        if (T > 4) return false;
+#define RO(Y, n) case n: k_rough<Y, n, true><<<RO_B, RO_W * 32, 0, st>>>((const uint4*)R.P, (const float4*)R.se, (const uint4*)(R.se + 4 * ((size_t)(R.nr + 31) / 32 * 32)), d, W.row_bytes, R.nr, R.r0, x, R.own, nullptr, nullptr, tag, 0, tok, R.x + (size_t)first * 2048); break;
+        if (W.type == T_Q6L) switch (T) { RO(T_Q6L, 1) RO(T_Q6L, 2) RO(T_Q6L, 3) RO(T_Q6L, 4) }
+        else switch (T) { RO(T_I4L, 1) RO(T_I4L, 2) RO(T_I4L, 3) RO(T_I4L, 4) }
+#undef RO
+        CK(cudaGetLastError());
+        return true;
+    }
+    if (R.nr > RO_B * RO_G * 32) return false;
 #define RO(Y, n) case n: k_rough<Y, n><<<RO_B, RO_W * 32, 0, st>>>((const uint4*)R.P, (const float4*)R.se, (const uint4*)(R.se + 4 * ((size_t)(R.nr + 31) / 32 * 32)), d, W.row_bytes, R.nr, R.r0, x, R.own, in, out, tag, rank, tok, R.x + (size_t)first * 2048); break;
     if (W.type == T_Q6L) switch (T) { RO(T_Q6L, 1) RO(T_Q6L, 2) RO(T_Q6L, 3) RO(T_Q6L, 4) RO(T_Q6L, 5) RO(T_Q6L, 6) }
     else switch (T) { RO(T_I4L, 1) RO(T_I4L, 2) RO(T_I4L, 3) RO(T_I4L, 4) RO(T_I4L, 5) RO(T_I4L, 6) }

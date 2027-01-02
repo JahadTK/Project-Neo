@@ -8,6 +8,7 @@
 #include "../src/q8l.cuh"
 #include "../src/ls.cuh"
 #include "../src/hctail2.cuh"
+#include "../src/mailput.cuh"
 #include <cstdio>
 namespace neo { namespace {
 __device__ __forceinline__ float warp_sum(float v) {

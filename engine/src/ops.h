@@ -49,7 +49,12 @@ void qsa_prep(const float* qf, const float* kin, const float* vin, const float* 
 // written, only its fp16 form for the prompt GEMM
 bool mix_takes(int T);
 // asks the next mixer to do route()'s work too (two linked cards, short windows; scratch().rjoin.done says whether it did)
-void route_with_mixer(const DW& g, const DW& u, const float* wsg, const DW& router, float* h, float* sg, int* ids, float* w, int T, cudaStream_t st);
+void route_with_mixer(const DW& g, const DW& u, const float* wsg, const DW& router, float* h, float* sg, int* ids, float* w, int T, cudaStream_t st, bool one = false);
+size_t mix_zeros();
+struct Scratch;
+void route_words(Scratch& S, cudaStream_t st);
+bool mix_one(const DW& di, const DW& up, float* res, const float* out, const float* inject_in, const float* nw, float* mixed, float* inject_out, int T, float eps, const float* mail, unsigned* err, cudaStream_t st, unsigned mtag = 0, float* old4 = nullptr,
+             const float* zeros = nullptr);  // mixj.cu. mtag, old4: two cards, the other's half comes as 4-byte values; zeros: nothing is under way, the residual as it is
 bool route(const DW& g, const DW& u, const float* wsg, const DW& router, const float* x, float* h, float* sg, int* ids, float* w, int T, cudaStream_t st);
 // several small copies from pinned system memory in one launch: words [off, off + n) of src to dst, one after the other
 struct UpSeg {
@@ -165,6 +170,10 @@ bool moe_halves(const DW& g, const DW& d);  // halves of K-quant experts (two ca
 struct GTile;
 // two cards, 1 to 4 tokens: moe_gate_up, moe_down and shared_down_q8l in one launch (exone.cuh); sends the rows if there is mail. false: not for these matrices
 bool experts_one(const DW& g, const DW& u, const DW& d, const DW& sd, const float* x, const int* ids, const float* w, const float* hs, const float* sg, float* y, int T, int n_used, cudaStream_t st);
+// the same on one card for the small formats (exlow.cu); false: not done
+bool experts_low(const DW& g, const DW& u, const DW& d, const DW& sd, const float* x, const int* ids, const float* w, const float* hs, const float* sg, float* y, int T, int n_used, cudaStream_t st);
+bool experts_whole(const DW& g, const DW& u, const DW& d, const DW& sd, const float* x, const int* ids, const float* w, const float* hs, const float* sg, float* y, int T, int n_used, cudaStream_t st);  // whole experts in Q4_K to Q6_K, one card (exwhole.cu)
+bool experts_half(const DW& g, const DW& u, const DW& d, const DW& sd, const float* x, const int* ids, const float* w, const float* hs, const float* sg, float* y, int T, int n_used, cudaStream_t st);  // on two cards (exhalf.cu)
 bool moe_window_ok(const DW& g, const DW& u, const DW& d, int T, int n_used);
 void moe_window(const DW& g, const DW& u, const DW& d, const float* x, const int* ids, float* h, float* yp, int T, int* order, GTile* tiles,
                 int* ntiles, cudaStream_t st);
@@ -253,6 +262,8 @@ bool gdn_lazy_ok(const DW& ba);
 bool gdn_out(const float* qkv, const float* x, const DW& ba, const float* dt, const float* a, float* state, const float* z, int ldz, const float* nw, int T, int nkh, int nvh, int K,
              float eps, bool commit, float* beta_out, float* g_out, cudaStream_t st, const GdnKeep* keep, const GdnLazy* lazy, const struct DW& W, float* y, unsigned long long* mail, unsigned tag,
              unsigned* err);
+bool gdn_one(const float* qkv, const float* x, const DW& ba, const float* dt, const float* a, float* state, const float* z, int ldz, const float* nw, int T, int nkh, int nvh, int K, float eps,
+             bool commit, float* beta_out, float* g_out, cudaStream_t st, const GdnLazy* lazy, const struct DW& W, float* y, unsigned long long* mail = nullptr, unsigned mtag = 0);  // mail: two cards
 void gdn_fused(const float* qkv, const float* x, const DW& ba, const float* dt, const float* a, float* state,
                const float* z, int ldz, const float* nw, float* out, int T, int nkh, int nvh, int K, float eps,
                bool commit, float* beta_out, float* g_out, cudaStream_t st, const GdnKeep* keep = nullptr, const GdnLazy* lazy = nullptr);

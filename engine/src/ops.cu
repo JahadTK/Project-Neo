@@ -960,9 +960,15 @@ __device__ __forceinline__ void go_stamp_any(int k) {
 #else
 __device__ __forceinline__ void go_stamp(int) {}
 #endif
+template <bool KEEP, int GT = 16>
+struct GdnMem {  // gdn_head's shared memory; GT: tokens at most
+    float kq[GT + 1][2][SD];  // the last one: the window before
+    float gsum[GT][2][16], red[2][16], part[2][4][SD], bg[GT][2];
+    float dlog[KEEP ? GdnKeep::N : 1][KEEP ? SD : 1];  // what each token changes the state by
+};
 // put(i, v): the outputs, [token][head][128]
-template <class TW, bool KEEP, class Put>  // TW: the gates' weights: uint16_t (BF16) or float
-__device__ __forceinline__ void gdn_head(const int h, const float* __restrict__ qkv, const float* __restrict__ x,
+template <class TW, bool KEEP, int GT = 16, class Put>  // TW: the gates' weights: uint16_t (BF16) or float
+__device__ __forceinline__ void gdn_head(GdnMem<KEEP, GT>& M, const int h, const float* __restrict__ qkv, const float* __restrict__ x,
                                                     const TW* __restrict__ wba, const float* __restrict__ dt,
                                                     const float* __restrict__ ssm_a, float* __restrict__ state,
                                                     const float* __restrict__ z, int ldz, const float* __restrict__ nw,
@@ -976,13 +982,12 @@ __device__ __forceinline__ void gdn_head(const int h, const float* __restrict__ 
     const int C = 2 * nkh * SD + nvh * SD;
     float* S = state + (size_t)h * SD * SD + (size_t)pp * RP * SD;
     float s[RP];
-    constexpr int GT = 16;  // tokens at most
-    __shared__ float kq[GT + 1][2][SD];  // the last one: the window before
-    __shared__ float gsum[GT][2][16];
-    __shared__ float red[2][16];
-    __shared__ float part[2][NP][SD];
-    __shared__ float bg[GT][2];
-    __shared__ float dlog[KEEP ? GdnKeep::N : 1][KEEP ? SD : 1];  // what each token changes the state by
+    auto &kq = M.kq;
+    auto &gsum = M.gsum;
+    auto &red = M.red;
+    auto &part = M.part;
+    auto &bg = M.bg;
+    auto &dlog = M.dlog;
     const float scale = 1.0f / sqrtf((float)SD);
     // what does not depend on the state, for all tokens at once: the gates' sums, keys and queries. The same operations as one token at a time
     {
@@ -1145,7 +1150,8 @@ __global__ void __launch_bounds__(512) k_gdn_fused4(const float* __restrict__ qk
                                                     float* __restrict__ out, int T, int nkh, int nvh, int K, float eps,
                                                     int commit, float* __restrict__ beta_out,
                                                     float* __restrict__ g_out, GdnKeep keep, GdnLazy lazy) {
-    gdn_head<TW, KEEP>(blockIdx.x, qkv, x, wba, dt, ssm_a, state, z, ldz, nw, [&](size_t i, float v) { out[i] = v; }, T, nkh, nvh, K, eps, commit, beta_out, g_out, keep, lazy);
+    __shared__ GdnMem<KEEP> mem;
+    gdn_head<TW, KEEP>(mem, blockIdx.x, qkv, x, wba, dt, ssm_a, state, z, ldz, nw, [&](size_t i, float v) { out[i] = v; }, T, nkh, nvh, K, eps, commit, beta_out, g_out, keep, lazy);
 }
 
 // Two cards, windows of 1 to 4 tokens: the recurrent core and its output matrix (Q8L, 2,048 x 2,048) in one launch, with the sum over the matrix's four parts and
@@ -1258,7 +1264,8 @@ __global__ void __launch_bounds__(512, 1) k_gdn_out(const float* __restrict__ qk
     unsigned long long *const ow = words, *const pw = words + (size_t)T * GO_N;
     go_stamp(0);
     if (blockIdx.x < GO_H) {
-        gdn_head<TW, KEEP>(blockIdx.x, qkv, x, wba, dt, ssm_a, state, z, ldz, nw, [&](size_t i, float v) { ow[i] = __float_as_uint(v) | (unsigned long long)tag << 32; }, T, nkh, GO_H, K,
+        __shared__ GdnMem<KEEP> mem;
+        gdn_head<TW, KEEP>(mem, blockIdx.x, qkv, x, wba, dt, ssm_a, state, z, ldz, nw, [&](size_t i, float v) { ow[i] = __float_as_uint(v) | (unsigned long long)tag << 32; }, T, nkh, GO_H, K,
                            eps, commit, beta_out, g_out, keep, lazy);
         go_stamp(2);
         go_sum(pw, y, mail, T, tag, mtag, err);
@@ -1977,11 +1984,13 @@ __device__ __forceinline__ void go_matrix_all(const uint8_t* __restrict__ W, siz
     }
 }
 #include "rec.cuh"
+#include "rec1.cuh"
 #include "attidx.cuh"
 // TILE: the parts are k_att_tile's, 56 a head, whose values begin at a multiple of 16 bytes. IDX: the index keys too, stored in so many bits (0: no)
-template <int NT, bool TILE, int IDX = 0>
+// LS: the output matrix in a lane-sliced format (the small files'): the blocks that multiply it add the whole sums and send them
+template <int NT, bool TILE, int IDX = 0, bool LS = false>
 __global__ void __launch_bounds__(512, 1) k_att_out(const float* __restrict__ part, const float* __restrict__ qf, int n_head, int nch, const uint8_t* __restrict__ W, size_t rb,
-                                                    float* __restrict__ y, unsigned long long* words, unsigned long long* mail, unsigned tag, unsigned mtag, unsigned* err, int hold, int prow, int pat, AttPre pre) {  // prow, pat: floats of a row of part, where its values begin
+                                                    float* __restrict__ y, unsigned long long* words, unsigned long long* mail, unsigned tag, unsigned mtag, unsigned* err, int hold, int prow, int pat, AttPre pre, LsOut lso) {  // prow, pat: floats of a row of part, where its values begin
     constexpr int T = NT;
     const int tid = threadIdx.x, clk0 = clock();
     unsigned long long *const ow = words, *const pw = words + (size_t)T * GO_N;
@@ -1989,6 +1998,10 @@ __global__ void __launch_bounds__(512, 1) k_att_out(const float* __restrict__ pa
         constexpr int NC = 64;
         __shared__ float ms[2][NC], ls[2][NC], fs[2][NC], buf[2][HD], tot[2];
         const int u = tid >> 8, d = tid & 255;
+        auto gone = [&](size_t i, float v) {
+            if (LS) lso.hid[i] = v;
+            else ow[i] = __float_as_uint(v) | (unsigned long long)tag << 32;
+        };
         const bool keys = IDX != 0 && blockIdx.x >= GO_H - AI_B;
         if constexpr (IDX != 0 && NT <= 3)
             if (keys) att_index<NT, IDX>(pre, blockIdx.x - (GO_H - AI_B));
@@ -2030,7 +2043,7 @@ __global__ void __launch_bounds__(512, 1) k_att_out(const float* __restrict__ pa
                 buf[u][d] = ((b0[0] + b0[HD]) + (b0[2 * HD] + b0[3 * HD])) / (tp[u][0] + tp[u][1]);
                 __syncthreads();
                 fwht_smem(buf[u] + (d & ~63), 64, d & 63);
-                ow[((size_t)t * n_head + h) * HD + d] = __float_as_uint(buf[u][d] * 0.125f * sigm(g)) | (unsigned long long)tag << 32;
+                gone(((size_t)t * n_head + h) * HD + d, buf[u][d] * 0.125f * sigm(g));
                 if (NT > 4) __syncthreads();
                 continue;
             }
@@ -2067,14 +2080,22 @@ __global__ void __launch_bounds__(512, 1) k_att_out(const float* __restrict__ pa
             buf[u][d] = acc / tot[u];
             __syncthreads();
             fwht_smem(buf[u] + (d & ~63), 64, d & 63);
-            ow[((size_t)t * n_head + h) * HD + d] = __float_as_uint(buf[u][d] * 0.125f * sigm(g)) | (unsigned long long)tag << 32;
+            gone(((size_t)t * n_head + h) * HD + d, buf[u][d] * 0.125f * sigm(g));
             if (NT > 4) __syncthreads();  // the block's memory is used again
         }
         if constexpr (IDX != 0 && NT >= 4) {  // every head block has heads: behind them, while the matrix' blocks work
             __syncthreads();
             if (keys) att_index<NT, IDX>(pre, blockIdx.x - (GO_H - AI_B));
         }
-        go_sum(pw, y, mail, T, tag, mtag, err);
+        if (!LS) go_sum(pw, y, mail, T, tag, mtag, err);
+        return;
+    }
+    if constexpr (LS) {
+        __shared__ __align__(16) Rec1Mem<NT, 1> mem;
+        const int m = blockIdx.x - GO_H, r0 = m * GO_N / (GO_B - GO_H), nr = (m + 1) * GO_N / (GO_B - GO_H) - r0;
+#pragma unroll 1
+        for (int i = m * 512 + tid; i < lso.nold / 4; i += (GO_B - GO_H) * 512) ((uint4*)lso.old)[i] = make_uint4(hct::MX_HOLE, hct::MX_HOLE, hct::MX_HOLE, hct::MX_HOLE);
+        rec1_any<NT, 1>(mem, lso.type, W, rb, r0, nr, lso.hid, y, mail, mtag, tag, err);
         return;
     }
     go_matrix_all<NT>(W, rb, ow, pw, tag, err, hold, clk0);
@@ -2637,26 +2658,7 @@ __device__ __forceinline__ void xe_stage_scale(const float* __restrict__ src, in
     back = big ? 0x1p109f : 0x1p49f;
 }
 
-// 16 groups of 4 values of one I3L slice times xv(j); two sums for the two 32-value halves
-template <class XF>
-__device__ __forceinline__ void xe_slice2(const I3Slice& s, const uint32_t* __restrict__ gT, XF xv, float& a0, float& a1) {
-#pragma unroll
-    for (int j = 0; j < 16; ++j) {
-        const float4 x = xv(j);
-        const uint32_t off = i3_win(s.w, 9 * j - 2) & 0x7FCu;
-        const uint32_t g = *(const uint32_t*)((const uint8_t*)gT + off);
-        const uint32_t m = ((j < 8 ? s.s0 : s.s1) << (j % 8)) & 0x80808080u;  // sign of value 4j+k at bit 8k+7
-        float& a = j < 8 ? a0 : a1;
-        a = fmaf(__uint_as_float(i3l_prmt(g, m, 0x4880)), x.x, a);
-        a = fmaf(__uint_as_float(i3l_prmt(g, m, 0x5881)), x.y, a);
-        a = fmaf(__uint_as_float(i3l_prmt(g, m, 0x6882)), x.z, a);
-        a = fmaf(__uint_as_float(i3l_prmt(g, m, 0x7883)), x.w, a);
-    }
-}
-__device__ __forceinline__ float xe_scale2(const I3Slice& s, float a0, float a1) {
-    const float d = __half2float(__ushort_as_half((unsigned short)s.d));
-    return d * (float)(1 + 2 * (s.sc & 15)) * a0 + d * (float)(1 + 2 * (s.sc >> 4)) * a1;
-}
+#include "xslice.cuh"
 
 // gate/up, K = 2048: unit = (slot of token t, row); lane l takes slice l of the gate and the up row
 template <int L>
@@ -2772,19 +2774,6 @@ constexpr int XD_NW = 8, XD_BPT = 112;
 // denormal dot for the IQ2 family and IQ3_XXS: grid bytes as denormals with the sign moved in by a PRMT, times
 // activations scaled by 2^E (same products as dotq, scaled by 2^(E-149)); sm8 = sign-mask table (uint2 per sign
 // byte, or per ksigns index): sign of weight k (k < 4) at bit 8k+7 of .x, weights 4..7 in .y
-template <int T> __host__ __device__ constexpr bool xd_type() {
-    return T == T_IQ2_XXS || T == T_IQ2_XS || T == T_IQ2_S || T == T_IQ3_XXS;
-}
-__device__ __forceinline__ uint32_t xd_spread4(uint32_t v) {
-    return ((v & 1) << 7) | ((v & 2) << 14) | ((v & 4) << 21) | ((v & 8) << 28);
-}
-template <int T> __device__ __forceinline__ void xd_mask_load(uint2* sm8) {
-    constexpr int N = T == T_IQ2_S ? 256 : 128;
-    for (int i = threadIdx.x; i < N; i += blockDim.x) {
-        const uint32_t b = T == T_IQ2_S ? (uint32_t)i : (uint32_t)ksigns_iq2xs[i];
-        sm8[i] = make_uint2(xd_spread4(b & 15), xd_spread4(b >> 4));
-    }
-}
 template <int T>
 __device__ __forceinline__ void dotd(const uint8_t* __restrict__ b, int s, int lane, const float (&xv)[8], float& acc,
                                      const QTab& tb, const uint2* __restrict__ sm8) {
@@ -4442,13 +4431,13 @@ bool shared_router_fusable(const DW& g, const DW& u, const DW& d, const DW& rout
 namespace {
 #include "route.cuh"
 }
-static bool route_fits(const DW& g, const DW& u, const DW& router) {
+static bool route_fits(const DW& g, const DW& u, const DW& router, int rows = RT_E) {
     static const int on = env_int("NEO_ROUTE", 4);  // windows up to this many tokens (0: two kernels, as in 1.2)
     const Scratch& S = scratch();
-    return on && S.hct_nsm == RT_B && g.type == T_Q8L && u.type == T_Q8L && g.K == 2048 && g.M == RT_E && u.M == RT_E && g.row_bytes == 2176 && u.row_bytes == 2176 &&
+    return on && S.hct_nsm == RT_B && g.type == T_Q8L && u.type == T_Q8L && g.K == 2048 && g.M == rows && u.M == rows && g.row_bytes == 2176 && u.row_bytes == 2176 &&
            router.type == T_F32 && router.K == 2048 && router.M == RT_E && router.E == 1;
 }
-static void route_words(Scratch& S, cudaStream_t st) {
+void route_words(Scratch& S, cudaStream_t st) {
     if (!S.rt_words) {
         const size_t n = (size_t)8 * RT_E * 8 + 8;
         S.rt_words = (unsigned long long*)gpu_alloc(n, "router's words");
@@ -4479,13 +4468,15 @@ static const uint8_t* router_bf16(Scratch& S, const float* wsg, const DW& router
     CK(cudaStreamSynchronize(st));
     return S.router16[router.d] = h ? nullptr : (uint8_t*)d;
 }
-void route_with_mixer(const DW& g, const DW& u, const float* wsg, const DW& router, float* h, float* sg, int* ids, float* w, int T, cudaStream_t st) {
-    static const int on = env_int("NEO_MIX_ROUTE", 8);  // windows up to this many tokens
+// one: one card, which has all 512 rows of the shared expert; windows up to 4 tokens (the wide form multiplies in fp16)
+void route_with_mixer(const DW& g, const DW& u, const float* wsg, const DW& router, float* h, float* sg, int* ids, float* w, int T, cudaStream_t st, bool one) {
+    static const int on = env_int("NEO_MIX_ROUTE", 8), on1 = env_int("NEO_ONE_ROUTE", 4);  // windows up to this many tokens
     Scratch& S = scratch();
     S.rjoin = {};
-    if (T > std::min(on, 8) || (S.exact && !fast_exact()) || !route_fits(g, u, router)) return;
+    if (one ? T > std::min(on1, 4) || S.exact || S.many : T > std::min(on, 8) || (S.exact && !fast_exact())) return;
+    if (!route_fits(g, u, router, one ? 512 : RT_E)) return;
     const uint8_t* const r16 = router_bf16(S, wsg, router, st);
-    if (r16) S.rjoin = {r16, g.d, u.d, g.row_bytes, h, sg, w, ids, false};
+    if (r16) S.rjoin = {r16, g.d, u.d, g.row_bytes, h, sg, w, ids, false, (int)g.M};
 }
 // shared_gu_router and router_topk in one launch, two linked cards and short windows; false: not done
 bool route(const DW& g, const DW& u, const float* wsg, const DW& router, const float* x, float* h, float* sg, int* ids, float* w, int T, cudaStream_t st) {
@@ -4698,7 +4689,7 @@ bool fast_exact() {
 static hct::MixJoin mix_join(Scratch& S, int T, bool wide, cudaStream_t st) {  // wide: k_mix's WIDE form follows
     hct::MixJoin jn;
     const bool r = S.rjoin.wr != nullptr;
-    if (r || (S.join.W[0] && S.join.rb == 2176 && S.join.m[0] + S.join.m[1] + S.join.m[2] >= 2 * hct::NWARP * 56)) {  // (every warp of k_mix has two rows of the matrix to begin with)
+    if (r || (S.join.W[0] && !S.join.type && S.join.rb == 2176 && S.join.m[0] + S.join.m[1] + S.join.m[2] >= 2 * hct::NWARP * 56)) {  // (every warp of k_mix has two rows of the matrix to begin with)
         if (!S.mxj_words) {
             S.mxj_words = (float*)gpu_alloc(2 * hct::MXJ_SET * 4, "hc scratch");
             CK(cudaMemsetAsync(S.mxj_words, 0xff, 2 * hct::MXJ_SET * 4, st));
@@ -4714,7 +4705,7 @@ static hct::MixJoin mix_join(Scratch& S, int T, bool wide, cudaStream_t st) {  /
         } else {
             const auto& q = S.rjoin;
             route_words(S, st);
-            jn.wr = q.wr, jn.Wg = q.Wg, jn.Wu = q.Wu, jn.rbg = q.rb, jn.h = q.h, jn.sg = q.sg, jn.ew = q.w, jn.ids = q.ids, jn.words = S.rt_words, jn.rtag = S.rt_tag;
+            jn.wr = q.wr, jn.Wg = q.Wg, jn.Wu = q.Wu, jn.rbg = q.rb, jn.he = q.he, jn.h = q.h, jn.sg = q.sg, jn.ew = q.w, jn.ids = q.ids, jn.words = S.rt_words, jn.rtag = S.rt_tag;
             S.rjoin.done = true;
         }
         jn.mx = S.mxj_words + now * hct::MXJ_SET, jn.old = S.mxj_words + (1 - now) * hct::MXJ_SET, jn.before = S.mxj_rows[1 - now];
@@ -4748,12 +4739,14 @@ bool mtp_in(const DW& W, const float* eh, float* f0, float* f1, int T, cudaStrea
     CK(cudaGetLastError());
     return true;
 }
+bool mix_one_fresh(const DW& di, const DW& up, float* res, const float* inject, const float* nw, float* mixed, int T, float eps, unsigned* err, const hct::MixJoin& jn, cudaStream_t st);  // mixj.cu
 bool mix_fresh(const DW& di, const DW& up, float* res, const float* f0, const float* f1, float* inject, const float* nw, float* mixed, int T, float eps, unsigned* err, cudaStream_t st) {
     Scratch& S = scratch();
     if (T > 4 || S.hct_nsm != hct::S2B || di.type != T_Q8L || up.type != T_Q8L || di.K != hct::KDI || di.M != 260 || up.K != 256 || up.M != 8192) return false;
     mix_words(S, st);
     hct::MixJoin jn = mix_join(S, T, false, st);
     jn.f0 = f0, jn.f1 = f1;
+    if (!S.link_err) return mix_one_fresh(di, up, res, inject, nw, mixed, T, eps, err, jn, st);  // one card
     const unsigned tag = 0x80000000u | ++S.mxf_tag;  // numbers that no exchange between the cards has
 #define HF(n) case n: hct::k_mix<n, false><<<56, hct::NTHR, 0, st>>>(di.d, di.row_bytes, up.d, up.row_bytes, res, nullptr, inject, nw, S.hcw_words, mixed, inject, (int)di.M, eps, nullptr, tag, err, jn); break;
     switch (T) { HF(1) HF(2) HF(3) HF(4) }
@@ -4761,6 +4754,7 @@ bool mix_fresh(const DW& di, const DW& up, float* res, const float* f0, const fl
     CK(cudaGetLastError());
     return true;
 }
+size_t mix_zeros() { return (size_t)hct::NWARP * hct::E; }  // values in S.mxz, behind them the word for waits given up
 bool mix_takes(int T) {  // does a mixer of T tokens behind a mailed block go to k_mix (its matrices being Q8L)
     static const int whole = env_int("NEO_MIX_WHOLE", 8), four = env_int("NEO_MAIL4", 1);
     return four && T <= std::min(whole, 8) && scratch().hct_nsm == hct::S2B && (!scratch().exact || fast_exact());
@@ -4775,19 +4769,40 @@ bool hc_tail(const DW& di, const DW& up, float* res, const float* out, const flo
     // Two linked cards, a mixer with nothing under way in front of it (the first layer's, and the one behind the per-layer embedding) that is to do its layer's matrix as well (S.join): k_mix in the
     // draft layer's form, the residual as it is plus rows of zeros
     static const int plain = env_int("NEO_MIX_PLAIN", 1);
-    if (plain && !mail && mode == 1 && S.join.W[0] && S.link_err && T <= 8 && di.M == 260 && S.hct_nsm == hct::S2B && (!S.exact || fast_exact())) {
+    if (plain && !mail && mode == 1 && S.join.W[0] && (S.link_err || (S.join.type && !S.many && T <= 4)) && T <= 8 && di.M == 260 && S.hct_nsm == hct::S2B && (!S.exact || fast_exact())) {
         const bool ex = S.exact && T >= 2;
         mix_words(S, st);
         if (!S.mxz) {
-            S.mxz = (float*)gpu_alloc((size_t)hct::NWARP * hct::E * 4, "hc scratch");
-            CK(cudaMemsetAsync(S.mxz, 0, (size_t)hct::NWARP * hct::E * 4, st));
+            S.mxz = (float*)gpu_alloc((mix_zeros() + 4) * 4, "hc scratch");
+            CK(cudaMemsetAsync(S.mxz, 0, (mix_zeros() + 4) * 4, st));
         }
+        if (S.join.type && !ex && T <= 4) return mix_one(di, up, res, nullptr, inject_in, nw, mixed, inject_out, T, eps, nullptr, S.link_err ? S.link_err : (unsigned*)(S.mxz + mix_zeros()), st, 0, nullptr, S.mxz);
         hct::MixJoin jn = mix_join(S, T, T > 4 || ex, st);
         jn.f0 = res, jn.f1 = S.mxz;
         const unsigned tag = 0x80000000u | ++S.mxf_tag;
 #define HP(n) case n: (ex ? hct::k_mix<n, (n >= 2)> : hct::k_mix<n, false>)<<<56, hct::NTHR, 0, st>>>(di.d, di.row_bytes, up.d, up.row_bytes, res, nullptr, inject_in, nw, S.hcw_words, mixed, inject_out, (int)di.M, eps, nullptr, tag, S.link_err, jn); break;
         switch (T) { HP(1) HP(2) HP(3) HP(4) HP(5) HP(6) HP(7) HP(8) }
 #undef HP
+        CK(cudaGetLastError());
+        return true;
+    }
+    // One card: k_mix too. It adds a block's output and the other card's half, which comes as 4-byte values: here rows of zeros, so the sum is the output itself.
+    // Not yet with several conversations: their steps have up to 16 tokens here, and wider ones than 8 go another way, whose last digits differ
+    static const int lone = env_int("NEO_ONE_MIX", 8);  // windows up to this many tokens (0: k_hc_tail, as in 1.3)
+    if (!mail && mode == 2 && !S.link_err && !S.many && T <= std::min(lone, 8) && di.M == 260 && S.hct_nsm == hct::S2B) {
+        const bool ex = S.exact && T >= 2;
+        mix_words(S, st);
+        if (!S.mxz) {
+            const size_t n = (size_t)hct::NWARP * hct::E + 4;  // behind the rows: the word where a launch reports a wait given up
+            S.mxz = (float*)gpu_alloc(n * 4, "hc scratch");
+            CK(cudaMemsetAsync(S.mxz, 0, n * 4, st));
+        }
+        if (!ex && mix_one(di, up, res, out, inject_in, nw, mixed, inject_out, T, eps, S.mxz, (unsigned*)(S.mxz + (size_t)hct::NWARP * hct::E), st)) return true;
+        hct::MixJoin jn = mix_join(S, T, T > 4 || ex, st);
+        const unsigned tag = 0x80000000u | ++S.mxf_tag;
+#define HO(n) case n: (ex ? hct::k_mix<n, (n >= 2)> : hct::k_mix<n, false>)<<<56, hct::NTHR, 0, st>>>(di.d, di.row_bytes, up.d, up.row_bytes, res, out, inject_in, nw, S.hcw_words, mixed, inject_out, (int)di.M, eps, (const unsigned long long*)S.mxz, tag, (unsigned*)(S.mxz + (size_t)hct::NWARP * hct::E), jn); break;
+        switch (T) { HO(1) HO(2) HO(3) HO(4) HO(5) HO(6) HO(7) HO(8) }
+#undef HO
         CK(cudaGetLastError());
         return true;
     }
@@ -4799,6 +4814,7 @@ bool hc_tail(const DW& di, const DW& up, float* res, const float* out, const flo
             if (T <= std::min(whole1, 8) && S.hct_nsm == hct::S2B && (!S.exact || fast_exact()) && mail->rows_direct && (mail->tag & MAIL4)) {
                 const bool ex = S.exact && T >= 2;
                 mix_words(S, st);
+                if ((S.join.type || (S.ls_mix && T <= 4)) && !ex && mix_one(di, up, res, out, inject_in, nw, mixed, inject_out, T, eps, (const float*)mail->other, mail->err, st, mail->tag, (float*)mail->old)) return true;
                 hct::MixJoin jn = mix_join(S, T, T > 4 || ex, st);
                 jn.old4 = (float*)mail->old;
                 static const int mh = env_int("NEO_MIX_HOLD", 0);
@@ -4901,12 +4917,7 @@ bool hc_tail(const DW& di, const DW& up, float* res, const float* out, const flo
 }  // namespace neo
 
 namespace neo {
-bool gdn_out(const float* qkv, const float* x, const DW& ba, const float* dt, const float* a, float* state, const float* z, int ldz, const float* nw, int T, int nkh, int nvh, int K,
-             float eps, bool commit, float* beta_out, float* g_out, cudaStream_t st, const GdnKeep* keep, const GdnLazy* lazy, const DW& W, float* y, unsigned long long* mail, unsigned tag,
-             unsigned* err) {
-    static const int on = env_int("NEO_GDN_OUT", 8);  // windows up to this many tokens (0: two kernels and a sum, as in 1.2)
-    Scratch& S = scratch();
-    if (T > std::min(on, 8) || nvh != GO_H || S.hct_nsm != GO_B || (S.exact && !fast_exact()) || W.type != T_Q8L || W.K != GO_N || W.M != GO_N || (ba.type != T_F32 && ba.type != T_BF16)) return false;
+static void joined_words(Scratch& S, cudaStream_t st) {
     if (!S.gdn_words) {
         const size_t n = (size_t)5 * 8 * GO_N * 8;
         S.gdn_words = (unsigned long long*)gpu_alloc(n, "recurrent layers' words");
@@ -4917,6 +4928,67 @@ bool gdn_out(const float* qkv, const float* x, const DW& ba, const float* dt, co
         CK(cudaMemsetAsync(S.pick_mem, 0, idx_pick_bytes() + 4, st));
         S.pick_err = (unsigned*)(S.pick_mem + idx_pick_bytes());
     }
+}
+// the two buffers in turn through which outputs go to a lane-sliced matrix (rec1.cuh): T rows of W.K values
+static LsOut ls_out(Scratch& S, const DW& W, int T, cudaStream_t st) {
+    const size_t half = (size_t)4 * W.K;
+    if (!S.rec1_hid) {
+        S.rec1_hid = (float*)gpu_alloc(2 * half * 4 + 16, "recurrent layers' outputs");
+        CK(cudaMemsetAsync(S.rec1_hid, 0xff, 2 * half * 4, st));
+        CK(cudaMemsetAsync(S.rec1_hid + 2 * half, 0, 16, st));
+    }
+    const int now = S.rec1_set;
+    LsOut o;
+    o.type = W.type, o.hid = S.rec1_hid + now * half, o.old = S.rec1_hid + (1 - now) * half, o.nold = S.rec1_n[1 - now] * (int)W.K;
+    S.rec1_n[now] = T, S.rec1_n[1 - now] = 0, S.rec1_set = 1 - now;
+    return o;
+}
+// one card: gdn_fused and its output matrix (rec1.cuh); y: T rows of 2,048. false: not done
+bool gdn_one(const float* qkv, const float* x, const DW& ba, const float* dt, const float* a, float* state, const float* z, int ldz, const float* nw, int T, int nkh, int nvh, int K, float eps, bool commit,
+             float* beta_out, float* g_out, cudaStream_t st, const GdnLazy* lazy, const DW& W, float* y, unsigned long long* mail, unsigned mtag) {
+    static const int on = env_int("NEO_ONE_REC", 4);  // windows up to this many tokens (0: two launches)
+    Scratch& S = scratch();
+    if (T > std::min(on, 4) || S.exact || (S.many && nvh == 32) || (nvh != 32 && nvh != 16) || S.hct_nsm != R1_B || K != 2048 || (ba.type != T_BF16 && (ba.type != T_F32 || nvh != 32)) || W.K != nvh * 128 || W.M != R1_M || (W.type != T_Q4L && W.type != T_Q5L && W.type != T_Q6L && W.type != T_I4L && (W.type != T_Q8L || mail))) return false;
+    if (mail) joined_words(S, st);  // the attention layers' launch wants them
+    const LsOut ls = ls_out(S, W, T, st);
+    const GdnLazy lz = lazy ? *lazy : GdnLazy{};
+    unsigned* const err = (unsigned*)(S.rec1_hid + 8 * W.K);
+#define R1(n, h, TW) case n: k_rec1<n, h, TW><<<R1_B, 512, 0, st>>>(qkv, x, (const TW*)ba.d, dt, a, state, z, ldz, nw, nkh, K, eps, commit ? 1 : 0, beta_out, g_out, lz, W.d, W.row_bytes, W.type, y, ls.hid, ls.old, ls.nold, mail, mtag, ++S.gdn_tag, err); break;
+    if (nvh == 32 && ba.type == T_F32) switch (T) { R1(1, 32, float) R1(2, 32, float) R1(3, 32, float) R1(4, 32, float) }
+    else if (nvh == 32) switch (T) { R1(1, 32, uint16_t) R1(2, 32, uint16_t) R1(3, 32, uint16_t) R1(4, 32, uint16_t) }
+    else switch (T) { R1(1, 16, uint16_t) R1(2, 16, uint16_t) R1(3, 16, uint16_t) R1(4, 16, uint16_t) }
+#undef R1
+    CK(cudaGetLastError());
+#ifdef NEO_TIMING
+    static const bool ts = getenv("NEO_XL_TS") != nullptr;
+    static thread_local int calls = 0;
+    if (ts && ++calls % 97 == 0) {  // one launch
+        static unsigned long long hb[GO_B * 8];
+        CK(cudaStreamSynchronize(st));
+        CK(cudaMemcpyFromSymbol(hb, go_ts, sizeof(hb)));
+        unsigned long long z = ~0ull;
+        for (int b = 0; b < R1_B; ++b) z = std::min(z, hb[b * 8]);
+        static const char* nm[5] = {"start", "gates", "head", "outputs there", "rows"};
+        fprintf(stderr, "rec1, type %d, %d tokens, us:", W.type, T);
+        for (int k = 0; k < 5; ++k)
+            for (int p = 0; p < 2; ++p) {
+                if (k == 1 && p) continue;
+                double lo = 1e30, hi = 0;
+                for (int b = p ? nvh : 0; b < (p ? R1_B : nvh); ++b) lo = std::min(lo, (hb[b * 8 + k] - z) * 1e-3), hi = std::max(hi, (hb[b * 8 + k] - z) * 1e-3);
+                fprintf(stderr, " %s%s %.1f-%.1f", p ? "/ " : nm[k], "", lo, hi);
+            }
+        fprintf(stderr, "%c", 10);
+    }
+#endif
+    return true;
+}
+bool gdn_out(const float* qkv, const float* x, const DW& ba, const float* dt, const float* a, float* state, const float* z, int ldz, const float* nw, int T, int nkh, int nvh, int K,
+             float eps, bool commit, float* beta_out, float* g_out, cudaStream_t st, const GdnKeep* keep, const GdnLazy* lazy, const DW& W, float* y, unsigned long long* mail, unsigned tag,
+             unsigned* err) {
+    static const int on = env_int("NEO_GDN_OUT", 8);  // windows up to this many tokens (0: two kernels and a sum, as in 1.2)
+    Scratch& S = scratch();
+    if (T > std::min(on, 8) || nvh != GO_H || S.hct_nsm != GO_B || (S.exact && !fast_exact()) || W.type != T_Q8L || W.K != GO_N || W.M != GO_N || (ba.type != T_F32 && ba.type != T_BF16)) return false;
+    joined_words(S, st);
     static const int hold = env_int("NEO_GO_HOLD", 6000);  // clocks (4.5 us)
     const GdnKeep kp = keep ? *keep : GdnKeep{};
     const GdnLazy lz = lazy ? *lazy : GdnLazy{};
@@ -4964,10 +5036,14 @@ bool gdn_out(const float* qkv, const float* x, const DW& ba, const float* dt, co
 #endif
     return true;
 }
+static bool ls_out_type(const DW& W) {
+    static const int on = env_int("NEO_ATT_LS", 1);
+    return on && (W.type == T_Q4L || W.type == T_Q5L || W.type == T_Q6L || W.type == T_I4L);
+}
 static bool att_out_fits(int T, int n_head, int nch, const DW& W) {
     static const int on = env_int("NEO_ATT_OUT", 8);  // windows up to this many tokens (0: four kernels, as in 1.2)
     const Scratch& S = scratch();
-    return T <= std::min(on, 8) && n_head == GO_H / 2 && nch <= 64 && S.hct_nsm == GO_B && (!S.exact || fast_exact()) && W.type == T_Q8L && W.K == GO_N && W.M == GO_N && n_head * HD == GO_N && S.gdn_words;
+    return T <= std::min(on, 8) && n_head == GO_H / 2 && nch <= 64 && S.hct_nsm == GO_B && (!S.exact || fast_exact()) && (W.type == T_Q8L || (ls_out_type(W) && T <= 2 && !S.exact)) && W.K == GO_N && W.M == GO_N && n_head * HD == GO_N && S.gdn_words;
 }
 bool att_one_fits(int T, int pos0, const KVView& kv, int n_head, int n_kv, int n_rot, const DW& W, const DW& Wi) {
     return T <= std::min(att_one_on(), 8) && pos0 + T >= 56 * T && n_kv == 1 && kv.int8 && n_rot % 16 == 0 && n_rot <= HD && Wi.type == T_BF16 && Wi.K == 2048 &&
@@ -4980,11 +5056,15 @@ bool att_out(const float* part, const float* qf, int T, int n_head, int nch, con
     AttPre a;
     const bool keys = pre && pre->Wi;
     if (keys) a = *pre, att_words(st), a.words = S.atp_words, a.tag = ++S.atp_tag, a.err = (unsigned*)(S.atp_words + 8 * idxk::ID);
-#define AK(...) k_att_out<__VA_ARGS__><<<GO_B, 512, 0, st>>>(part, qf, n_head, nch, W.d, W.row_bytes, y, S.gdn_words, mail, ++S.gdn_tag, tag, err, hold, tile ? TL_ROW : HD + 2, tile ? TL_AT : 2, a)
-#define AI(n) case n: if (pk_bits() == 32) AK(n, true, 32); else if (pk_bits() == 16) AK(n, true, 16); else AK(n, true, 8); break;
-#define AO(n) case n: if (tile) AK(n, true); else AK(n, false); break;
-    if (keys) switch (T) { AI(1) AI(2) AI(3) AI(4) AI(5) AI(6) AI(7) AI(8) }
-    else switch (T) { AO(1) AO(2) AO(3) AO(4) AO(5) AO(6) AO(7) AO(8) }
+    const bool sliced = ls_out_type(W);
+    const LsOut ls = sliced ? ls_out(S, W, T, st) : LsOut{};
+#define AK(...) k_att_out<__VA_ARGS__><<<GO_B, 512, 0, st>>>(part, qf, n_head, nch, W.d, W.row_bytes, y, S.gdn_words, mail, ++S.gdn_tag, tag, err, hold, tile ? TL_ROW : HD + 2, tile ? TL_AT : 2, a, ls)
+#define AI(n, l) case n: if (pk_bits() == 32) AK(n, true, 32, l); else if (pk_bits() == 16) AK(n, true, 16, l); else AK(n, true, 8, l); break;
+#define AO(n, l) case n: if (tile) AK(n, true, 0, l); else AK(n, false, 0, l); break;
+    if (sliced && keys) switch (T) { AI(1, true) AI(2, true) }
+    else if (sliced) switch (T) { AO(1, true) AO(2, true) }
+    else if (keys) switch (T) { AI(1, false) AI(2, false) AI(3, false) AI(4, false) AI(5, false) AI(6, false) AI(7, false) AI(8, false) }
+    else switch (T) { AO(1, false) AO(2, false) AO(3, false) AO(4, false) AO(5, false) AO(6, false) AO(7, false) AO(8, false) }
 #undef AI
 #undef AK
 #undef AO

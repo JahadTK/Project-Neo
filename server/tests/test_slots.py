@@ -212,16 +212,22 @@ def secrets():
 def stays():
     """A short conversation goes on in the slot that holds it, though its routing key changes with every turn, next to another one."""
     hs = [[{"role": "user", "content": f"[{random.random()}] My name is {w}. Say hello."}] for w in ("Ada", "Ben")]
-    read = [[], []]
+    read, broken = [[], []], []
     for turn in range(5):
         for h, r in zip(hs, read):
             # (an answer cut off right after a blank line comes back without it, and is read again: not what this is about)
             d = ask({"messages": h, "max_tokens": 400, "temperature": 0, "reasoning_effort": "off"})
             r.append(d["timings"]["prompt_n"])
+            # an answer with half a character in it (the model wrote a byte that is none by itself, or was cut off inside one) comes
+            # back with U+FFFD in its place, which is another token: that turn is rightly read again from before it, once
+            if turn and "\ufffd" in h[-2]["content"]:
+                broken.append((h is hs[1], turn, r[-1]))
+                r[-1] = 0
             h += [{"role": "assistant", "content": d["choices"][0]["message"]["content"]},
                   {"role": "user", "content": "Go on." if turn % 2 else "Tell me something about my name."}]
     # what a turn adds: the end of the answer, the new message, the start of the reply
-    check("short conversations stay in their slots: each turn reads only what is new", all(x < 40 for r in read for x in r[1:]), f"read per turn {read}")
+    check("short conversations stay in their slots: each turn reads only what is new", all(x < 40 for r in read for x in r[1:]),
+          f"read per turn {read}" + (f"; after half a character (conversation, turn, tokens read): {broken}" if broken else ""))
 
 
 if not A.save and not A.check:

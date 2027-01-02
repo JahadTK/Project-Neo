@@ -32,6 +32,7 @@ void dequant_rows(const DW& W, int64_t r0, int64_t nr, float* out, cudaStream_t 
 // two linked cards: the best of the draft words and its probability in one launch (matvec.cu, k_draft_out); rows [r0, r0 + nr) of W are this card's. words: in the first card's memory,
 // 2,048 of them. false: a type it does not take
 // the same from a 2-bit copy of those rows and the matrix' rows of the best ones only (draft2.cuh)
+size_t draft2_words();  // bytes of draft_out2's words, one card (two: DuoLink has them)
 size_t draft2_bytes(int rows);
 void draft2_pack(const DW& W, int r0, int nr, const int* id, uint8_t* mem, cudaStream_t st);  // id: those rows' words
 bool draft_out2(const DW& W, const uint8_t* copy, int r0, int nr, int nr_other, const float* x, unsigned long long* words, unsigned tag, int rank, int* tok, float* prob, cudaStream_t st, const uint8_t* tail = nullptr, const DW* all = nullptr, int nt = 0, int first = 0,
@@ -47,7 +48,7 @@ struct Rough {
     unsigned long long* own = nullptr;
     int r0 = 0, nr = 0;
 };
-size_t rough_bytes(int V);
+size_t rough_bytes(int V, bool one = false);  // one: one card, all rows (rough_best without in and out, up to 4 tokens)
 bool rough_fits(uint32_t type, int64_t K);
 void rough_pack(const DW& W, int r0, int nr, Rough& R, uint8_t* mem, cudaStream_t st);
 bool rough_best(const DW& W, const Rough& R, const float* x, int T, unsigned long long* in, unsigned long long* out, unsigned tag, int rank, int* tok, cudaStream_t st, int first = 0);  // first: of x and tok, the step's token to begin with

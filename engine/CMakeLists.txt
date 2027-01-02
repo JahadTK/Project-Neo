@@ -75,6 +75,10 @@ set(NEO_SRC
   src/idx.cu
   src/kvs.cu
   src/experts.cu
+  src/exlow.cu
+  src/mixj.cu
+  src/exhalf.cu
+  src/exwhole.cu
   src/pages.cpp
   src/disk.cpp
   src/sample.cu

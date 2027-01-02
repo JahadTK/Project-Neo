@@ -1,5 +1,45 @@
 # Changes
 
+## 1.4.0 (2027-01-02)
+
+**Faster on one card**
+
+| tokens per second, one card, one conversation | 1.3.0 | 1.4.0 | |
+| --- | ---: | ---: | ---: |
+| `ista` (IQ3_XXS), fresh text | 136.2 | 174.9 | +28% |
+| `swift` (IQ3_XXS), fresh text | 129.4 (1.2.0) | 174.4 | +35% |
+| `iq2s` (IQ2_S), fresh text | 134.2 | 162.8 | +21% |
+| `q4` (Q4_K_XL), fresh text | 77.6 | 125.3 | +61% |
+| `q4`, editing a Python / a Markdown file | 122 / 128 | 172 / 177 | +41% / +38% |
+| writing after a 39K-token prompt: `ista` / `iq2s` / `q4` | 104 / 115 / 64 | 132 / 145 / 103 | +27% / +26% / +61% |
+
+- **Writing.** The steps of 1 to 4 tokens, in which text is written, take about half as many launches: the router, the recurrent layers' input and the attention's queries, keys and values go with the mixer in front of them, the recurrent core with
+  its output matrix, all experts of a layer together. The dense matrices of the recurrent layers are multiplied in half precision pairs at 1 token too, as they were from 2 tokens on; **the experts stay in full precision**.
+  Edits with the small files gain 1 to 3%; reading is as fast as before. Perplexity differs by at most 0.15% between reading and steps of 4, 12 and 16 tokens.
+- **Q4_K_XL on one card**, whose experts are fetched from system memory as they are needed, computes them in one launch a layer, in full precision as before. They took 8 of 22 ms a step until now.
+- **The next word** is looked for in a 2-bit copy of the output matrix first, and drafts come from the whole vocabulary, as on two cards since 1.3.0. That and the routers in 16 bits take 210 MB of the card; they are left out where the context would
+  no longer fit whole beside them, or where fewer than 65,536 tokens of a longer one would stay on the card.
+- **This is for one conversation at a time** (`slots` 1, the default). A card that is set up for several (`slots` 2 to 4) writes about as fast as with 1.3.0: 2% faster from fewer copies and waits between the processor and the card,
+  by Imerryman ([#2](https://github.com/JahadTK/Project-Neo/pull/2)).
+
+**Faster on two linked cards with the small files**
+
+| fresh text, tokens per second, two cards | 1.3.0 | 1.4.0 | |
+| --- | ---: | ---: | ---: |
+| `ista` (IQ3_XXS) | 201.9 | 243.9 | +21% |
+| `iq2s` (IQ2_S) | 196.1 | 232.1 | +18% |
+
+- They now have the short steps that Q4_K_XL got in 1.3.0: one matrix in another format had kept them from it, and the experts, the recurrent layers and the attention have joined launches for their formats. Q4_K_XL on two cards is as fast as before.
+
+**Tests**
+
+- The full test measures the speed of one conversation alone too, and compares every speed with the last release's (`tests/speed_release.json`) on the same kind of card: more than 6% slower fails.
+- The slot test no longer counts it as a fault when a conversation is rightly read again after an answer with half a character in it.
+
+**What happens when you update**
+
+- Stored conversations may be read again once. Nothing else to do.
+
 ## 1.3.0 (2026-12-31)
 
 **Faster on two linked cards with Q4_K_XL**

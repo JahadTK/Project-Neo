@@ -85,6 +85,7 @@ __device__ unsigned long long mx_ts[64][56][8];
 struct MixJoin {
     const uint8_t *W = nullptr, *W1 = nullptr, *W2 = nullptr;
     size_t rb = 0;
+    int lt = 0;  // W's type, one card (mixls.cuh)
     int nr = 0, n1 = 0, n2 = 0, ldy = 0, C = 0, commit = 0, before = 0;  // before: what the launch that filled the buffer to be cleared has in it (mx_fill)
     float *y = nullptr, *y1 = nullptr, *y2 = nullptr, *px = nullptr, *state = nullptr, *out = nullptr;
     const float* w = nullptr;
@@ -95,6 +96,7 @@ struct MixJoin {
     // wr: the gate and the router's 256 rows as bf16 (4,096 bytes a row)
     const uint8_t *wr = nullptr, *Wg = nullptr, *Wu = nullptr;
     size_t rbg = 0;
+    int he = 256;  // rows of the shared expert's gate and up: half of them on two cards, 512 on one (mxr_more)
     float *h = nullptr, *sg = nullptr, *ew = nullptr;
     int* ids = nullptr;
     unsigned long long* words = nullptr;  // the scores, value | rtag << 32
@@ -167,8 +169,9 @@ __device__ __forceinline__ void mxr_ask(const MixJoin& jn, int b, int lane, int 
 }
 // where: the 16-byte pieces' address and that of its scale. Every warp gets one, the ones without a row the first rows once more: a load that only some make has the compiler wait for all loads
 // at the next use of any
+template <bool ONE>
 __device__ __forceinline__ void mxr_at(const MixJoin& jn, int b, int lane, int wi, int k, const uint8_t*& q, const uint8_t*& d) {
-    const int q0 = b * 257 / MX_B, nq = (b + 1) * 257 / MX_B - q0, h0 = b * MXR_E / MX_B, nh = (b + 1) * MXR_E / MX_B - h0;
+    const int q0 = b * 257 / MX_B, nq = (b + 1) * 257 / MX_B - q0, h0 = b * (ONE ? jn.he : MXR_E) / MX_B, nh = (b + 1) * (ONE ? jn.he : MXR_E) / MX_B - h0;
     if (wi < 10) {
         const int i = wi >> 1;
         q = d = jn.wr + (size_t)(q0 + (i < nq ? i : 0)) * 4096 + 2048 * (wi & 1) + 32 * lane + 1024 * (k >> 1) + 16 * (k & 1);
@@ -276,10 +279,18 @@ struct MxHalf4 {
         return make_float4(__low2float(a), __high2float(a), __low2float(b), __high2float(b));
     }
 };
-template <int NT, int NP, bool AGAIN, class F4>  // AGAIN: called in a loop over groups of tokens
-__device__ __forceinline__ void mxr_run(const MixJoin& jn, int b, int tid, const Row& w, const F4 (&xf)[NT][512], int t0, int nt) {
-    __shared__ float val[NT][NWARP];
-    const int lane = tid & 31, wi = tid >> 5, q0 = b * 257 / MX_B, nq = (b + 1) * 257 / MX_B - q0, h0 = b * MXR_E / MX_B, nh = (b + 1) * MXR_E / MX_B - h0;
+// One card has twice the rows of the shared expert: a block's sixth to tenth go to the warps of the router's rows, behind them
+__device__ __forceinline__ void mxr_more(const MixJoin& jn, int b, int lane, int wi, Row& o) {
+    const int h0 = b * jn.he / MX_B, nh = (b + 1) * jn.he / MX_B - h0, i = 5 + (wi >> 1);
+    const bool is = wi < 10 && i < nh;
+    const uint8_t* const row = (wi & 1 ? jn.Wu : jn.Wg) + (size_t)(h0 + i) * jn.rbg;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) q8l_load(row, k, lane, o.q[k], is);
+}
+template <int NT, int NP, bool AGAIN, bool ONE, class F4>  // AGAIN: called in a loop over groups of tokens
+__device__ __forceinline__ void mxr_run(const MixJoin& jn, int b, int tid, const Row& w, const Row& more, const F4 (&xf)[NT][512], int t0, int nt) {
+    __shared__ float val[NT][NWARP + (ONE ? 10 : 0)];
+    const int lane = tid & 31, wi = tid >> 5, q0 = b * 257 / MX_B, nq = (b + 1) * 257 / MX_B - q0, h0 = b * (ONE ? jn.he : MXR_E) / MX_B, nh = (b + 1) * (ONE ? jn.he : MXR_E) / MX_B - h0;
     float v[NP];
 #pragma unroll
     for (int c = 0; c < NP; ++c) v[c] = 0.f;
@@ -312,17 +323,27 @@ __device__ __forceinline__ void mxr_run(const MixJoin& jn, int b, int tid, const
         const int c = lane / (32 / NP);
         if (lane % (32 / NP) == 0 && c < NT) val[c][wi] = a;
     }
+    if (ONE && wi < 10) {
+#pragma unroll
+        for (int c = 0; c < NP; ++c) v[c] = 0.f;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) sw_dot<NT, NP>(more.q[k], xf, 32 * k + lane, 128, v);
+        const float a = sw_sum<NP>(v, lane);
+        const int c = lane / (32 / NP);
+        if (lane % (32 / NP) == 0 && c < NT) val[c][NWARP + wi] = a;
+    }
     __syncthreads();
     unsigned long long* const words = jn.words;
     const unsigned tag = jn.rtag;
-    if (tid < nt * 16) {
-        const int v0 = tid >> 4, c = t0 + v0, i = tid & 15;
+    constexpr int SH = ONE ? 5 : 4;
+    if (tid < nt << SH) {
+        const int v0 = tid >> SH, c = t0 + v0, i = tid & ((1 << SH) - 1);
         if (i < nq) {
             const float s = val[v0][2 * i] + val[v0][2 * i + 1];
             if (q0 + i) words[c * MXR_E + q0 + i - 1] = mail_word(s, tag);
             else jn.sg[c] = s;
         } else if (i >= 8 && i - 8 < nh)
-            jn.h[(size_t)c * MXR_E + h0 + i - 8] = silq_<true>(val[v0][10 + 2 * (i - 8)]) * val[v0][11 + 2 * (i - 8)];
+            jn.h[(size_t)c * (ONE ? jn.he : MXR_E) + h0 + i - 8] = silq_<true>(val[v0][10 + 2 * (i - 8)]) * val[v0][11 + 2 * (i - 8)];
     }
 }
 
@@ -393,20 +414,24 @@ __device__ __forceinline__ void mx_mul(uint32_t q, const float4 (&x)[NT], float 
 __device__ __forceinline__ uint32_t mx_word(const uint4& q, int i) { return i == 0 ? q.x : i == 1 ? q.y : i == 2 ? q.z : q.w; }
 __device__ __forceinline__ float mx_scale(const Q8Lw& w) { return __half2float(__ushort_as_half((unsigned short)w.d)); }
 // two rows' sums
+#include "mixls.cuh"
 template <int NP>
 struct RowSums {
     float v[2 * NP];
 };
 // EX: several conversations share steps (Scratch::exact), and a token's result must not depend on how many others the launch has: the wide form's products and always the same tree of
 // sums (NP), for 2 to 8 tokens
-template <int NT, bool EX>
+// ONE: one card's form (mixj.cu). Its recurrent layers have their input matrix in a lane-sliced format (jn.lt, mixls.cuh), which takes J's place; still one kernel for all mixers of a step:
+// a copy of the mixer for each format had its code fetched anew in every layer, 6 us
+template <int NT, bool EX, int ONE = 0>  // 2: one card's draft layer (J, with all its rows). 0 has nothing of the others': two cards lost 1.3 % to what they did not use
 __global__ void __launch_bounds__(NTHR, 1)
     k_mix(const uint8_t* __restrict__ Wdi, size_t rbdi, const uint8_t* __restrict__ Wup, size_t rbup, float* res, const float* __restrict__ out, const float* inject_in,
           const float* __restrict__ nw, unsigned long long* wd, float* __restrict__ mixed, float* inject_out, int nr, float eps, const unsigned long long* mail, unsigned tag, unsigned* err, MixJoin jn) {
-    const bool J = jn.W != nullptr, F = jn.wr != nullptr;  // one kernel for both: the code of a layer has to stay under the card's 128 KB
+    const bool J = ONE != 1 && jn.W != nullptr, F = ONE != 2 && jn.wr != nullptr, LT = ONE == 1 && jn.lt != 0;  // one kernel for both: the code of a layer has to stay under the card's 128 KB
     constexpr int NP = EX ? 8 : sw_np1<NT>();
     // more than 4 tokens: what comes behind the mixer lies in the place of its activations
     constexpr bool WIDE = NT > 4 || EX;
+    static_assert(!ONE || !WIDE, "fp32 only");
     // and their products are fp16 pairs, as in k_hc_tail3, which this stands in for: xh, lh (scales xhi, lhi); the mean over the streams takes the fp32 values (xk: this block's columns)
     __shared__ __align__(16) float4 xs[WIDE ? 1 : 2 * NT][WIDE ? 1 : 256], lo[WIDE ? 1 : NT][WIDE ? 1 : 64];
     constexpr int NF = NT;  // F: all tokens at once, in fp32 up to 4, else in fp16
@@ -717,12 +742,15 @@ __global__ void __launch_bounds__(NTHR, 1)
 #pragma unroll
             for (int k = 0; k < 2; ++k) z |= w[r][k].q.x | w[r][k].d;
         asm volatile("and.b32 %0, %0, %1;" : "+r"(z) : "r"((uint32_t)jn.before >> 16));
+        if (LT) ls_first(jn.W + (size_t)ls_row(b, wi) * jn.rb + z, jn.lt, lane, n0);  // into the same registers
+        else {
         const uint8_t *const p0 = J ? row_at(2 * at0) : Wup, *const p1 = J ? row_at(2 * at0 + 1) : Wup;
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
             const uint8_t *const p = (k & 1 ? p1 : p0) + 544 * (k >> 1), *q = p + at_q, *d = p + at_d;
-            if (F) mxr_at(jn, b, lane, wi, k, q, d);
+            if (F) mxr_at<ONE == 1>(jn, b, lane, wi, k, q, d);
             n0.q[k].q = q8l_ld128(q + z), n0.q[k].d = q8l_ld16(d + z);
+        }
         }
     }
     // ---- 4
@@ -792,7 +820,7 @@ __global__ void __launch_bounds__(NTHR, 1)
     __syncthreads();
     // the block's columns leave together, a row of them at a time (single words took ten times as many trips)
 #pragma unroll 1
-    for (int i = tid; i < (J || F ? 1 + MXJ_COPIES : 1) * NT * 40; i += NTHR) {
+    for (int i = tid; i < (J || F || LT ? 1 + MXJ_COPIES : 1) * NT * 40; i += NTHR) {
         const int j = i % 40, c = i / 40 % NT, to = i / 40 / NT;
         const size_t at = 256 * sl + c0 + j;
         if (j >= ncol) continue;
@@ -812,6 +840,7 @@ __global__ void __launch_bounds__(NTHR, 1)
         w[0][0].q = q8l_ld128(p + at_q), w[0][0].d = q8l_ld16(p + at_d);
     }
     if (F) {
+        if constexpr (ONE == 1) mxr_more(jn, b, lane, wi, n1);
         // the mixed rows of all blocks, a lane 4 values at a time; the mixer is through with xs and pool
         F4(&xf)[NF][512] = *reinterpret_cast<F4(*)[NF][512]>(WIDE ? (void*)pool : (void*)xs);
         constexpr int NL = (NF * 512 + NTHR - 1) / NTHR;
@@ -845,16 +874,20 @@ __global__ void __launch_bounds__(NTHR, 1)
             }
             WT(6);
             __syncthreads();
-            mxr_run<NF, NP, (NT > NF)>(jn, b, tid, n0, xf, t0, nt);
+            mxr_run<NF, NP, (NT > NF), ONE == 1>(jn, b, tid, n0, n1, xf, t0, nt);
             if (NT > NF) __syncthreads();
         }
         if (b < NT) top8_block(jn.words + b * MXR_E, jn.rtag, err, jn.ids + b * 8, jn.ew + b * 8);
         WT(7);
     }
+    if constexpr (ONE == 1) {
+        if (LT) ls_behind<NT>(jn, b, tid, n0, *reinterpret_cast<uint4(*)[NT][LX][32]>(xs), tag, err);
+        return;
+    }
     if (J) {
         // ---- the mixed rows as fp16 pairs (k_q8l_win's), 256 values a piece, by the warps that have no rows of the matrix on their way
         uint4(&xq)[NT][4][64] = *reinterpret_cast<uint4(*)[NT][4][64]>(WIDE ? (void*)pool : (void*)xs);  // [token][512 columns][half, lane]; the mixer is through with xs
-        __shared__ float xi[NT][4][2], val[NT][112];
+        __shared__ float xi[NT][4][2], val[NT][ONE ? 168 : 112];  // (one card's draft layer has all 9,216 rows)
 #pragma unroll 1
         for (int u = wi; u < 4 * NT; u += NWARP) {
             const int c = u >> 2, k = u & 3;

@@ -17,6 +17,9 @@ the server's APIs, tools, images, long stress runs. Its report can be compared w
   python3 tests/full_test.py compare THEIRS OURS [--out FILE.md]
       Two reports (report.json or the .tar.gz) of the same model files next to each other: are the port's results those of the card
       the engine was made for? On the same kind of card the logits must be the same to the last bit.
+  python3 tests/full_test.py keep-speed REPORT
+      After a release: its speeds go into tests/speed_release.json. The speed part fails when a later version is more than 6 percent slower on
+      the same kind of card, at the same power limit, with the same model file.
   python3 tests/full_test.py selftest
       Does this script itself notice failures? Needs no card.
 
@@ -61,6 +64,7 @@ LIMITS = {
     "known_answers_less": 2,    # known answers right: at most so many fewer than the reference
     "step_kl": 0.03,            # mean KL divergence of steps of 2 to 16 tokens from single ones, the same card and text (P100: 0.010 to 0.020)
     "speed_percent": -3.0,      # only between two runs on the same kind of card
+    "release_percent": -6.0,    # each speed against the last release's (one run of seconds to minutes: some vary by 3 or 4)
 }
 
 # Checks inside a test that also fail on the card the engine was made for: they judge the model's wording, not the engine. They are listed
@@ -306,6 +310,9 @@ class Check:
             t(f"{m}-start-speed", "speed", 100 if m == "two" else 45, 0.1,
               lambda n, p=path, d=m == "two": self.start(n, p, d, slots=2, ctx=131072, park=self.park, calibrate=True), path)
             t(f"{m}-speed", "speed", 260, 0.9, lambda n, p=path: self.speed(n, p), path)
+            t(f"{m}-start-alone", "speed", 100 if m == "two" else 45, 0.1,
+              lambda n, p=path, d=m == "two": self.start(n, p, d, slots=1, ctx=65536, park=self.park, calibrate=True), path)
+            t(f"{m}-alone", "speed", 150, 0.9, lambda n, p=path: self.alone(n, p), path)
         return T
 
     def seconds(self, t):
@@ -632,8 +639,34 @@ class Check:
                 v["read while one writes"], v["write while one reads"] = j["result"]["read_total"], j["result"]["write_total"]
         os.remove(tmp)
         self.values[name] = {k: round(x, 1) for k, x in v.items()}
-        zero = [k for k, x in v.items() if not x]
-        return FAIL if zero else PASS, [f"{k}: nothing measured" for k in zero], [], f"reads {v['read 32768']:.0f}, writes {v['write, 1 at once, short prompts']:.0f} tokens/s"
+        zero = [f"{k}: nothing measured" for k, x in v.items() if not x] + self.slower(name)
+        return FAIL if zero else PASS, zero, [], f"reads {v['read 32768']:.0f}, writes {v['write, 1 at once, short prompts']:.0f} tokens/s"
+
+    def alone(self, name, path):
+        """One conversation at once, as most people run it: a model's fast paths for that are others than those for several. Three rounds, the middle one counts."""
+        if self.up():
+            return FAIL, [self.up()], [], ""
+        rounds, tmp = [], os.path.join(self.out, "tmp.json")
+        for i in range(3):
+            rc, text = self.call(f"{name}-{i + 1}", [self.py, "-B", os.path.join(HERE, "mixes.py"), self.url, path, tmp, "write", "--n", "1", "--depths", "0"], self.env(True), 1200)
+            if rc != 0:
+                return FAIL, [f"exit code {rc}: {self.last(text)}"], [], ""
+            with open(tmp, encoding="utf-8") as f:
+                rounds.append(json.load(f)["result"][0].get("total") or 0)
+        os.remove(tmp)
+        v = sorted(rounds)[1]
+        self.values[name] = {"write, one conversation": round(v, 1)}
+        bad = ([] if v else ["nothing measured"]) + self.slower(name)
+        return FAIL if bad else PASS, bad, [], f"writes {v:.0f} tokens/s"
+
+    def slower(self, name):
+        """What is slower than in the last release (tests/speed_release.json), on the same card with the same power limit and the same model file. Anything else is not judged."""
+        try:
+            with open(os.path.join(ROOT, "tests", "speed_release.json"), encoding="utf-8") as f:
+                old = json.load(f)
+        except OSError:
+            return []
+        return slower_than(old, self.info, name, self.values.get(name, {}))
 
     # -- around the tests
     def gpus(self):
@@ -889,7 +922,7 @@ def markdown(r):
             o += [f"## {part.capitalize()}", "", "| test | | time | |", "| --- | --- | ---: | --- |"]
             o += [f"| {x['name']} | {'**FAIL**' if x['status'] == FAIL else x['status']}{' (earlier run)' if x.get('resumed') else ''} | {human(x['seconds'])} | {(x['note'] or '').replace('|', '/')} |" for x in rows] + [""]
     for m in ("one", "two"):
-        s = r["values"].get(f"{m}-speed")
+        s = {**r["values"].get(f"{m}-speed", {}), **r["values"].get(f"{m}-alone", {})}
         if s:
             o += [f"## Speed, {'one card' if m == 'one' else 'two linked cards'}", "", "| tokens per second | |", "| --- | ---: |"] + [f"| {k} | {x:,.1f} |" for k, x in s.items()] + [""]
     return "\n".join(o)
@@ -975,7 +1008,7 @@ def compare(a, b, out=""):
             row(f"{m}-known-answers", p["right"] >= q["right"] - L["known_answers_less"], f"{p['right']} of {p['of']}", f"{q['right']} of {q['of']}")
         else:
             row(f"{m}-known-answers", False, "", "", "missing")
-        p, q = (r["values"].get(f"{m}-speed", {}) for r in (a, b))
+        p, q = ({**r["values"].get(f"{m}-speed", {}), **r["values"].get(f"{m}-alone", {})} for r in (a, b))
         for k in q:
             if k not in p:
                 row(f"{label}: {k}", False, "missing", q[k])
@@ -999,6 +1032,27 @@ def compare(a, b, out=""):
 
 # ---------------------------------------------------------------- does it notice failures?
 
+def slower_than(old, info, name, values):
+    card = lambda x: [(g["name"], round(float(g["power.limit"]))) for g in x["gpus"]][:2 if name.startswith("two") else 1]  # noqa: E731
+    model = lambda x: [f["sha256"] for f in x["models"].get(name[:3], [])]  # noqa: E731
+    if card(old) != card(info) or not model(old) or model(old) != model(info):
+        return []
+    was = old["values"].get(name, {})
+    return [f"{k}: {x:,.1f} tokens/s, {old['version']} had {was[k]:,.1f} ({100 * (x / was[k] - 1):+.1f}%)" for k, x in values.items() if was.get(k) and 100 * (x / was[k] - 1) < LIMITS["release_percent"]]
+
+
+def keep_speed(report, out):
+    """After a release's own run: its speeds are what the next version is judged by."""
+    values = {k: v for k, v in report["values"].items() if k.endswith(("-speed", "-alone"))}
+    if not values:
+        raise SystemExit("this report has no speed part")
+    d = {"version": report["version"], "gpus": [{k: g[k] for k in ("name", "power.limit")} for g in report["gpus"]], "models": report["models"], "values": values}
+    with open(out, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(d, f, indent=1)
+    say(f"{out}: the speeds of {d['version']}")
+    return 0
+
+
 def selftest():
     bad = 0
 
@@ -1019,6 +1073,11 @@ def selftest():
     ok(judge("two-api", 1, k)[0] == FAIL, "a known miss, but in another test")
     ok(judge("two-special", -6, k)[0] == FAIL, "a known miss, then a crash")
     ok(judge("two-special", 1, k + "\nTraceback (most recent call last):")[0] == FAIL, "a known miss, then an exception")
+    def like(power=175, sha="a", v=100.0):
+        return {"version": "1", "gpus": [{"name": "P", "power.limit": power}] * 2, "models": {"one": [{"sha256": sha}]}, "values": {"one-alone": {"w": v}}}
+    ok(len(slower_than(like(), like(), "one-alone", {"w": 93.0})) == 1, "slower than the last release")
+    ok(not slower_than(like(), like(), "one-alone", {"w": 95.0}), "as fast as the last release, but for noise")
+    ok(not slower_than(like(), like(power=250), "one-alone", {"w": 50.0}) and not slower_than(like(), like(sha="b"), "one-alone", {"w": 50.0}), "another card or model file: not judged")
     with tempfile.TemporaryDirectory() as d:
         p = os.path.join(d, "x.f32")
 
@@ -1091,10 +1150,14 @@ def main():
     c.add_argument("port")
     c.add_argument("reference")
     c.add_argument("--out", default="")
+    k = sub.add_parser("keep-speed", help="a release's report: its speeds are what later versions are judged by (tests/speed_release.json)")
+    k.add_argument("report")
     sub.add_parser("selftest")
     a = ap.parse_args()
     if a.cmd == "selftest":
         return selftest()
+    if a.cmd == "keep-speed":
+        return keep_speed(read_report(a.report), os.path.join(ROOT, "tests", "speed_release.json"))
     if a.cmd == "compare":
         return compare(read_report(a.port), read_report(a.reference), a.out)
     a.keep = [x for x in a.keep.split(",") if x]

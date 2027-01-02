@@ -3,7 +3,10 @@
 #include "bscan.cuh"
 #include "util.h"
 
+#include <cstdio>
+#include <cstdlib>
 #include <mutex>
+#include <vector>
 
 namespace neo {
 namespace {
@@ -237,6 +240,17 @@ void ex_open(Experts& X) {
 void ex_load(Experts& X, int layer, const int* ids, int n, int* out, cudaStream_t st) {
     const ExLayer& L = X.L[layer];
     const size_t o = (size_t)layer * EX_N, eb = L.eb[0] + L.eb[1] + L.eb[2];
+#ifdef NEO_TIMING
+    static const char* const dump = getenv("NEO_DUMP_EXPERTS");  // tests: which experts every step wants: layer, number, ids
+    if (dump) {
+        static FILE* f = fopen(dump, "wb");
+        std::vector<int> v(n + 2);
+        v[0] = layer, v[1] = n;
+        CK(cudaStreamSynchronize(st));
+        CK(cudaMemcpy(v.data() + 2, ids, (size_t)n * 4, cudaMemcpyDeviceToHost));
+        fwrite(v.data(), 4, v.size(), f), fflush(f);
+    }
+#endif
     k_ex_plan<<<1, 256, 0, st>>>(ids, n, X.slots, X.stamp += 4096, X.slot_of + o, X.exp_of + o, X.used + o, X.fetch, X.res, out, (long long)eb, X.cnt);
 #define EX_F(H, h, w) k_ex_fetch<H><<<112, 256, 0, st>>>(h, w, X.fetch, X.res, L.host[0], L.host[1], L.host[2], L.dev[0], L.dev[1], L.dev[2], L.eb[0], L.eb[1], L.eb[2])
     if (X.hold_gbs > 0) EX_F(true, (unsigned)(eb / X.hold_gbs * 1.328), (unsigned)(X.hold_us * 1328));  // 1,328 clocks a microsecond

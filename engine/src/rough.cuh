@@ -7,7 +7,7 @@
 //      (an error of 11.6 times the expected size). A column with more than RO_BIG of the energy therefore counts with the row's largest error, not the expected one
 //   2  every block computes the logit of its best row from the matrix itself, the largest of both cards' is L. A row with c + bound < L cannot win; the others are computed from the matrix
 // So the word is the matrix's own best one. The logits themselves are not made: who needs them has them computed (Model::whole_logits)
-constexpr int RO_B = 56, RO_W = 16, RO_T = 6, RO_G = 71;  // blocks, warps, tokens, groups of 32 rows a block
+constexpr int RO_B = 56, RO_W = 16, RO_T = 6, RO_G = 71, RO_G1 = 144;  // blocks, warps, tokens, groups of 32 rows a block (one card has all rows: RO_G1, and up to 4 tokens)
 constexpr float RO_SIG = 8.f, RO_BIG = .015f;  // the bound, in expected errors; see above
 constexpr int RO_NH = 16, RO_ROW = 512, RO_REC = RO_ROW + 32;  // columns in 8 bits; bytes a row: the copy, with its record (scale, bound, the 8 bits' scale, the largest error of a column) and the 8 bits
 constexpr int ro_h(int i) {  // x's large columns: a property of the model, whatever file it is in. Another model's would only leave more rows for the second round
@@ -100,13 +100,13 @@ __device__ __forceinline__ unsigned ro_wait(const unsigned long long* p, unsigne
 }
 __device__ __forceinline__ unsigned long long ro_word(unsigned v, unsigned tag) { return v | (unsigned long long)tag << 32; }
 
-template <int T, int NT>
+template <int T, int NT, bool ONE = false>
 __global__ void __launch_bounds__(RO_W * 32, 1) k_rough(const uint4* __restrict__ P, const float4* __restrict__ se, const uint4* __restrict__ hv, const uint8_t* __restrict__ W, size_t rb, int nr, int base, const float* __restrict__ x,
                                                        unsigned long long* own, unsigned long long* in, unsigned long long* out, unsigned tag, int rank, int* tok, float* keep) {
     // more than 4 tokens: the rows' bounds in bytes (half steps, rounded up), and x for the second round straight from the card's memory: a block has a handful of rows left
-    constexpr bool WIDE = NT > 4;
+    constexpr bool WIDE = NT > 4 || ONE;  // one card: twice the rows
     using UP = typename std::conditional<WIDE, unsigned char, unsigned short>::type;
-    constexpr int ROWS = RO_G * 32, R1 = NT * (4096 + ROWS * (int)sizeof(UP)), REGION = !WIDE && NT * 8192 > R1 ? NT * 8192 : R1;
+    constexpr int ROWS = (ONE ? RO_G1 : RO_G) * 32, R1 = NT * (4096 + ROWS * (int)sizeof(UP)), REGION = !WIDE && NT * 8192 > R1 ? NT * 8192 : R1;
     __shared__ __align__(16) char mem[REGION];
     uint4(&xq)[NT][256] = *reinterpret_cast<uint4(*)[NT][256]>(mem);                                  // round 1: x in fp16 pairs as the copy's words want them
     UP(&up)[NT][ROWS] = *reinterpret_cast<UP(*)[NT][ROWS]>(mem + NT * 4096);  // the most a row's logit can be, rounded up
@@ -318,14 +318,15 @@ __global__ void __launch_bounds__(RO_W * 32, 1) k_rough(const uint4* __restrict_
         const float4* const xp = (const float4*)(x + (size_t)wi * 2048 + 64 * lane);
         logit(r, [&](int, int k) { return xp[k]; }, yc, [&](int t) { return t == wi; });
         __syncwarp();
-        if (lane == 0) own[wi * RO_B + b] = ro_word(__float_as_uint(((volatile float*)yc)[wi]), tag), out[wi * RO_B + b] = ro_word(__float_as_uint(((volatile float*)yc)[wi]), tag);
+        if (lane == 0) own[wi * RO_B + b] = ro_word(__float_as_uint(((volatile float*)yc)[wi]), tag);
+        if (!ONE && lane == 0) out[wi * RO_B + b] = ro_word(__float_as_uint(((volatile float*)yc)[wi]), tag);
         // the largest of all blocks' of both cards: two words a lane of each
         float l = -INFINITY;
 #pragma unroll
         for (int k = 0; k < 2; ++k) {
             const int i = lane + 32 * k;
             const bool is = i < RO_B;
-            const float a = __uint_as_float(ro_wait(own + wi * RO_B + i, tag, is, late)), c = __uint_as_float(ro_wait(in + wi * RO_B + i, tag, is, late));
+            const float a = __uint_as_float(ro_wait(own + wi * RO_B + i, tag, is, late)), c = ONE ? a : __uint_as_float(ro_wait(in + wi * RO_B + i, tag, is, late));
             if (is) l = fmaxf(l, fmaxf(a, c));
         }
 #pragma unroll
@@ -404,7 +405,7 @@ __global__ void __launch_bounds__(RO_W * 32, 1) k_rough(const uint4* __restrict_
             most(m, r);
             if (lane == 0) {
                 if (rank) out[RO_T * RO_B + 2 * wi] = ro_word(__float_as_uint(m), tag), out[RO_T * RO_B + 2 * wi + 1] = ro_word((unsigned)r, tag);
-                else {
+                else if (!ONE) {
                     const float a = __uint_as_float(ro_wait(in + RO_T * RO_B + 2 * wi, tag, true, late));
                     const int c = (int)ro_wait(in + RO_T * RO_B + 2 * wi + 1, tag, true, late);
                     if (a > m || (a == m && c < r)) m = a, r = c;

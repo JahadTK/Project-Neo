@@ -84,6 +84,7 @@ struct Scratch {
         int m[3] = {};
         float* y[3] = {};  // m values a token
         bool done = false;
+        int type = 0;  // a lane-sliced format: one card (mixj.cu)
     } join;
     struct RouteJoin {  // what the mixer before the experts is asked to do as well (route.cuh's work); done: it did
         const uint8_t *wr = nullptr, *Wg = nullptr, *Wu = nullptr;
@@ -91,6 +92,7 @@ struct Scratch {
         float *h = nullptr, *sg = nullptr, *w = nullptr;
         int* ids = nullptr;
         bool done = false;
+        int he = 256;  // rows of the shared expert's gate
     } rjoin;
     static constexpr size_t ROUTER16 = (size_t)257 * 2048 * 2;
     uint8_t* router16_buf = nullptr;  // room for router16_n layers' (Model sets the number, counts the room)
@@ -100,6 +102,7 @@ struct Scratch {
     int mxj_set = 0, mxj_rows[2] = {};
     unsigned mxf_tag = 0;  // mix_fresh
     float* mxz = nullptr;  // rows of zeros, for a mixer with nothing to add
+    bool many = false;  // several conversations may share a step: what a token gets must not depend on the step's size
     unsigned* link_err = nullptr;  // two linked cards: where this one's launches report a wait given up (DuoLink::err)
     unsigned long long* rt_words = nullptr;  // k_route: the router's scores; behind them its error word
     unsigned rt_tag = 0;
@@ -114,6 +117,9 @@ struct Scratch {
     unsigned gdn_tag = 0;  // the number of the launch that wrote them
     float* xo_hid = nullptr;                  // k_ex_one: two sets of hidden values, behind them a word for waits given up
     int xo_set = 0;
+    float* rec1_hid = nullptr;  // k_rec1: two sets of the heads' outputs, behind them a word for waits given up
+    bool ls_mix = false;  // two cards, a file whose recurrent layers are lane-sliced: every mixer of a short step through mix_one, one kernel's code and not two
+    int rec1_set = 0, rec1_n[2] = {};
     int xo_n[2] = {};  // tokens of the launch that filled each half
     unsigned long long* hct_bar = nullptr;
     int hct_nsm = 0;

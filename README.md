@@ -75,15 +75,15 @@ More: [Everyday use](https://github.com/JahadTK/Project-Neo/wiki/Everyday-Use), 
 
 ## Results
 
-Tokens per second, one conversation, greedy, 64K context, on P100s at stock clocks and 175 W (1.3.0, 31 December 2026):
+Tokens per second, one conversation, greedy, 64K context, on P100s at stock clocks and 175 W (1.4.0, 2 January 2027):
 
 | | fresh text | code / doc edits | reading 39K tokens |
 | --- | ---: | ---: | ---: |
-| `q4`, two cards | 286 | 493 / 498 | 2,449 |
-| `ista`, two cards | 202 | 387 / 402 | 2,389 |
-| `ista`, one card | 136 | 268 / 277 | 1,132 |
-| `iq2s`, one card | 134 | 259 / 268 | 1,134 |
-| `q4`, one card | 78 | 122 / 128 | 579 |
+| `q4`, two cards | 285 | 504 / 510 | 2,563 |
+| `ista`, two cards | 244 | 398 / 410 | 2,421 |
+| `ista`, one card | 175 | 275 / 280 | 1,125 |
+| `iq2s`, one card | 163 | 262 / 267 | 1,134 |
+| `q4`, one card | 125 | 172 / 177 | 614 |
 
 Long contexts, several conversations, several cards, accuracy, and comparisons with other engines: [Performance](https://github.com/JahadTK/Project-Neo/wiki/Performance).
 What is computed in which precision, and how it was checked: [Numerics](https://github.com/JahadTK/Project-Neo/wiki/Numerics).

@@ -71,7 +71,7 @@ __device__ __forceinline__ void kw_scales(const KqRaw<T>& r, int g, float (&d)[k
 }
 // Where entry i (8 values) of a column lies: the 8 entries a lane reads for its slice are a stride of slices apart, so that neighbouring
 // lanes read neighbouring addresses. (Side by side they would all be in the same few banks of shared memory: 3 to 5 times slower.)
-template <int NS> __host__ __device__ constexpr int kw_at(int i) { return (i % 8) * (NS / 8) + i / 8; }
+#include "kwat.cuh"
 // a lane's 64 values against NC columns (no branch: the compiler waits for every load at one): xs[c][8 values each] from entry e on, inverse scales xi[c][e / 32], sums of a scale's values
 // sx[c][..]
 template <int T, int NC, int KC, int NS, int NX>

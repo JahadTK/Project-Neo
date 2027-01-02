@@ -12,7 +12,7 @@ constexpr int XO_NW = 20, XO_B = 56, XO_T = 8, XO_R = 40;
 #ifndef XO_G
 #define XO_G 9  // never. Measured again since the weights are read through the SM's cache (ld.global without .cg), 5 -> 9, exone_lab, us: 5 tokens 74.0 -> 67.5 and 87.7 -> 80.5, 8 tokens 104 -> 99 and 122 -> 114
 #endif
-constexpr uint32_t XO_HOLE = 0xffffffffu;
+#include "xohole.cuh"
 constexpr size_t XO_WORDS = (size_t)2 * XO_T * 8 * KQ_M;
 
 // a lane's 64 weights ready to be multiplied: kw_slice's f, d and m
@@ -50,21 +50,6 @@ __device__ __forceinline__ float xo_dot(const XoRow<T>& w, int e, const uint4 (&
     }
     return acc;
 }
-__device__ __forceinline__ uint4 xo_vol4(const float* p) {
-    uint4 v;
-    asm volatile("ld.volatile.global.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
-    return v;
-}
-__device__ __forceinline__ float4 xo_get(const float* p, uint4 v, unsigned tag, unsigned* err) {
-    for (unsigned n = 0; v.x == XO_HOLE || v.y == XO_HOLE || v.z == XO_HOLE || v.w == XO_HOLE; ++n) {
-        if (n > 1u << 24) {
-            *err = tag;
-            break;
-        }
-        v = xo_vol4(p);
-    }
-    return make_float4(__uint_as_float(v.x), __uint_as_float(v.y), __uint_as_float(v.z), __uint_as_float(v.w));
-}
 // kw_stage from values that are here already
 template <int T, int NS>
 __device__ __forceinline__ void xo_stage(const float4& a, const float4& b, int lane, int h, uint4 (&xs)[NS], float* xi, float (&sx)[NS / 2]) {
@@ -83,11 +68,6 @@ __device__ __forceinline__ void xo_stage(const float4& a, const float4& b, int l
     constexpr int G = T == T_Q6_K ? 2 : 4;
     if (lane % G == 0) sx[32 / G * h + lane / G] = s;
 }
-__device__ __forceinline__ float xo_sum(float v) {
-#pragma unroll
-    for (int k = 1; k < 32; k <<= 1) v += __shfl_xor_sync(0xffffffffu, v, k);
-    return v;
-}
 #ifdef NEO_TIMING
 __device__ unsigned long long xo_ts[56 * 8];
 __device__ __forceinline__ void xo_stamp(int k) {
@@ -99,20 +79,6 @@ __device__ __forceinline__ void xo_stamp(int k) {
 #else
 __device__ __forceinline__ void xo_stamp(int) {}
 #endif
-
-// a load that only some lanes make, without a branch (the compiler waits for every load before one), and without the others asking for anything: many
-// warps that ask for one address stand in line there (10 us for 700 of them)
-__device__ __forceinline__ float4 xo_ldif(const float4* p, bool is) {
-    float4 v;
-    asm volatile("{ .reg .pred q; setp.ne.s32 q, %5, 0; mov.f32 %0, 0f00000000; mov.f32 %1, 0f00000000; mov.f32 %2, 0f00000000; mov.f32 %3, 0f00000000;\n"
-                 "@q ld.global.cg.v4.f32 {%0, %1, %2, %3}, [%4]; }" : "=&f"(v.x), "=&f"(v.y), "=&f"(v.z), "=&f"(v.w) : "l"(p), "r"((int)is));
-    return v;
-}
-__device__ __forceinline__ int xo_ldif(const int* p, bool is) {
-    int v;
-    asm volatile("{ .reg .pred q; setp.ne.s32 q, %2, 0; mov.b32 %0, 0; @q ld.global.cg.s32 %0, [%1]; }" : "=&r"(v) : "l"(p), "r"((int)is));
-    return v;
-}
 
 // EX: a token's result does not depend on the others in the launch (mix.cuh): its experts in its own order, always the same tree of sums
 template <int TG, int TD, int NT, bool EX>
