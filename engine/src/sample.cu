@@ -211,17 +211,31 @@ __global__ void __launch_bounds__(NT) k_sample(const float* __restrict__ logits,
     __shared__ float s_bv;
     __shared__ double s_bvd;
     __shared__ int s_bi;
-    // max and argmax
+    // max and argmax (float4 when the row is aligned; same (value, lowest index) result)
     float mv = -FLT_MAX;
     int mi = 0x7fffffff;
-    for (int i = threadIdx.x; i < V; i += NT)
-        if (l[i] > mv) {
-            mv = l[i];
-            mi = i;
+    if (V % 4 == 0) {
+        const float4* l4 = (const float4*)l;
+        for (int i = threadIdx.x; i < V / 4; i += NT) {
+            const float4 x = l4[i];
+            const int b = i * 4;
+            if (x.x > mv) mv = x.x, mi = b;
+            if (x.y > mv) mv = x.y, mi = b + 1;
+            if (x.z > mv) mv = x.z, mi = b + 2;
+            if (x.w > mv) mv = x.w, mi = b + 3;
         }
+    } else {
+        for (int i = threadIdx.x; i < V; i += NT)
+            if (l[i] > mv) mv = l[i], mi = i;
+    }
     bargmax(mv, mi, &s_bv, &s_bi);
     const float lmax = s_bv;
     const int amax = s_bi;
+    // greedy with no top-probability output: the argmax is the result, no second pass over the logits
+    if (sp.temp <= 0.f && !out_p) {
+        if (threadIdx.x == 0) out_tok[r] = amax;
+        return;
+    }
     // top probability at temperature 1
     float se = 0.f;
     for (int i = threadIdx.x; i < V; i += NT) se += expf(l[i] - lmax);
